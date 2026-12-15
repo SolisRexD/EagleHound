@@ -88,3 +88,38 @@ def test_gateway_errors_do_not_log_body(monkeypatch, status):
     with pytest.raises(ModelError) as error:
         ResponsesModel("https://example.org", "model", "secret").complete("", "", b"", 3)
     assert "secret" not in str(error.value) and "private" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "part,kind",
+    [
+        ({"type": "output_text", "text": " "}, "empty_output"),
+        ({"type": "refusal", "refusal": "private"}, "refusal"),
+        ({"type": "output_text", "text": "<think>private"}, "invalid_output"),
+        ({"type": "output_text", "text": "<think>private</think>\n" + MOVE}, None),
+    ],
+)
+def test_only_public_assistant_output(monkeypatch, part, kind):
+    def respond(url, **kwargs):
+        message = {"type": "message", "role": "assistant", "content": [part]}
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"output": [message]})
+
+    monkeypatch.setattr(httpx, "post", respond)
+    model = ResponsesModel("https://example.org", "test")
+    if kind:
+        with pytest.raises(ModelError) as error:
+            model.complete("", "", b"", 5)
+        assert error.value.kind == kind and "private" not in str(error.value)
+    else:
+        reply = model.complete("", "", b"", 5)
+        assert reply.filtered_prefix and reply.text == MOVE
+
+
+def test_read_timeout_is_not_empty_text(monkeypatch):
+    def respond(url, **kwargs):
+        raise httpx.ReadTimeout("private")
+
+    monkeypatch.setattr(httpx, "post", respond)
+    with pytest.raises(ModelError) as error:
+        ResponsesModel("https://example.org", "test").complete("", "", b"", 5)
+    assert error.value.kind == "timeout" and str(error.value) == "ReadTimeout"

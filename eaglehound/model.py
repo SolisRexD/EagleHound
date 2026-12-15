@@ -1,5 +1,6 @@
 """Text + PNG in, unparsed public assistant response out."""
 
+import re
 from base64 import b64encode
 from dataclasses import dataclass
 from typing import Protocol
@@ -13,6 +14,7 @@ class Reply:
     text: str
     model: str
     usage: dict | None = None
+    filtered_prefix: bool = False
 
 
 class Model(Protocol):
@@ -23,6 +25,10 @@ class Model(Protocol):
 
 class ModelError(Exception):
     """Safe to log. Do not include authorization headers or arbitrary remote errors."""
+
+    def __init__(self, message: str, kind: str = "request"):
+        super().__init__(message)
+        self.kind = kind
 
 
 class ResponsesModel:
@@ -62,18 +68,26 @@ class ResponsesModel:
             body = response.json()
             if not isinstance(body, dict) or body.get("status", "completed") != "completed":
                 raise ModelError("Incomplete model response")
-            texts = [
-                part["text"]
+            parts = [
+                part
                 for item in body["output"]
                 if item["type"] == "message" and item.get("role") == "assistant"
                 for part in item["content"]
-                if part["type"] == "output_text"
             ]
-            if not texts:
-                raise ModelError("Model returned no assistant text")
-            return Reply("".join(texts), body.get("model", "unknown"), body.get("usage"))
+            if any(part["type"] == "refusal" for part in parts):
+                raise ModelError("Model declined the request", "refusal")
+            text = "".join(part["text"] for part in parts if part["type"] == "output_text")
+            # Some gateways mix a leading private block into the public message.
+            text, filtered = re.subn(r"(?is)^\s*<(think|thinking)>.*?</\1>\s*", "", text)
+            if re.search(r"(?i)</?think(?:ing)?\b", text):
+                raise ModelError("Ambiguous assistant text boundary", "invalid_output")
+            if not text.strip():
+                raise ModelError("Model returned no assistant text", "empty_output")
+            return Reply(text, body.get("model", "unknown"), body.get("usage"), bool(filtered))
         except httpx.HTTPStatusError as exc:
             raise ModelError(f"HTTP {exc.response.status_code}") from None
+        except httpx.TimeoutException as exc:
+            raise ModelError(type(exc).__name__, "timeout") from None
         except httpx.RequestError as exc:
             raise ModelError(type(exc).__name__) from None
         except (ValueError, KeyError, TypeError, AttributeError):

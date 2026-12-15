@@ -39,10 +39,11 @@ class Capabilities(Record):
     max_waypoints: int = Field(gt=0)
     max_path_m: float = Field(gt=0)
     allows_vertical_motion: bool
+    provides_odometry: bool = False
 
 
 class State(Record):
-    odometry: Waypoint
+    odometry: Waypoint | None = None
     motion: Literal["idle", "moving", "stopped"]
 
 
@@ -54,10 +55,10 @@ class Observation:
 
 
 class Feedback(Record):
-    status: Literal["completed", "blocked", "rejected", "interrupted"]
+    status: Literal["completed", "reobserve", "blocked", "rejected", "interrupted"]
     reason: str
-    # Reached endpoints in the requested frame, including partial segments.
-    actual: tuple[Waypoint, ...]
+    # None means unmeasured. An empty tuple means no segment executed.
+    actual: tuple[Waypoint, ...] | None = None
 
 
 class Environment(Protocol):

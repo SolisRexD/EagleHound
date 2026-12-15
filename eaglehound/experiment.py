@@ -9,7 +9,7 @@ from typing import Protocol
 
 from pydantic import Field
 
-from .core import Record
+from .core import Record, Waypoint
 
 
 class Task(Record):
@@ -28,6 +28,7 @@ class Measurement:
 class Inspector(Protocol):
     def measure(self, frame_id: int, target: str) -> Measurement: ...
     def overview(self) -> bytes: ...
+    def trajectory(self) -> list[Waypoint] | None: ...
 
 
 def score(task: Task | None, termination: str, evidence: Measurement | None) -> bool | None:
@@ -73,8 +74,13 @@ class Experiment:
         with (self.path / "steps.jsonl").open("a", encoding="utf8") as stream:
             stream.write(json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n")
 
-    def finish(self, termination: str, elapsed: float, moved: bool) -> dict:
+    def finish(self, termination: str, elapsed: float) -> dict:
         success = score(self.task, termination, self.last)
+        track = self.inspector.trajectory()
+        moved = None
+        if track is not None:
+            dump(self.private / "trajectory.json", [p.model_dump() for p in track])
+            moved = any(abs(p.x) + abs(p.y) + abs(p.z) > 1e-6 for p in track)
         result = {
             "termination": termination,
             "success": success,
@@ -120,7 +126,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}summary{cursor:pointer}
                     f"仅评估端 · 距离 {truth['distance_m']:.2f} m"
                     f" · 目标占画面 {truth['visible_fraction']:.2%}"
                 )
-            html.append(f"<pre>{escape(event.get('text', ''))}</pre>")
+            if event.get("error_kind") == "timeout":
+                html.append(
+                    f"<b>请求超时</b> · 本轮等待 {event['inference_s']} s，"
+                    f"发起时整局剩余 {event['request_budget_s']} s。未取得完整回复，未执行动作。"
+                )
+            if "text" in event:
+                html.append(f"<pre>{escape(event['text'])}</pre>")
             if "error" in event:
                 html.append(f"<pre>{escape(event['error'])}</pre>")
             if "feedback" in event:

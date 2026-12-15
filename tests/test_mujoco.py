@@ -84,3 +84,47 @@ def test_all_points_use_one_frame(room):
     assert result.status == "completed"
     pose = room.get_state().odometry
     assert (pose.x, pose.y, pose.yaw) == pytest.approx((0.5, 0.25, 0))
+
+
+def test_reobserve_clips_after_validation_and_discards_remainder():
+    pytest.importorskip("mujoco")
+    from sim.mujoco import Room
+
+    with closing(Room(reobserve_m=0.5, reobserve_deg=60)) as room:
+        invalid = move((1, 0, 0, 0), (0, 0, 0, 0))
+        assert room.execute(invalid, frame_id=room.observe().frame_id).status == "rejected"
+        assert room.get_state().odometry.x == 0
+        command = move((0.25, 0, 0, 0), (0.25, 0.5, 0, 1))
+        outcome = room.execute(command, frame_id=room.observe().frame_id)
+        assert outcome.status == "reobserve" and len(outcome.actual) == 2
+        end = outcome.actual[-1]
+        assert (end.x, end.y, end.yaw) == pytest.approx((0.25, 0.25, 0.5))
+        frame = room.observe()
+        assert frame.state.odometry == end
+        turn = move((0, 0, 0, math.pi / 6), (0, 0, 0, -math.pi / 3))
+        result = room.execute(turn, frame_id=frame.frame_id)
+        assert result.status == "reobserve"
+        assert result.actual[-1].yaw == pytest.approx(0)
+        assert room.get_state().odometry.x == pytest.approx(0.25)
+
+
+def test_no_odometry_keeps_scoring_and_measured_translation_private(tmp_path):
+    pytest.importorskip("mujoco")
+    from sim.mujoco import Inspector, Room
+
+    with closing(Room(odometry=False)) as room:
+        task = Task.model_validate_json((ROOT / "tasks/table.json").read_bytes())
+        exp = Experiment(tmp_path, Inspector(room), task)
+        result = run(
+            room,
+            Demo(ROOT / "sim/mujoco/demo.json"),
+            exp,
+            task=task.task,
+            prompt="test",
+            max_turns=4,
+            seconds=60,
+            metadata={"mode": "scripted"},
+        )
+        assert result["success"] and result["translated"]
+        assert all(json.loads(row["context"])["state"]["odometry"] is None for row in exp.events)
+        assert all(row["feedback"]["actual"] is None for row in exp.events[:-1])

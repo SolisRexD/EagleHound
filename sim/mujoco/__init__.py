@@ -35,10 +35,37 @@ def relative(pose, origin) -> Waypoint:
 
 
 class Room:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        odometry: bool = True,
+        reobserve_m: float | None = None,
+        reobserve_deg: float | None = None,
+    ):
         self.config = json.loads((ROOT / "room.json").read_text(encoding="utf8"))
         self.scene = ROOT / self.config["scene"]
-        self._caps = Capabilities.model_validate(self.config["capabilities"])
+        caps = self.config["capabilities"]
+        caps["provides_odometry"] = odometry
+        caps["description"] += (
+            "里程计以任务起点为原点。"
+            if odometry
+            else "无里程计，不提供实际位移或朝向测量。只能确认动作执行状态，请根据新图核对变化。"
+        )
+        limits = []
+        for value, name, unit in ((reobserve_m, "行程", "米"), (reobserve_deg, "转角", "度")):
+            if value is not None:
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError("Observation intervals must be positive and finite")
+                limits.append(f"{name} {value:g} {unit}")
+        self._travel = reobserve_m if reobserve_m is not None else math.inf
+        self._rotation = math.radians(reobserve_deg) if reobserve_deg is not None else math.inf
+        if limits:
+            self.config["reobserve"] = {"metres": reobserve_m, "degrees": reobserve_deg}
+            caps["description"] += (
+                f"单次动作累计达到{' 或 '.join(limits)}时停下重新观测。"
+                "若返回 reobserve，轨迹仅执行了一部分，剩余部分作废，请按新图重新决策。"
+            )
+        self._caps = Capabilities.model_validate(caps)
         self._model = mj.MjModel.from_xml_path(str(self.scene))
         self._data = mj.MjData(self._model)
         self._start = tuple(self.config["start"])
@@ -67,7 +94,7 @@ class Room:
 
     def get_state(self) -> State:
         return State(
-            odometry=relative(self._pose, self._start),
+            odometry=relative(self._pose, self._start) if self._caps.provides_odometry else None,
             motion="stopped" if self._stopped else "idle",
         )
 
@@ -105,28 +132,45 @@ class Room:
         ox, oy, heading = origin
         c, s = math.cos(heading), math.sin(heading)
         actual = []
-        for p in points:
+
+        def outcome(status, reason):
+            measured = tuple(actual) if self._caps.provides_odometry else None
+            return Feedback(status=status, reason=reason, actual=measured)
+
+        travel, rotation = self._travel, self._rotation
+        for index, p in enumerate(points):
             start = self._pose
             dx = ox + c * p.x - s * p.y - start[0]
             dy = oy + s * p.x + c * p.y - start[1]
             turn = math.remainder(heading + p.yaw - start[2], math.tau)
+            # Validate the full request above. Only stop the simulation along its valid prefix.
+            length = math.hypot(dx, dy)
+            fraction = min(
+                1.0, travel / length if length else 1, rotation / abs(turn) if turn else 1
+            )
+            dx, dy, turn = dx * fraction, dy * fraction, turn * fraction
+            travel -= length * fraction
+            rotation -= abs(turn)
             # The only moving collision shape is circular. Sample translations at <= 2.5 cm.
             steps = max(1, math.ceil(math.hypot(dx, dy) / self.config["step_m"]))
             for i in range(1, steps + 1):
                 if self._stopped:
                     actual.append(relative(self._pose, origin))
-                    return Feedback(status="interrupted", reason="stopped", actual=tuple(actual))
+                    return outcome("interrupted", "stopped")
                 t = i / steps
                 candidate = (start[0] + t * dx, start[1] + t * dy, start[2] + t * turn)
                 if not self._place(candidate):
                     self._place(self._pose)
                     self._track.append(self._pose)
                     actual.append(relative(self._pose, origin))
-                    return Feedback(status="blocked", reason="obstacle", actual=tuple(actual))
+                    return outcome("blocked", "obstacle")
                 self._pose = candidate
             actual.append(relative(self._pose, origin))
             self._track.append(self._pose)
-        return Feedback(status="completed", reason="", actual=tuple(actual))
+            at_limit = travel <= 1e-9 or rotation <= 1e-9
+            if fraction < 1 - 1e-9 or (at_limit and index + 1 < len(points)):
+                return outcome("reobserve", "observation interval")
+        return outcome("completed", "")
 
 
 class Inspector:
@@ -134,6 +178,9 @@ class Inspector:
 
     def __init__(self, room: Room):
         self.room = room
+
+    def trajectory(self) -> list[Waypoint]:
+        return [relative(pose, self.room._start) for pose in self.room._track]
 
     def measure(self, frame_id: int, target: str) -> Measurement:
         room = self.room

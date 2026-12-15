@@ -47,15 +47,26 @@ def main() -> int:
     tasks = parser.add_mutually_exclusive_group()
     tasks.add_argument("--task", help="Free-text, unscored task")
     tasks.add_argument("--task-file", type=Path, help="Annotated task JSON for the selected scene")
-    parser.add_argument("--prompt", type=Path, default=ROOT / "prompts/search.md")
+    parser.add_argument("--prompt", type=Path, help="Override the selected mode's instructions")
+    parser.add_argument("--journal", action="store_true", help="Use public notes plus one action")
+    parser.add_argument("--no-odometry", action="store_true", help="Hide pose and measured motion")
+    parser.add_argument(
+        "--reobserve-m", type=float, help="Stop for fresh RGB after this path length"
+    )
+    parser.add_argument(
+        "--reobserve-deg", type=float, help="Stop after this much cumulative rotation"
+    )
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--seconds", type=float, default=180)
     parser.add_argument("--output", type=Path, default=Path("runs"))
     args = parser.parse_args()
     if args.max_turns <= 0 or not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("Budgets must be positive and finite")
-    if args.demo and (args.task is not None or args.task_file):
-        parser.error("--demo replays the default task only")
+    intervals = (args.reobserve_m, args.reobserve_deg)
+    if any(v is not None and (not math.isfinite(v) or v <= 0) for v in intervals):
+        parser.error("Observation intervals must be positive and finite")
+    if args.demo and (args.task is not None or args.task_file or args.journal or any(intervals)):
+        parser.error("--demo requires the default task, action format and observation intervals")
     if args.task is not None and not args.task.strip():
         parser.error("Provide a non-empty task")
     if args.demo:
@@ -72,7 +83,8 @@ def main() -> int:
             (args.task_file or ROOT / "tasks/table.json").read_bytes()
         )
         task = annotation.task
-    prompt = args.prompt.read_text(encoding="utf8")
+    default_prompt = ROOT / "prompts" / ("journal.md" if args.journal else "search.md")
+    prompt = (args.prompt or default_prompt).read_text(encoding="utf8")
     try:
         from sim.mujoco import Inspector, Room
     except ModuleNotFoundError as exc:
@@ -80,7 +92,13 @@ def main() -> int:
             parser.error("Run uv sync --frozen --extra mujoco first")
         raise
 
-    with closing(Room()) as env:
+    with closing(
+        Room(
+            odometry=not args.no_odometry,
+            reobserve_m=args.reobserve_m,
+            reobserve_deg=args.reobserve_deg,
+        )
+    ) as env:
         experiment = Experiment(args.output, Inspector(env), annotation)
         print(f"Run: {experiment.path.resolve()}", flush=True)
         result = run(
@@ -91,6 +109,7 @@ def main() -> int:
             prompt=prompt,
             max_turns=args.max_turns,
             seconds=args.seconds,
+            journal=args.journal,
             metadata={
                 "backend": "mujoco",
                 "version": version("mujoco"),

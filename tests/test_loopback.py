@@ -12,9 +12,13 @@ from eaglehound.__main__ import main
 
 
 @pytest.mark.simulation
-def test_local_http_round_trip(monkeypatch, tmp_path):
+@pytest.mark.parametrize("variant", ["baseline", "visual", "journal"])
+def test_local_http_round_trip(monkeypatch, tmp_path, variant):
     pytest.importorskip("mujoco")
     requests = []
+    flags = [] if variant == "baseline" else ["--no-odometry", "--reobserve-deg", "60"]
+    if variant == "journal":
+        flags.append("--journal")
     actions = [
         {"action": "trajectory", "waypoints": [{"x": 0, "y": 0, "z": 0, "yaw": 1.5}]},
         {"action": "finish", "result": "failed", "reason": "scripted response"},
@@ -23,6 +27,9 @@ def test_local_http_round_trip(monkeypatch, tmp_path):
     class Endpoint(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            text = json.dumps(actions[len(requests)])
+            if variant == "journal":
+                text = "面前有蓝色箱子，查看左边。\n" + text
             reply = json.dumps(
                 {
                     "model": "served",
@@ -30,9 +37,7 @@ def test_local_http_round_trip(monkeypatch, tmp_path):
                         {
                             "type": "message",
                             "role": "assistant",
-                            "content": [
-                                {"type": "output_text", "text": json.dumps(actions[len(requests)])}
-                            ],
+                            "content": [{"type": "output_text", "text": text}],
                         }
                     ],
                 }
@@ -55,6 +60,7 @@ def test_local_http_round_trip(monkeypatch, tmp_path):
                 "argv",
                 [
                     "eaglehound",
+                    *flags,
                     "--base-url",
                     f"http://127.0.0.1:{server.server_port}/v1",
                     "--model",
@@ -77,11 +83,27 @@ def test_local_http_round_trip(monkeypatch, tmp_path):
     for frame, (route, payload) in enumerate(requests, 1):
         assert route == "/v1/responses"
         content = payload["input"][0]["content"]
-        ctx = json.loads(content[0]["text"])
-        assert ctx["task"] == "查看房间" and ctx["frame_id"] == frame
+        text = content[0]["text"]
+        if variant == "journal":
+            assert "查看房间" in text and f"当前 #{frame} 位姿未知" in text
+            assert ("面前有蓝色箱子" in text) == (frame == 2)
+            assert ("请求：(0, 0, 0) m / +85.9°" in text) == (frame == 2)
+        else:
+            ctx = json.loads(text)
+            assert ctx["task"] == "查看房间" and ctx["frame_id"] == frame
+            if variant == "visual":
+                assert ctx["state"]["odometry"] is None
+        if variant != "baseline":
+            assert '"provides_odometry": false' in text
+            assert "1.047" not in text
         image = base64.b64decode(content[1]["image_url"].split(",")[1])
         assert image == (path / f"{frame}.png").read_bytes()
-    assert ctx["history"][0]["feedback"]["status"] == "completed"
+    if variant == "baseline":
+        assert ctx["history"][0]["feedback"]["status"] == "completed"
+    else:
+        assert '"actual": null' in text and "reobserve" in text
+        track = json.loads((path / "private/trajectory.json").read_bytes())
+        assert len(track) == 2 and track[-1]["yaw"] == pytest.approx(1.04719755)
     assert (path / "1.png").read_bytes() != (path / "2.png").read_bytes()
     result = json.loads((path / "result.json").read_bytes())
     assert result["termination"] == "failed" and result["success"] is None
