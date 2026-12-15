@@ -106,6 +106,9 @@ def test_reobserve_clips_after_validation_and_discards_remainder():
         assert result.status == "reobserve"
         assert result.actual[-1].yaw == pytest.approx(0)
         assert room.get_state().odometry.x == pytest.approx(0.25)
+        rounded = room.execute(move((0, 0, 0, 1.0472)), frame_id=room.observe().frame_id)
+        assert rounded.status == "completed"
+        assert rounded.actual[-1].yaw == pytest.approx(math.pi / 3, abs=1e-12)
 
 
 def test_no_odometry_keeps_scoring_and_measured_translation_private(tmp_path):

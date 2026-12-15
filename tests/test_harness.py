@@ -150,6 +150,13 @@ def test_journal_requires_one_note_and_one_command(tmp_path, invalid):
     assert not env.executed and exp.events[0]["error_kind"] == "invalid_decision"
 
 
+def test_note_without_command_retained_as_unexecuted(tmp_path):
+    model = Script("柜门左侧是空墙，打算转向。", "再次观察。\n" + MOVE)
+    _, env, exp = episode(tmp_path, model, turns=2, journal=True)
+    assert env.executed == [2] and "decision" not in exp.events[0]
+    assert "柜门左侧是空墙，打算转向。｜未执行：仅收到记录，缺少动作" in model.calls[1]
+
+
 @pytest.mark.parametrize(("end", "termination"), [(4, "model_error"), (21, "time_limit")])
 def test_request_timeout_vs_episode_limit(tmp_path, monkeypatch, end, termination):
     ticks = iter([0, 1, 2, end, end, end])

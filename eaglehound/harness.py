@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from .core import Environment, Finish, parse_decision
 from .experiment import Experiment, dump
-from .journal import journal_context, parse_entry, pose, request_summary
+from .journal import journal_context, pose, request_summary, split_entry
 from .model import Model, ModelError
 
 
@@ -91,11 +91,15 @@ def run(
                     termination = "time_limit"
                     break
                 try:
+                    command = reply.text
                     if journal:
-                        note, decision = parse_entry(reply.text)
-                        event["note"] = entry["note"] = note
-                    else:
-                        decision = parse_decision(reply.text)
+                        note, command = split_entry(reply.text)
+                        if not command:
+                            event["note"] = entry["note"] = note
+                            raise ValueError(
+                                "仅收到记录，缺少动作。请在记录下一行写一个动作 JSON。"
+                            )
+                    decision = parse_decision(command)
                 except ValueError as error:
                     event["error_kind"] = "invalid_decision"
                     if isinstance(error, ValidationError):
@@ -105,6 +109,8 @@ def run(
                         event["error"] = str(error)
                     history.append({**entry, "error": event["error"][:400]})
                     continue
+                if journal:
+                    event["note"] = entry["note"] = note
                 event["decision"] = decision.model_dump()
                 if isinstance(decision, Finish):
                     termination = decision.result

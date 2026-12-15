@@ -148,6 +148,9 @@ class Room:
             fraction = min(
                 1.0, travel / length if length else 1, rotation / abs(turn) if turn else 1
             )
+            # Clip exactly, but don't label a rounded endpoint (e.g. 1.0472 rad for 60°)
+            # as unfinished when only micrometres or microradians remain.
+            partial = max(length, abs(turn)) * (1 - fraction) > 1e-5
             dx, dy, turn = dx * fraction, dy * fraction, turn * fraction
             travel -= length * fraction
             rotation -= abs(turn)
@@ -168,7 +171,7 @@ class Room:
             actual.append(relative(self._pose, origin))
             self._track.append(self._pose)
             at_limit = travel <= 1e-9 or rotation <= 1e-9
-            if fraction < 1 - 1e-9 or (at_limit and index + 1 < len(points)):
+            if partial or (at_limit and index + 1 < len(points)):
                 return outcome("reobserve", "observation interval")
         return outcome("completed", "")
 

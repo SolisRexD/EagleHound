@@ -3,15 +3,15 @@
 import json
 import math
 
-from .core import Observation, Trajectory, Waypoint, parse_decision
+from .core import Observation, Trajectory, Waypoint
 
 
-def parse_entry(text: str):
+def split_entry(text: str) -> tuple[str, str]:
     note, _, command = text.strip().partition("\n")
     note = note.strip()
-    if not command.strip() or not 0 < len(note) <= 300 or "{" in note or "}" in note:
+    if not 0 < len(note) <= 300 or "{" in note or "}" in note:
         raise ValueError("请先写一行不含花括号的工作记录（最多 300 字），另起一行写一个动作 JSON。")
-    return note, parse_decision(command)
+    return note, command.strip()
 
 
 def pose(p: Waypoint | None) -> str:
@@ -22,8 +22,7 @@ def pose(p: Waypoint | None) -> str:
 
 def request_summary(action: Trajectory) -> str:
     return " → ".join(
-        f"({p.x:g}, {p.y:g}, {p.z:g}) m / {math.degrees(p.yaw):+.1f}°"
-        for p in action.waypoints
+        f"({p.x:g}, {p.y:g}, {p.z:g}) m / {math.degrees(p.yaw):+.1f}°" for p in action.waypoints
     )
 
 
@@ -36,6 +35,8 @@ def journal_context(task: str, caps: dict, obs: Observation, history: list[dict]
     for entry in history[-12:]:
         line = f"#{entry['frame_id']} {entry['pose']}｜"
         if "error" in entry:
+            if "note" in entry:
+                line += entry["note"] + "｜"
             lines.append(line + "未执行：" + entry["error"])
         else:
             outcome = entry["feedback"]
