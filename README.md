@@ -4,7 +4,7 @@
 
 Different Bodies. One Mind.
 
-EagleHound 是面向具身智能研究的运行框架。第一版围绕自然语言目标搜索，用第一人称图像、身体能力和运动反馈驱动多轮决策。当前提供 MuJoCo 室内场景、同步 Harness、兼容 Responses 的图文接口与独立判分。
+EagleHound 是面向具身智能研究的运行框架。第一版围绕自然语言目标搜索，用第一人称图像、身体能力和运动反馈驱动多轮决策。当前提供 MuJoCo 室内场景、同步与连续相机两种运行方式、兼容 Responses 的图文接口与独立判分。
 
 | 起点 · 第一人称 | 转向后 · 第一人称 | 结束时 · 仅评估端 |
 | --- | --- | --- |
@@ -57,6 +57,34 @@ uv run --frozen --extra mujoco python -m eaglehound --no-odometry --journal
 - 给上面两条命令分别追加 `--reobserve-m 0.75 --reobserve-deg 60` 即可做四组对照。MuJoCo 先验证整条轨迹，再在累计行程或累计绝对转角先达到阈值时停下，重新拍照和决策。剩余航点作废。两个阈值均可单独使用，默认都关闭。它们是本次仿真实验的采样参数，并非真机参数。
 
 比较时保持任务、起点和预算一致，分开看首次入镜、重复视角、遇阻恢复、模型声明和独立判分。记录返回模型名和是否真的提前停下。只运行一次不能判断哪种设置更优。
+
+## 连续相机与途中观察
+
+先试离线回放，或自己用第一人称视角操作（窗口需有 Tk 支持）：
+
+```sh
+uv run --frozen --extra mujoco python -m eaglehound --demo --live --view
+uv run --frozen --extra mujoco python -m eaglehound --manual --no-odometry
+```
+
+键盘模式下 W/S 前后、A/D 左右平移、Q/E 左右转，按住可连续运动；F 声明找到、X 声明失败。窗口中空格只暂停本段动作，Esc 结束本局。键盘默认最多 1000 段，仍受总时间限制。只需离线回放时可以不加 `--view`。
+
+配置好主模型后运行（不用额外的视频接口）：
+
+```sh
+uv run --frozen --extra mujoco python -m eaglehound --live --view --journal --no-odometry
+```
+
+- `--live` 按固定仿真步长执行有限轨迹，默认 `--fps 24 --speed 1`。第一人称窗口及记录在请求期间继续刷新；没有待执行动作时底盘静止。静态场景中相同位姿复用 RGB，**相机采样频率不是模型决策频率**。速度倍率改变仿真节奏，不缩放网络时间和整局秒数。
+- 每轮主模型收到上一段运动的等间隔抽帧，默认最多 7 张，最后一张为当前帧。初始只有 1 张。可用 `--images 1` 对照单帧输入。仅支持单图的网关不要开启多图。主请求超出 `--max-age 30` 秒、等待时画面或状态变化，都不会执行其动作。
+- 可选 `--watch-after 0.16`：运动中每隔至少 0.16 个仿真秒，取上次请求后的新画面（最多两张）做一次轻量观察。最多一条在途请求，不排队。观察员只能请求暂停并附带线索，不能移动、替主模型宣布成功或替代碰撞检查。动作先结束就取消请求，暂停后按真实停下的位置重新拍照。服务端可能仍然计费。
+- 默认复用主模型。要换用独立的本地观察模型，先启动支持多图 Responses 的本地服务，再把下列示例中的地址、名称换成实际值。**独立地址不继承主密钥**；若需要认证只读 `EAGLEHOUND_WATCH_API_KEY`。只传 `--watch-model` 时使用主服务及其密钥。
+
+```sh
+uv run --frozen --extra mujoco python -m eaglehound --live --journal --no-odometry --watch-after 0.16 --watch-base-url http://127.0.0.1:18081/v1 --watch-model local-qwen3-vl-8b --speed 0.5
+```
+
+本例故意以半速运行，让观察员有更长的墙钟时间响应；不能与原速做直接性能比较。`index.html` 支持按真实时间回放、只看运动和拖动进度。逐轮可核对输入序列、动作、途中观察及丢弃原因。`frames.jsonl` 是相机时序，`camera/` 存原图，`steps.jsonl` 内的 `inputs` 和 `checks` 对应实际请求。普通图文请求并不意味着服务端能向正在解码的模型连续注入视频或复用视觉缓存。
 
 ## 开发与验证
 

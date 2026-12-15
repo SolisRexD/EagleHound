@@ -44,6 +44,8 @@ def journal_context(task: str, caps: dict, obs: Observation, history: list[dict]
                 line + f"{entry['note']}｜请求：{entry['request']}｜执行："
                 f"{outcome['status']} {outcome['reason']}"
             )
+            if "watch_note" in entry:
+                lines.append("途中观察员请求暂停（线索待核对）：" + entry["watch_note"])
     if history and "feedback" in history[-1]:
         last = history[-1]
         action = {key: last[key] for key in ("decision", "feedback")}

@@ -131,3 +131,43 @@ def test_no_odometry_keeps_scoring_and_measured_translation_private(tmp_path):
         assert result["success"] and result["translated"]
         assert all(json.loads(row["context"])["state"]["odometry"] is None for row in exp.events)
         assert all(row["feedback"]["actual"] is None for row in exp.events[:-1])
+
+
+def test_live_cancel_retains_actual_prefix_and_requires_fresh_frame(room):
+    action = move((1, 0, 0, 0))
+    first = room.observe()
+    assert room.start_motion(action, frame_id=first.frame_id, tick_s=0.25) is None
+    assert room.advance() is None
+    current = room.observe()
+    assert current.state.motion == "moving" and 0 < current.state.odometry.x < 1
+    assert room.execute(action, frame_id=current.frame_id).reason == "busy"
+    result = room.cancel_motion()
+    assert result.status == "interrupted" and result.actual[-1] == current.state.odometry
+    assert room.get_state().motion == "idle"
+    assert room.execute(action, frame_id=current.frame_id).status == "rejected"
+    zero = move((0, 0, 0, 0))
+    assert room.execute(zero, frame_id=room.observe().frame_id).status == "rejected"
+    assert room.get_state().odometry == current.state.odometry
+
+
+def test_slow_camera_still_checks_contacts(room):
+    action = move((1.5, 0, 0, 0))
+    assert room.execute(action, frame_id=room.observe().frame_id).status == "completed"
+    assert room.start_motion(action, frame_id=room.observe().frame_id, tick_s=2) is None
+    result = room.advance()
+    assert result.status == "blocked"
+    assert 0 < result.actual[-1].x < 0.21
+    assert room.get_state().motion == "idle"
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_half_turn_decimal_rounding_preserves_direction(room, sign):
+    too_far = move((0, 0, 0, sign * 3.142))
+    assert room.execute(too_far, frame_id=room.observe().frame_id).status == "rejected"
+    action = move((0, 0, 0, sign * 3.1416))
+    assert room.start_motion(action, frame_id=room.observe().frame_id, tick_s=1) is None
+    assert room.advance() is None
+    assert room.get_state().odometry.yaw == pytest.approx(sign * math.pi / 2)
+    result = room.advance()
+    assert result.status == "completed"
+    assert result.actual[-1].yaw == pytest.approx(sign * math.pi)

@@ -1,4 +1,4 @@
-"""Synchronous kinematic ground robot. MuJoCo supplies cameras and contact tests."""
+"""Kinematic ground robot with synchronous and tick-based motion. MuJoCo supplies cameras and contact tests."""
 
 import itertools
 import json
@@ -72,7 +72,9 @@ class Room:
         self._pose = self._start
         self._track = [self._pose]
         self._serial = 0
+        self._rendered_pose = None
         self._active_frame = None
+        self._motion = None
         self._stopped = False
         if not self._place(self._start):
             raise ValueError("Start pose overlaps scene geometry")
@@ -95,54 +97,102 @@ class Room:
     def get_state(self) -> State:
         return State(
             odometry=relative(self._pose, self._start) if self._caps.provides_odometry else None,
-            motion="stopped" if self._stopped else "idle",
+            motion="stopped" if self._stopped else "moving" if self._motion else "idle",
         )
 
     def observe(self) -> Observation:
-        self._renderer.update_scene(self._data, camera="front")
-        rgb = self._renderer.render()
+        # Only the robot moves in this static scene. Re-rendering a stationary view
+        # can produce one-bit GPU jitter and would compete with local inference.
+        if self._pose != self._rendered_pose:
+            self._renderer.update_scene(self._data, camera="front")
+            self._rgb = png(Image.fromarray(self._renderer.render()))
+            self._rendered_pose = self._pose
         self._serial += 1
         self._active_frame = self._serial
-        return Observation(self._serial, self.get_state(), png(Image.fromarray(rgb)))
+        return Observation(self._serial, self.get_state(), self._rgb)
 
     def stop(self) -> None:
+        if self._motion:
+            self.cancel_motion()
         self._stopped = True
         self._active_frame = None
 
     def execute(self, trajectory: Trajectory, *, frame_id: int) -> Feedback:
+        result = self.start_motion(trajectory, frame_id=frame_id, tick_s=None)
+        while result is None:
+            result = self.advance()
+        return result
+
+    def start_motion(
+        self, trajectory: Trajectory, *, frame_id: int, tick_s: float | None
+    ) -> Feedback | None:
         def reject(reason):
             return Feedback(status="rejected", reason=reason, actual=())
 
+        if tick_s is not None and (not math.isfinite(tick_s) or tick_s <= 0):
+            raise ValueError("Expected a finite positive tick length")
         if self._stopped:
             return reject("stopped")
+        if self._motion:
+            return reject("busy")
         if self._active_frame is None or frame_id != self._active_frame:
             return reject("stale observation")
         self._active_frame = None
         points = trajectory.waypoints
         if len(points) > self._caps.max_waypoints:
             return reject("too many waypoints")
-        if any(p.z != 0 or abs(p.yaw) > math.pi for p in points):
+        # A common four-decimal representation of pi is just outside the bound.
+        # Never execute an out-of-range angle or wrap a rounded left turn to the right.
+        if any(p.z != 0 or abs(p.yaw) > math.pi + 1e-5 for p in points):
             return reject("requires z=0 and yaw in [-pi,pi]")
+        if not any(p.x or p.y or p.yaw for p in points):
+            return reject("Zero motion. Fixed camera has no pitch. Use nonzero x, y or yaw.")
         xy = [(0, 0)] + [(p.x, p.y) for p in points]
         length = sum(math.dist(a, b) for a, b in itertools.pairwise(xy))
         if length > self._caps.max_path_m:
             return reject("path too long")
 
-        origin = self._pose
+        self._origin = self._pose
+        self._actual = []
+        self._motion = self._steps(points, tick_s)
+        return None
+
+    def advance(self) -> Feedback | None:
+        if self._motion is None:
+            return None
+        self._active_frame = None
+        result = next(self._motion)
+        if result is not None:
+            self._motion = None
+        return result
+
+    def cancel_motion(self) -> Feedback:
+        if self._motion is None:
+            return Feedback(status="rejected", reason="idle", actual=())
+        self._motion.close()
+        self._motion = None
+        self._active_frame = None
+        if self._pose != self._track[-1]:
+            self._track.append(self._pose)
+            self._actual.append(relative(self._pose, self._origin))
+        return self._outcome("interrupted", "cancelled")
+
+    def _outcome(self, status, reason):
+        measured = tuple(self._actual) if self._caps.provides_odometry else None
+        return Feedback(status=status, reason=reason, actual=measured)
+
+    def _steps(self, points, tick_s):
+        origin = self._origin
         ox, oy, heading = origin
         c, s = math.cos(heading), math.sin(heading)
-        actual = []
-
-        def outcome(status, reason):
-            measured = tuple(actual) if self._caps.provides_odometry else None
-            return Feedback(status=status, reason=reason, actual=measured)
-
+        rates = self.config["live"]
         travel, rotation = self._travel, self._rotation
         for index, p in enumerate(points):
             start = self._pose
             dx = ox + c * p.x - s * p.y - start[0]
             dy = oy + s * p.x + c * p.y - start[1]
-            turn = math.remainder(heading + p.yaw - start[2], math.tau)
+            yaw = max(-math.pi, min(math.pi, p.yaw))
+            turn = math.remainder(yaw - (start[2] - heading), math.tau)
             # Validate the full request above. Only stop the simulation along its valid prefix.
             length = math.hypot(dx, dy)
             fraction = min(
@@ -154,26 +204,35 @@ class Room:
             dx, dy, turn = dx * fraction, dy * fraction, turn * fraction
             travel -= length * fraction
             rotation -= abs(turn)
-            # The only moving collision shape is circular. Sample translations at <= 2.5 cm.
-            steps = max(1, math.ceil(math.hypot(dx, dy) / self.config["step_m"]))
-            for i in range(1, steps + 1):
-                if self._stopped:
-                    actual.append(relative(self._pose, origin))
-                    return outcome("interrupted", "stopped")
-                t = i / steps
-                candidate = (start[0] + t * dx, start[1] + t * dy, start[2] + t * turn)
-                if not self._place(candidate):
-                    self._place(self._pose)
-                    self._track.append(self._pose)
-                    actual.append(relative(self._pose, origin))
-                    return outcome("blocked", "obstacle")
-                self._pose = candidate
-            actual.append(relative(self._pose, origin))
+            distance = math.hypot(dx, dy)
+            duration = max(
+                distance / rates["linear_m_s"], abs(math.degrees(turn)) / rates["yaw_deg_s"]
+            )
+            ticks = max(1, math.ceil(duration / tick_s)) if tick_s else 1
+            # Keep collision sampling independent of camera rate and time scale.
+            steps = max(1, math.ceil(distance / (ticks * self.config["step_m"])))
+            for tick in range(ticks):
+                for i in range(1, steps + 1):
+                    t = (tick * steps + i) / (ticks * steps)
+                    candidate = (start[0] + t * dx, start[1] + t * dy, start[2] + t * turn)
+                    if not self._place(candidate):
+                        self._place(self._pose)
+                        self._track.append(self._pose)
+                        self._actual.append(relative(self._pose, origin))
+                        yield self._outcome("blocked", "obstacle")
+                        return
+                    self._pose = candidate
+                if tick + 1 < ticks:
+                    yield None
+            self._actual.append(relative(self._pose, origin))
             self._track.append(self._pose)
             at_limit = travel <= 1e-9 or rotation <= 1e-9
             if partial or (at_limit and index + 1 < len(points)):
-                return outcome("reobserve", "observation interval")
-        return outcome("completed", "")
+                yield self._outcome("reobserve", "observation interval")
+                return
+            if index + 1 < len(points):
+                yield None
+        yield self._outcome("completed", "")
 
 
 class Inspector:

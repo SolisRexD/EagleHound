@@ -6,10 +6,51 @@ from time import monotonic
 
 from pydantic import ValidationError
 
-from .core import Environment, Finish, parse_decision
+from .core import Environment, Finish, Observation, parse_decision
 from .experiment import Experiment, dump
 from .journal import journal_context, pose, request_summary, split_entry
 from .model import Model, ModelError
+
+
+def context_for(task, caps, obs: Observation, history, journal):
+    if journal:
+        return journal_context(task, caps, obs, history)
+    return json.dumps(
+        {
+            "task": task,
+            "capabilities": caps,
+            "frame_id": obs.frame_id,
+            "state": obs.state.model_dump(),
+            "history": history[-6:],
+        },
+        ensure_ascii=False,
+    )
+
+
+def parse_reply(event, entry, journal):
+    command = event["text"]
+    try:
+        if journal:
+            note, command = split_entry(command)
+            if not command:
+                event["note"] = entry["note"] = note
+                raise ValueError("仅收到记录，缺少动作。请在记录下一行写一个动作 JSON。")
+        decision = parse_decision(command)
+    except ValueError as error:
+        event["error_kind"] = "invalid_decision"
+        if isinstance(error, ValidationError):
+            issues = error.errors(include_input=False, include_url=False)
+            event["error"] = "Invalid decision JSON. " + str(issues)
+        else:
+            event["error"] = str(error)
+        entry["error"] = event["error"][:400]
+        return None
+    if journal:
+        event["note"] = entry["note"] = note
+        if not isinstance(decision, Finish):
+            entry["request"] = request_summary(decision)
+    event["decision"] = decision.model_dump()
+    return decision
 
 
 def run(
@@ -50,19 +91,7 @@ def run(
                 break
             obs = env.observe()
             experiment.observe(obs.frame_id, obs.rgb_png)
-            if journal:
-                context = journal_context(task, caps, obs, history)
-            else:
-                context = json.dumps(
-                    {
-                        "task": task,
-                        "capabilities": caps,
-                        "frame_id": obs.frame_id,
-                        "state": obs.state.model_dump(),
-                        "history": history[-6:],
-                    },
-                    ensure_ascii=False,
-                )
+            context = context_for(task, caps, obs, history, journal)
             event = {"frame_id": obs.frame_id, "context": context}
             entry = {}
             if journal:
@@ -90,33 +119,13 @@ def run(
                     event["error"] = "Reply arrived after the episode deadline. No action executed."
                     termination = "time_limit"
                     break
-                try:
-                    command = reply.text
-                    if journal:
-                        note, command = split_entry(reply.text)
-                        if not command:
-                            event["note"] = entry["note"] = note
-                            raise ValueError(
-                                "仅收到记录，缺少动作。请在记录下一行写一个动作 JSON。"
-                            )
-                    decision = parse_decision(command)
-                except ValueError as error:
-                    event["error_kind"] = "invalid_decision"
-                    if isinstance(error, ValidationError):
-                        issues = error.errors(include_input=False, include_url=False)
-                        event["error"] = "Invalid decision JSON. " + str(issues)
-                    else:
-                        event["error"] = str(error)
-                    history.append({**entry, "error": event["error"][:400]})
+                decision = parse_reply(event, entry, journal)
+                if decision is None:
+                    history.append(entry)
                     continue
-                if journal:
-                    event["note"] = entry["note"] = note
-                event["decision"] = decision.model_dump()
                 if isinstance(decision, Finish):
                     termination = decision.result
                     break
-                if journal:
-                    entry["request"] = request_summary(decision)
                 before = monotonic()
                 feedback = env.execute(decision, frame_id=obs.frame_id)
                 event["execution_s"] = round(monotonic() - before, 4)

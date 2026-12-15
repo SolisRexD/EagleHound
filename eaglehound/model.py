@@ -1,4 +1,4 @@
-"""Text + PNG in, unparsed public assistant response out."""
+"""Text and ordered RGB samples in, public assistant response out."""
 
 import re
 from base64 import b64encode
@@ -23,6 +23,14 @@ class Model(Protocol):
     def complete(self, instructions: str, context: str, png: bytes, timeout: float) -> Reply: ...
 
 
+class ClipModel(Protocol):
+    name: str
+
+    async def decide(
+        self, instructions: str, context: str, images: tuple[bytes, ...], timeout: float
+    ) -> Reply: ...
+
+
 class ModelError(Exception):
     """Safe to log. Do not include authorization headers or arbitrary remote errors."""
 
@@ -32,7 +40,14 @@ class ModelError(Exception):
 
 
 class ResponsesModel:
-    def __init__(self, base_url: str, name: str, api_key: str = ""):
+    def __init__(
+        self,
+        base_url: str,
+        name: str,
+        api_key: str = "",
+        *,
+        client: httpx.AsyncClient | None = None,
+    ):
         url = urlsplit(base_url)
         if not url.hostname or url.username or url.query or url.fragment:
             raise ValueError("Provide a base URL without credentials, query or fragment")
@@ -42,28 +57,54 @@ class ResponsesModel:
             raise ValueError("Use HTTPS for remote inference")
         self.endpoint = base_url.rstrip("/") + "/responses"
         self.name = name
+        self._client = client
         self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
-    def complete(self, instructions: str, context: str, png: bytes, timeout: float) -> Reply:
-        image = "data:image/png;base64," + b64encode(png).decode("ascii")
-        payload = {
+    def _payload(self, instructions, context, images):
+        content = [{"type": "input_text", "text": context}]
+        for i, png in enumerate(images, 1):
+            if len(images) > 1:
+                label = f"图 {i}" + ("（当前）" if i == len(images) else "（过去）")
+                content.append({"type": "input_text", "text": label})
+            image = "data:image/png;base64," + b64encode(png).decode("ascii")
+            content.append({"type": "input_image", "image_url": image})
+        return {
             "model": self.name,
             "instructions": instructions,
-            "input": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": context},
-                        {"type": "input_image", "image_url": image},
-                    ],
-                }
-            ],
+            "input": [{"role": "user", "content": content}],
             "store": False,
         }
+
+    async def decide(self, instructions, context, images, timeout):
+        payload = self._payload(instructions, context, images)
+        try:
+            if self._client is None:
+                raise ValueError("Live inference requires an open async HTTP client")
+            response = await self._client.post(
+                self.endpoint, headers=self._headers, json=payload, timeout=timeout
+            )
+        except httpx.RequestError as exc:
+            raise self._transport_error(exc) from None
+        return self._decode(response)
+
+    def complete(self, instructions: str, context: str, png: bytes, timeout: float) -> Reply:
+        payload = self._payload(instructions, context, (png,))
         try:
             response = httpx.post(
                 self.endpoint, headers=self._headers, json=payload, timeout=timeout
             )
+        except httpx.RequestError as exc:
+            raise self._transport_error(exc) from None
+        return self._decode(response)
+
+    @staticmethod
+    def _transport_error(exc):
+        kind = "timeout" if isinstance(exc, httpx.TimeoutException) else "request"
+        return ModelError(type(exc).__name__, kind)
+
+    @staticmethod
+    def _decode(response):
+        try:
             response.raise_for_status()
             body = response.json()
             if not isinstance(body, dict) or body.get("status", "completed") != "completed":
@@ -86,9 +127,5 @@ class ResponsesModel:
             return Reply(text, body.get("model", "unknown"), body.get("usage"), bool(filtered))
         except httpx.HTTPStatusError as exc:
             raise ModelError(f"HTTP {exc.response.status_code}") from None
-        except httpx.TimeoutException as exc:
-            raise ModelError(type(exc).__name__, "timeout") from None
-        except httpx.RequestError as exc:
-            raise ModelError(type(exc).__name__) from None
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ModelError("Malformed Responses API payload") from None

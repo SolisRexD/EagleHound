@@ -12,10 +12,11 @@ from eaglehound.__main__ import main
 
 
 @pytest.mark.simulation
-@pytest.mark.parametrize("variant", ["baseline", "visual", "journal"])
+@pytest.mark.parametrize("variant", ["baseline", "visual", "journal", "live"])
 def test_local_http_round_trip(monkeypatch, tmp_path, variant):
     pytest.importorskip("mujoco")
     requests = []
+    checks = []
     flags = [] if variant == "baseline" else ["--no-odometry", "--reobserve-deg", "60"]
     if variant == "journal":
         flags.append("--journal")
@@ -27,7 +28,12 @@ def test_local_http_round_trip(monkeypatch, tmp_path, variant):
     class Endpoint(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            text = json.dumps(actions[len(requests)])
+            if self.path == "/observer/responses":
+                checks.append((self.headers.get("Authorization"), body))
+                text = '{"action":"continue","observation":"empty"}'
+            else:
+                text = json.dumps(actions[len(requests)])
+                requests.append((self.path, body))
             if variant == "journal":
                 text = "面前有蓝色箱子，查看左边。\n" + text
             reply = json.dumps(
@@ -42,7 +48,6 @@ def test_local_http_round_trip(monkeypatch, tmp_path, variant):
                     ],
                 }
             ).encode()
-            requests.append((self.path, body))
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(reply)))
@@ -50,8 +55,23 @@ def test_local_http_round_trip(monkeypatch, tmp_path, variant):
             self.wfile.write(reply)
 
     monkeypatch.setenv("EAGLEHOUND_API_KEY", "dummy-test-key")
+    monkeypatch.delenv("EAGLEHOUND_WATCH_API_KEY", raising=False)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     with HTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        if variant == "live":
+            flags.extend(
+                [
+                    "--live",
+                    "--images",
+                    "3",
+                    "--watch-after",
+                    "0.1",
+                    "--watch-model",
+                    "local",
+                    "--watch-base-url",
+                    f"http://127.0.0.1:{server.server_port}/observer",
+                ]
+            )
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -80,10 +100,26 @@ def test_local_http_round_trip(monkeypatch, tmp_path, variant):
 
     assert len(requests) == 2
     path = next(tmp_path.iterdir())
+    events = list(map(json.loads, (path / "steps.jsonl").read_bytes().splitlines()))
+    if variant == "live":
+        assert checks and all(key is None and body["model"] == "local" for key, body in checks)
+        assert [len(e["inputs"]) for e in events] == [1, 3]
+        assert events[0]["motion_ticks"] == 16
     for frame, (route, payload) in enumerate(requests, 1):
         assert route == "/v1/responses"
         content = payload["input"][0]["content"]
         text = content[0]["text"]
+        if variant == "live":
+            event = events[frame - 1]
+            sent = [
+                base64.b64decode(c["image_url"].split(",")[1])
+                for c in content
+                if c["type"] == "input_image"
+            ]
+            assert sent == [(path / sample["file"]).read_bytes() for sample in event["inputs"]]
+            assert sent[-1] == (path / f"{event['frame_id']}.png").read_bytes()
+            assert json.loads(text)["state"]["odometry"] is None
+            continue
         if variant == "journal":
             assert "查看房间" in text and f"当前 #{frame} 位姿未知" in text
             assert ("面前有蓝色箱子" in text) == (frame == 2)
@@ -104,7 +140,8 @@ def test_local_http_round_trip(monkeypatch, tmp_path, variant):
         assert '"actual": null' in text and "reobserve" in text
         track = json.loads((path / "private/trajectory.json").read_bytes())
         assert len(track) == 2 and track[-1]["yaw"] == pytest.approx(1.04719755)
-    assert (path / "1.png").read_bytes() != (path / "2.png").read_bytes()
+    second = events[1]["frame_id"]
+    assert (path / "1.png").read_bytes() != (path / f"{second}.png").read_bytes()
     result = json.loads((path / "result.json").read_bytes())
     assert result["termination"] == "failed" and result["success"] is None
     assert not any(b"dummy-test-key" in f.read_bytes() for f in path.rglob("*") if f.is_file())
