@@ -1,0 +1,6 @@
+[
+  {"action":"trajectory","waypoints":[{"x":0,"y":0,"z":0,"yaw":-1.5707963267948966}]},
+  {"action":"trajectory","waypoints":[{"x":1,"y":0,"z":0,"yaw":0}]},
+  {"action":"trajectory","waypoints":[{"x":0.7,"y":0,"z":0,"yaw":0}]},
+  {"action":"finish","result":"found","reason":"Scripted smoke test, no inference."}
+]

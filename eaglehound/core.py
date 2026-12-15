@@ -1,0 +1,68 @@
+"""Public, engine-independent data and execution boundary."""
+
+from dataclasses import dataclass
+from typing import Annotated, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+
+
+class Waypoint(Record):
+    """Metres, radians. All points refer to the same observation-time body frame."""
+
+    x: float
+    y: float
+    z: float
+    yaw: float
+
+
+class Trajectory(Record):
+    action: Literal["trajectory"]
+    waypoints: tuple[Waypoint, ...] = Field(min_length=1)
+
+
+class Finish(Record):
+    action: Literal["finish"]
+    result: Literal["found", "failed"]
+    reason: str = Field(min_length=1)
+
+
+Decision = Annotated[Trajectory | Finish, Field(discriminator="action")]
+parse_decision = TypeAdapter(Decision).validate_json
+
+
+class Capabilities(Record):
+    description: str
+    max_waypoints: int = Field(gt=0)
+    max_path_m: float = Field(gt=0)
+    allows_vertical_motion: bool
+
+
+class State(Record):
+    odometry: Waypoint
+    motion: Literal["idle", "moving", "stopped"]
+
+
+@dataclass(frozen=True)
+class Observation:
+    frame_id: int
+    state: State
+    rgb_png: bytes
+
+
+class Feedback(Record):
+    status: Literal["completed", "blocked", "rejected", "interrupted"]
+    reason: str
+    # Reached endpoints in the requested frame, including partial segments.
+    actual: tuple[Waypoint, ...]
+
+
+class Environment(Protocol):
+    def capabilities(self) -> Capabilities: ...
+    def get_state(self) -> State: ...
+    def observe(self) -> Observation: ...
+    def execute(self, trajectory: Trajectory, *, frame_id: int) -> Feedback: ...
+    def stop(self) -> None: ...

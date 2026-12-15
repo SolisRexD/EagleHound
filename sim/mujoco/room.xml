@@ -1,0 +1,75 @@
+<mujoco model="Reading room">
+  <visual>
+    <global offwidth="640" offheight="480"/>
+    <quality shadowsize="2048" offsamples="4"/>
+    <headlight ambient=".38 .38 .38" diffuse=".38 .38 .38" specular=".06 .06 .06"/>
+    <map znear=".005"/>
+  </visual>
+  <asset>
+    <texture name="tiles" type="2d" builtin="checker" width="256" height="256"
+             rgb1=".65 .63 .59" rgb2=".70 .68 .64"/>
+    <material name="floor" texture="tiles" texrepeat="5 4" texuniform="false" specular=".08"/>
+    <material name="oak" rgba=".63 .34 .16 1"/>
+    <material name="ivory" rgba=".92 .90 .79 1"/>
+    <material name="teal" rgba=".14 .36 .36 1"/>
+    <material name="brass" rgba=".90 .60 .22 1"/>
+    <material name="navy" rgba=".07 .14 .22 1"/>
+  </asset>
+  <default>
+    <geom type="box" material="ivory"/>
+    <default class="decor">
+      <geom contype="0" conaffinity="0" mass="0"/>
+    </default>
+  </default>
+  <worldbody>
+    <light pos="-1 -1 4" dir=".2 .25 -1" directional="true" diffuse=".58 .55 .52"/>
+    <camera name="overhead" pos="0 0 8" fovy="45"/>
+    <geom class="decor" type="plane" size="3.5 3 .1" material="floor"/>
+    <geom pos="3.05 0 1.25" size=".05 2.6 1.25" material="teal"/>
+    <geom pos="-3.05 0 1.25" size=".05 2.6 1.25"/>
+    <geom pos="0 2.55 1.25" size="3 .05 1.25"/>
+    <geom pos="0 -2.55 1.25" size="3 .05 1.25"/>
+    <geom class="decor" pos="2.99 0 .06" size=".02 2.5 .06" material="navy"/>
+    <geom class="decor" pos="0 2.49 .06" size="3 .02 .06" material="navy"/>
+    <geom class="decor" pos="0 -2.49 .06" size="3 .02 .06" material="navy"/>
+
+    <!-- Low table and target -->
+    <geom pos="1.65 0 .85" size=".54 .86 .06" material="oak"/>
+    <geom pos="1.22 .73 .4" size=".05 .05 .4" material="navy"/>
+    <geom pos="1.22 -.73 .4" size=".05 .05 .4" material="navy"/>
+    <geom pos="2.08 .73 .4" size=".05 .05 .4" material="navy"/>
+    <geom pos="2.08 -.73 .4" size=".05 .05 .4" material="navy"/>
+    <geom name="crate" pos="1.65 0 .22" size=".235 .29 .22" rgba=".91 .045 .035 1"/>
+    <geom class="decor" pos="1.65 0 .435" size=".25 .30 .025" rgba=".68 .03 .025 1"/>
+    <geom class="decor" pos="1.408 0 .30" size=".01 .09 .022" material="navy"/>
+    <geom class="decor" pos="1.6 .47 .945" size=".16 .12 .035" material="brass"/>
+    <geom class="decor" pos="1.6 .47 1" size=".14 .11 .02" material="navy"/>
+    <geom class="decor" pos="2.97 0 1.59" size=".03 .58 .40" material="oak"/>
+    <geom class="decor" pos="2.93 0 1.59" size=".02 .54 .36"/>
+    <geom class="decor" pos="2.905 -.06 1.53" size=".01 .31 .16" material="teal"/>
+    <geom class="decor" type="sphere" pos="2.90 .22 1.68" size=".12" material="brass"/>
+
+    <!-- Distractors at the start and on the opposite wall -->
+    <geom name="cabinet" pos="-.55 2.2 .36" size="1 .27 .36" material="oak"/>
+    <geom class="decor" pos="-.55 2.2 .74" size="1.03 .30 .035" material="navy"/>
+    <geom pos="-1.03 1.92 .38" size=".44 .02 .28"/>
+    <geom pos="-.07 1.92 .38" size=".44 .02 .28"/>
+    <geom pos="-.72 1.89 .38" size=".035 .02 .035" material="brass"/>
+    <geom pos="-.37 1.89 .38" size=".035 .02 .035" material="brass"/>
+    <geom pos="-1.03 2.2 .94" size=".25 .19 .165" rgba=".05 .25 .87 1"/>
+    <geom pos="-2.21 1.76 .26" size=".32 .33 .26" material="brass"/>
+    <geom pos="-.2 -1.96 .26" size=".82 .34 .26" material="teal"/>
+    <geom pos="-.2 -2.3 .52" size=".82 .11 .52" material="navy"/>
+    <geom pos="-2.45 -1.78 .25" type="cylinder" size=".25 .25" material="oak"/>
+    <geom class="decor" pos="-2.45 -1.78 .85" type="ellipsoid" size=".38 .38 .6" rgba=".13 .44 .23 1"/>
+
+    <!-- Circular collision envelope, camera and visible heading marker -->
+    <body name="robot" pos="0 0 .26">
+      <freejoint/>
+      <geom name="bumper" type="cylinder" size=".20 .25" material="navy"/>
+      <geom class="decor" type="cylinder" pos="0 0 .26" size=".17 .025" material="brass"/>
+      <geom class="decor" pos=".12 0 .29" size=".09 .035 .015" material="ivory"/>
+      <camera name="front" pos=".21 0 .22" xyaxes="0 -1 0 0 0 1" fovy="60"/>
+    </body>
+  </worldbody>
+</mujoco>

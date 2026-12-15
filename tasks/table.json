@@ -1,0 +1,6 @@
+{
+  "task": "找到桌子下面的红色箱子，靠近到距箱子中心约 1.2 米以内再报告。",
+  "target": "crate",
+  "max_distance_m": 1.2,
+  "min_visible_fraction": 0.005
+}

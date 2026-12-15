@@ -1,0 +1,86 @@
+import json
+import math
+from contextlib import closing
+
+import pytest
+
+from eaglehound.__main__ import ROOT, Demo
+from eaglehound.core import Trajectory, Waypoint
+from eaglehound.experiment import Experiment, Task
+from eaglehound.harness import run
+
+pytestmark = pytest.mark.simulation
+
+
+@pytest.fixture
+def room():
+    pytest.importorskip("mujoco")
+    from sim.mujoco import Room
+
+    with closing(Room()) as env:
+        yield env
+
+
+def move(*points):
+    return Trajectory(
+        action="trajectory",
+        waypoints=tuple(Waypoint(x=x, y=y, z=z, yaw=yaw) for x, y, z, yaw in points),
+    )
+
+
+def test_demo_with_rendered_evidence(tmp_path, room):
+    from sim.mujoco import Inspector
+
+    annotation = Task.model_validate_json((ROOT / "tasks/table.json").read_bytes())
+    exp = Experiment(tmp_path, Inspector(room), annotation)
+    result = run(
+        room,
+        Demo(ROOT / "sim/mujoco/demo.json"),
+        exp,
+        task=annotation.task,
+        prompt="test",
+        max_turns=4,
+        seconds=60,
+        metadata={"mode": "scripted"},
+    )
+    assert result["success"] and result["initially_hidden"] and result["translated"]
+    assert result["turns"] == 4
+    assert room.get_state().motion == "stopped"
+    assert (exp.path / "1.png").read_bytes() != (exp.path / "2.png").read_bytes()
+    assert json.loads((exp.private / "4.json").read_text())["distance_m"] == pytest.approx(0.95)
+    assert (exp.path / "index.html").is_file()
+
+
+def test_duplicate_old_invalid_stopped(room):
+    action = move((0.5, 0, 0, 0))
+    first = room.observe()
+    second = room.observe()
+    assert room.execute(action, frame_id=first.frame_id).status == "rejected"
+    assert room.execute(action, frame_id=second.frame_id).status == "completed"
+    assert room.execute(action, frame_id=second.frame_id).status == "rejected"
+    for bad in [move((0, 0, 1, 0)), move((0, 0, 0, 4)), move((0.85, 0, 0, 0), (0, 0, 0, 0))]:
+        assert room.execute(bad, frame_id=room.observe().frame_id).status == "rejected"
+    active = room.observe()
+    room.stop()
+    assert room.execute(action, frame_id=active.frame_id).status == "rejected"
+    assert room.get_state().odometry.x == pytest.approx(0.5)
+
+
+def test_collision_returns_last_valid_pose(room):
+    action = move((1, 0, 0, 0))
+    assert room.execute(action, frame_id=room.observe().frame_id).status == "completed"
+    outcome = room.execute(action, frame_id=room.observe().frame_id)
+    assert outcome.status == "blocked"
+    assert 0 < outcome.actual[-1].x < 1
+    assert room.get_state().odometry.x == pytest.approx(1 + outcome.actual[-1].x)
+    # Door plane at y=1.90 m minus the 0.20 m robot radius.
+    clearance = 1.90 - 0.20 - room.get_state().odometry.x
+    assert 0 <= clearance <= room.config["step_m"] + 1e-6
+
+
+def test_all_points_use_one_frame(room):
+    action = move((0.25, 0, 0, -math.pi / 2), (0.5, 0.25, 0, 0))
+    result = room.execute(action, frame_id=room.observe().frame_id)
+    assert result.status == "completed"
+    pose = room.get_state().odometry
+    assert (pose.x, pose.y, pose.yaw) == pytest.approx((0.5, 0.25, 0))

@@ -1,0 +1,19 @@
+[project]
+name = "eaglehound"
+version = "0.1.0"
+description = "A model-independent harness for embodied search experiments"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.27,<1", "pydantic>=2.10,<3"]
+
+[project.optional-dependencies]
+mujoco = ["mujoco==3.11.0", "numpy>=2,<3", "pillow>=11"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["simulation: requires the mujoco extra and working OpenGL"]
+
+[tool.ruff]
+line-length = 100
