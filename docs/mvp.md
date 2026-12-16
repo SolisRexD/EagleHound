@@ -15,7 +15,7 @@
 | `eaglehound/core.py` | 数据类型、环境与决策接口、决策校验 | 一组合法和非法消息样例，不依赖仿真器和模型 SDK |
 | `sim/mujoco/` | 场景、相机、地面运动、碰撞检查和独立真值读取入口 | 固定动作后画面变化，碰到柜门前停止并反馈实际位移 |
 | `eaglehound/model.py`、`prompts/` | 组织图文请求、接收模型回复 | 本地 HTTP 服务校验请求图像、反馈和响应解析 |
-| `eaglehound/harness.py`、`eaglehound/journal.py`、`eaglehound/__main__.py` | 任务输入、循环、历史、预算、终止和组装 | 用假环境和预录响应覆盖多轮反馈、异常退出 |
+| `eaglehound/harness.py`、`eaglehound/journal.py`、`eaglehound/spatial.py`、`eaglehound/__main__.py` | 任务输入、循环、历史、预算、终止和组装 | 用假环境和预录响应覆盖多轮反馈、异常退出 |
 | `eaglehound/live.py`、`eaglehound/view.py` | 相机时钟、异步请求、途中暂停与可选第一人称窗口 | 过期取消、慢响应不积压、无里程计的多图传输和中断恢复 |
 | `eaglehound/experiment.py`、`tasks/` | 私有任务标注、独立判分、实验记录 | 误报、遮挡、超距、成功四类样例 |
 

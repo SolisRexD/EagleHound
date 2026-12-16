@@ -105,6 +105,11 @@ def main() -> int:
     tasks.add_argument("--task-file", type=Path, help="Annotated task JSON for the selected scene")
     parser.add_argument("--prompt", type=Path, help="Override the selected mode's instructions")
     parser.add_argument("--journal", action="store_true", help="Use public notes plus one action")
+    parser.add_argument(
+        "--spatial",
+        action="store_true",
+        help="Add view recall and motion descriptions (implies --journal)",
+    )
     parser.add_argument("--no-odometry", action="store_true", help="Hide pose and measured motion")
     parser.add_argument(
         "--reobserve-m", type=float, help="Stop for fresh RGB after this path length"
@@ -116,6 +121,7 @@ def main() -> int:
     parser.add_argument("--seconds", type=float, default=180)
     parser.add_argument("--output", type=Path, default=Path("runs"))
     args = parser.parse_args()
+    args.journal = args.journal or args.spatial
     if args.manual:
         args.live = args.view = True
     if args.max_turns is None:
@@ -168,6 +174,8 @@ def main() -> int:
         task = annotation.task
     default_prompt = ROOT / "prompts" / ("journal.md" if args.journal else "search.md")
     prompt = (args.prompt or default_prompt).read_text(encoding="utf8")
+    if args.spatial:
+        prompt += "\n" + (ROOT / "prompts/spatial.md").read_text(encoding="utf8")
     if args.live:
         prompt += "\n" + (ROOT / "prompts/live.md").read_text(encoding="utf8")
     try:
@@ -199,6 +207,7 @@ def main() -> int:
             "max_turns": args.max_turns,
             "seconds": args.seconds,
             "journal": args.journal,
+            "spatial": args.spatial,
             "metadata": {
                 "backend": "mujoco",
                 "version": version("mujoco"),

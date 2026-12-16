@@ -12,14 +12,14 @@ from eaglehound.__main__ import main
 
 
 @pytest.mark.simulation
-@pytest.mark.parametrize("variant", ["baseline", "visual", "journal", "live"])
+@pytest.mark.parametrize("variant", ["baseline", "visual", "journal", "live", "spatial"])
 def test_local_http_round_trip(monkeypatch, tmp_path, variant):
     pytest.importorskip("mujoco")
     requests = []
     checks = []
     flags = [] if variant == "baseline" else ["--no-odometry", "--reobserve-deg", "60"]
-    if variant == "journal":
-        flags.append("--journal")
+    if variant in ("journal", "spatial"):
+        flags.append("--" + variant)
     actions = [
         {"action": "trajectory", "waypoints": [{"x": 0, "y": 0, "z": 0, "yaw": 1.5}]},
         {"action": "finish", "result": "failed", "reason": "scripted response"},
@@ -34,7 +34,7 @@ def test_local_http_round_trip(monkeypatch, tmp_path, variant):
             else:
                 text = json.dumps(actions[len(requests)])
                 requests.append((self.path, body))
-            if variant == "journal":
+            if variant in ("journal", "spatial"):
                 text = "面前有蓝色箱子，查看左边。\n" + text
             reply = json.dumps(
                 {
@@ -120,7 +120,11 @@ def test_local_http_round_trip(monkeypatch, tmp_path, variant):
             assert sent[-1] == (path / f"{event['frame_id']}.png").read_bytes()
             assert json.loads(text)["state"]["odometry"] is None
             continue
-        if variant == "journal":
+        if variant == "spatial":
+            assert "位姿未知" in text and "1.047" not in text
+            assert ("面前有蓝色箱子" in text) == (frame == 2)
+            assert ("请求：原地，左转85.94°" in text) == (frame == 2)
+        elif variant == "journal":
             assert "查看房间" in text and f"当前 #{frame} 位姿未知" in text
             assert ("面前有蓝色箱子" in text) == (frame == 2)
             assert ("请求：(0, 0, 0) m / +85.9°" in text) == (frame == 2)
@@ -137,7 +141,11 @@ def test_local_http_round_trip(monkeypatch, tmp_path, variant):
     if variant == "baseline":
         assert ctx["history"][0]["feedback"]["status"] == "completed"
     else:
-        assert '"actual": null' in text and "reobserve" in text
+        if variant == "spatial":
+            assert "提前停下重新观测" in text and "实际位移与转角未知" in text
+            assert "左转60°" not in text and "机位相对现在" not in text
+        else:
+            assert '"actual": null' in text and "reobserve" in text
         track = json.loads((path / "private/trajectory.json").read_bytes())
         assert len(track) == 2 and track[-1]["yaw"] == pytest.approx(1.04719755)
     second = events[1]["frame_id"]

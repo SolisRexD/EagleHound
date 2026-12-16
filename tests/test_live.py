@@ -98,7 +98,9 @@ def episode(monkeypatch, tmp_path):
     monkeypatch.setattr(Camera, "tick", tick)
     monkeypatch.setattr("eaglehound.live.monotonic", lambda: clock)
 
-    def run(model, *, monitor=None, seconds=20, journal=False, changed=False, **config):
+    def run(
+        model, *, monitor=None, seconds=20, journal=False, spatial=False, changed=False, **config
+    ):
         env = World()
         env.changed = changed
         task = Task(task="find", target="private-label", max_distance_m=1, min_visible_fraction=0.1)
@@ -112,6 +114,7 @@ def episode(monkeypatch, tmp_path):
                 prompt="task",
                 metadata={},
                 journal=journal,
+                spatial=spatial,
                 seconds=seconds,
                 max_turns=2,
                 watch_prompt="monitor",
@@ -141,17 +144,19 @@ def test_uniform_input_and_replay(episode):
     assert "第一人称连续回放" in (exp.path / "index.html").read_text(encoding="utf8")
 
 
-def test_monitor_only_pauses_its_own_motion_and_reobserves(episode):
+@pytest.mark.parametrize("spatial", [False, True])
+def test_monitor_only_pauses_its_own_motion_and_reobserves(episode, spatial):
     monitor = Model(GO, PAUSE)
     planner = Model("scan\n" + MOVE, "check\n" + DONE)
-    env, exp, result = episode(planner, monitor=monitor, journal=True)
+    env, exp, result = episode(planner, monitor=monitor, journal=not spatial, spatial=spatial)
     assert env.position == 4 and result["success"]
     assert [images for _, images in monitor.calls] == [(b"1", b"2"), (b"3", b"4")]
     first = exp.events[0]
     assert first["pause"] == "watch" and first["feedback"]["status"] == "interrupted"
     assert first["checks"][-1]["verdict"]["observation"] == "new object"
     context, images = planner.calls[1]
-    assert "new object" in context and "interrupted" in context and images[-1] == b"4"
+    assert "new object" in context and images[-1] == b"4"
+    assert ("执行：中断" if spatial else "interrupted") in context
     assert exp.events[1]["state"]["motion"] == "idle"
 
 

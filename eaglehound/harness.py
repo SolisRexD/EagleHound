@@ -10,9 +10,21 @@ from .core import Environment, Finish, Observation, parse_decision
 from .experiment import Experiment, dump
 from .journal import journal_context, pose, request_summary, split_entry
 from .model import Model, ModelError
+from .spatial import spatial_context, view_key
 
 
-def context_for(task, caps, obs: Observation, history, journal):
+def history_entry(obs: Observation, journal, spatial):
+    entry = {"frame_id": obs.frame_id}
+    if spatial:
+        entry.update(view_key=view_key(obs), odometry=obs.state.odometry)
+    elif journal:
+        entry["pose"] = pose(obs.state.odometry)
+    return entry
+
+
+def context_for(task, caps, obs: Observation, history, journal, spatial=False):
+    if spatial:
+        return spatial_context(task, caps, obs, history)
     if journal:
         return journal_context(task, caps, obs, history)
     return json.dumps(
@@ -64,7 +76,9 @@ def run(
     seconds: float,
     metadata: dict,
     journal: bool = False,
+    spatial: bool = False,
 ) -> dict:
+    journal = journal or spatial
     if experiment.task and experiment.task.task != task:
         raise ValueError("Task annotation does not match the requested task")
     caps = env.capabilities().model_dump()
@@ -76,6 +90,7 @@ def run(
             "requested_model": model.name,
             "instructions": prompt,
             "journal": journal,
+            "spatial": spatial,
             "capabilities": caps,
             "max_turns": max_turns,
             "seconds": seconds,
@@ -91,11 +106,10 @@ def run(
                 break
             obs = env.observe()
             experiment.observe(obs.frame_id, obs.rgb_png)
-            context = context_for(task, caps, obs, history, journal)
+            context = context_for(task, caps, obs, history, journal, spatial)
             event = {"frame_id": obs.frame_id, "context": context}
-            entry = {}
+            entry = history_entry(obs, journal, spatial)
             if journal:
-                entry = {"frame_id": obs.frame_id, "pose": pose(obs.state.odometry)}
                 event["state"] = obs.state.model_dump()
             try:
                 before = monotonic()

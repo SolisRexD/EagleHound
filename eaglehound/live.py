@@ -11,8 +11,7 @@ from pydantic import Field
 
 from .core import Finish, LiveEnvironment, Observation, Record
 from .experiment import Experiment, dump
-from .harness import context_for, parse_reply
-from .journal import pose
+from .harness import context_for, history_entry, parse_reply
 from .model import ClipModel, ModelError
 
 
@@ -227,10 +226,12 @@ async def run_live(
     metadata: dict,
     journal: bool,
     settings: LiveSettings,
+    spatial: bool = False,
     watch_prompt: str = "",
     watch_model: ClipModel | None = None,
     view=None,
 ):
+    journal = journal or spatial
     if experiment.task and experiment.task.task != task:
         raise ValueError("Task annotation does not match the requested task")
     if settings.watch_after_s and not watch_prompt:
@@ -249,6 +250,7 @@ async def run_live(
             "watch_prompt": watch_prompt,
             "watch_model": watch_model.name if settings.watch_after_s else None,
             "journal": journal,
+            "spatial": spatial,
             "max_turns": max_turns,
             "seconds": seconds,
         },
@@ -264,11 +266,9 @@ async def run_live(
                 raise TimeoutError
             obs = camera.last.obs
             experiment.observe(obs.frame_id, obs.rgb_png)
-            context = context_for(task, caps, obs, history, journal)
+            context = context_for(task, caps, obs, history, journal, spatial)
             event = {"frame_id": obs.frame_id, "context": context, "state": obs.state.model_dump()}
-            entry = {"frame_id": obs.frame_id}
-            if journal:
-                entry["pose"] = pose(obs.state.odometry)
+            entry = history_entry(obs, journal, spatial)
             try:
                 fresh = await decide(camera, model, prompt, event, deadline)
                 if not fresh:
