@@ -1,5 +1,12 @@
 # 2026-12-16 开发起点
 
+## 2026-12-16 晚：vLLM-Omni 安装已按用户要求暂停
+
+- 用户个人容器内已有 CUDA 13.0（`/usr/local/cuda` 指向 `/usr/local/cuda-13.0`）、Python 3.12.3 和 `/root/.local/bin/uv`。用户确认已有代理；本次非交互 SSH 未确认代理生效。下次先确认代理用法和下载速度，勿重装系统 CUDA，勿提交代理地址、凭据或 SSH 配置。系统 CUDA 与虚拟环境所需的 PyTorch 等依赖是两回事。
+- 容器已有 `/root/vllm-omni`，官方仓库浅克隆，标签 `v0.34.0`，提交 `06a28821a7f72bdb436c3df656b10f67fded0846`，detached HEAD，源码未改。独立环境为该目录下的 `.venv`，不要重复克隆或清缓存。未改 EagleHound 运行代码。
+- 目标为可编辑安装 vLLM-Omni，匹配 `vllm==0.34.0`、`torch==2.14.0`。先尝试 cu130 下载源，后尝试 PyPI；按要求中断后已确认该目录无运行中的 uv 进程。停止时 `.venv` 可查到 `vllm-omni==0.34.0` 元数据，未查到 `vllm` 和 `torch`，**安装不完整**。未启动服务、下载模型权重或使用 GPU。
+- 待用户决定继续后：进入上述目录，先用 `.venv/bin/python` 和 `uv pip check --python .venv/bin/python` 核对现状；确认代理与包源再补齐依赖。随后隐藏 GPU 验证导入和 `tests/entrypoints/openai_api/test_serving_video_stream.py` 的 CPU 测试。容器源码内 `docs/serving/video_stream_api.md` 描述了视频输入和 `video.frames.consumed` 事件。真实模型测试另行按共享 GPU 规则申请。
+
 ## 流式 Agent 交接（设计阶段）
 
 - 下一轮从 `docs/agent.md` 开始。保留 `--live` 作对照，优先验证同一 Agent 途中改动作和用户改目标，不添加独立观察模型。尚未接入 vLLM-Omni。推理使用个人容器，不是仿真容器或宿主机；连接信息见本机 `.agent-workbench/STATE.local.md`（不提交）。
