@@ -8,6 +8,8 @@ EagleHound 是面向具身智能研究的运行框架。第一版围绕自然语
 
 **换机器继续实验：** [教研室交接与复现](docs/handoff.md) · 包含离线自检、模型接入、视角记忆对照和动作理解诊断。
 
+**下一版设计（尚未实现）：** [一个持续看画面、调用工具的 Agent](docs/agent.md) · 以 vLLM-Omni 为首个视频后端。
+
 | 起点 · 第一人称 | 转向后 · 第一人称 | 结束时 · 仅评估端 |
 | --- | --- | --- |
 | ![起点视野中的蓝箱](docs/images/start.png) | ![桌下的红箱](docs/images/table.png) | ![机器人轨迹俯视图](docs/images/track.png) |
