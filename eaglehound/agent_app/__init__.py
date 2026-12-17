@@ -22,6 +22,7 @@ from .inference import (
     TurnFinished,
 )
 from .runtime import Agent, AgentEvent
+from .websocket import WebSocketInferenceSession
 
 __all__ = [
     "DEFAULT_HOLLOW_KNIGHT_KEYS",
@@ -47,6 +48,7 @@ __all__ = [
     "ToolDefinition",
     "ToolResult",
     "TurnFinished",
+    "WebSocketInferenceSession",
     "WindowsInputDriver",
     "WindowsScreenCapturer",
 ]
