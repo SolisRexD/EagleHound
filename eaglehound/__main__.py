@@ -85,6 +85,7 @@ def main() -> int:
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--demo", action="store_true", help="Run an offline scripted smoke test")
     sources.add_argument("--manual", action="store_true", help="Keyboard control in first person")
+    sources.add_argument("--desktop", action="store_true", help="Open the Agent Workbench GUI")
     parser.add_argument("--live", action="store_true", help="Run a continuous camera clock")
     parser.add_argument("--view", action="store_true", help="Show first-person RGB in a window")
     parser.add_argument("--fps", type=int, help="Camera ticks per simulated second (default 24)")
@@ -100,6 +101,12 @@ def main() -> int:
     parser.add_argument("--watch-base-url", help="Separate endpoint; uses EAGLEHOUND_WATCH_API_KEY")
     parser.add_argument("--model", default=os.getenv("EAGLEHOUND_MODEL"))
     parser.add_argument("--base-url", default=os.getenv("EAGLEHOUND_BASE_URL"))
+    parser.add_argument("--stream", action="store_true", help="Use an SSE streaming inference endpoint")
+    parser.add_argument(
+        "--stream-endpoint",
+        default="/responses",
+        help="Endpoint path for --stream (default /responses)",
+    )
     tasks = parser.add_mutually_exclusive_group()
     tasks.add_argument("--task", help="Free-text, unscored task")
     tasks.add_argument("--task-file", type=Path, help="Annotated task JSON for the selected scene")
@@ -121,6 +128,16 @@ def main() -> int:
     parser.add_argument("--seconds", type=float, default=180)
     parser.add_argument("--output", type=Path, default=Path("runs"))
     args = parser.parse_args()
+    if args.desktop:
+        from .agent_app.gui import run_gui
+
+        return run_gui(
+            args.base_url,
+            args.model,
+            os.getenv("EAGLEHOUND_API_KEY", ""),
+            stream=args.stream,
+            endpoint=args.stream_endpoint,
+        )
     args.journal = args.journal or args.spatial
     if args.manual:
         args.live = args.view = True

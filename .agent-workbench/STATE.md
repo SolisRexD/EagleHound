@@ -9,7 +9,16 @@
 
 ## 流式 Agent 交接（设计阶段）
 
-- 下一轮从 `docs/agent.md` 开始。保留 `--live` 作对照，优先验证同一 Agent 途中改动作和用户改目标，不添加独立观察模型。尚未接入 vLLM-Omni。推理使用个人容器，不是仿真容器或宿主机；连接信息见本机 `.agent-workbench/STATE.local.md`（不提交）。
+- 当前主架构见 `docs/architecture.md`：三块分别是推理、智能体程序、身体抽象。推理基于容器内 vLLM-Omni；智能体兼容流式推理和普通 API，普通 API 是文明 VI 等低频游戏的正式后端，不是旧接口兼容旁路；身体提供观察、工具、执行反馈，并在内部处理动作控制与快速反应/安全规则。旧 `core/live/harness/model` 允许迁移，不维护第二套主循环。`docs/agent.md` 保留为早期草案，下一轮以三块架构为准。
+- 远端 `lab-09-dyy:/root/vllm-omni` 已续接并提交安全启动器，提交 `63bd50cc711b757352e46a0a1c6cb31dd05e7f1f`。当前环境已确认 `vllm==0.34.0`、`vllm-omni==0.34.0`、`torch==2.14.0+cu130`、Python 3.12.3；选择的首个权重是官方支持的 `Qwen/Qwen3-Omni-30B-A3B-Instruct`，未下载权重、未启动服务。`/root/vllm-omni/tools/launch_qwen3_omni_safe.sh` 默认 dry-run，要求 2 张 GPU、每卡至少 28 GiB 空闲；检查到 8 张卡均有计算进程或归属不明，因此安全拒绝启动，不杀进程。
+- 2026-12-17 用户确认 GPU3 空闲后，直连 `root@10.13.0.9:22009` 复核：GPU3 UUID 为 `GPU-65b7ecd9-a6bb-b087-8492-051076f1be14`，约 31.4 GiB free、无计算进程。已向 `/root/vllm-omni` 发起一次单卡 `Qwen/Qwen3-Omni-30B-A3B-Instruct` 启动（`CUDA_VISIBLE_DEVICES=3`，端口 8091，日志 `logs/qwen3-omni-gpu3.log`）；截至记录时服务端口尚未监听，SSH 响应变慢，仍需容器恢复后确认加载成功或显存/下载失败。未重复启动、未触碰其他 GPU。
+- 同日稍后容器恢复响应，GPU3 仍为 `504 MiB used / 32103 MiB free` 且无计算进程，确认上一次单卡启动未成功。用户反馈当前有多张空闲卡后，又发起一次由安全启动器自动挑选两张空闲卡的后台启动（端口 8091，日志 `logs/qwen3-omni-launch.log`）；截至当前端口仍未监听，远端 `nvidia-smi`/SSH 再次出现长时间阻塞，未再重复启动。
+- 端口判断修正：此前从本机访问 `http://10.13.0.9:8091` 只验证了容器/宿主机外部是否暴露 8091，不能证明容器内 `127.0.0.1:8091` 没有服务。后续应优先在容器内用 `curl 127.0.0.1:8091/health`，或建立 `ssh -L 本地端口:127.0.0.1:8091 -p 22009 root@10.13.0.9` 隧道再测；若使用实验室 `pt` 转发，则确认其主机端口与容器端口的映射关系。
+- 后续实际尝试容器内 `curl/ss/pgrep` 检查时，SSH 能建立连接但远程命令持续不返回；因此目前仍不能把“外部端口未暴露”解释为“容器内无服务”，也不能确认 vLLM 进程状态。
+- 2026-12-17 自动排查已定位启动根因：宿主机 `lab-09-dyy` 容器正常运行，但经容器 SSH 的远程命令链异常；通过宿主机 `docker exec lab-09-dyy` 可正常检查和启动。第一次失败是 `docker exec` 环境 `PATH` 为空，找不到实际安装在 `/root/vllm-omni/.venv/bin/vllm` 的命令。第二次失败是容器无代理，日志报 `[Errno 101] Network is unreachable` 访问 Hugging Face。
+- 宿主机 `mihomo` 的混合代理 `0.0.0.0:7890` 可由容器网关 `172.25.0.1:7890` 访问；已用该代理验证 Hugging Face 可达。当前 vLLM 已通过 `CUDA_VISIBLE_DEVICES=2,3` 启动，进程 PID `19035`，正在下载/加载 `Qwen/Qwen3-Omni-30B-A3B-Instruct`；日志 `logs/qwen3-omni-proxy.log` 已无网络错误，模型缓存约 5.0 GiB，端口 8091 尚未监听，仍在初始化。
+- 随后用户要求停止慢速下载并换镜像/梯子：已停止 PID `19035`，确认 GPU2 已被其他进程占用；空闲卡改为 GPU3、4、5、6、7。测试 `hf-mirror.com` 可访问但对该模型元数据返回 308 重定向到 Hugging Face，最近 30 秒缓存无增长，因此又停止镜像启动进程，当前未保留 vLLM 进程。已有部分模型缓存和多个 `.incomplete` 分片可续传。宿主机没有可识别的 `magic on` 命令入口；现有可用网络入口是宿主机 mihomo `:7890`。
+- 保留 `--live` 作对照，优先验证同一 Agent 途中改动作和用户改目标，不添加独立观察模型。推理使用个人容器，不是仿真容器或宿主机；连接信息见本机 `.agent-workbench/STATE.local.md`（不提交）。
 - 一次本机 MuJoCo 无里程计探测：从默认起点以 24 Hz 右转 π 共 48 步。公开 RGB 中仅第 13–35 步检出红色像素（R > 60 且 R > 3G、R > 3B）。若第 12 步发起推理、第 36 步才再次取最新帧，会遗漏途中线索。下一轮应区分「不积压推理请求」与「丢弃途中画面」，用近期抽帧对照只看最新帧。这不是模型识别或叫停结果。
 
 ## 项目与环境
@@ -41,3 +50,23 @@
 - 入口见 `docs/handoff.md`。同步与连续相机共用 `--spatial`；历史机位只来自公开里程计，不把请求当作运动测量。严格重复的 PNG 可唤回旧笔记，不等于同一机位或视觉定位。
 - 本地 `runs/spatial-probe-20261216/index.html` 含 9 条首图测试、288 条动作诊断和 3 局未通过的本地 8B 搜索。换机用 `.agent-workbench/tools/motion_probe.py` 重跑，保留其中 272 条当前版动作题及 9 条首图问题；不复刻同向索引加入前的 16 条中间版题目。
 - 本轮受影响的 harness、live、spatial、loopback 共 32 项通过，Ruff 通过。对照结论与限制见交接文档。切勿将合成理想里程计的问答分数视作无里程计导航成功率。
+
+## 2026-12-17 Agent 主路径已实现
+
+- `eaglehound.agent_app` 现在是新的交互主路径：`Agent` 统一处理用户插话、工具调用、动作取消和迟到输出过滤；`Body` 隔离观察与执行；`InferenceSession` 统一普通请求/响应与 SSE 流式事件。
+- `python -m eaglehound --desktop` 无配置启动离线假身体 GUI；配置 `EAGLEHOUND_BASE_URL` / `EAGLEHOUND_MODEL` 后由 `HTTPInferenceSession` 连接 Responses 或 Chat Completions endpoint，`--stream` 开启 SSE。
+- 旧 `--live` MuJoCo Harness 保留为实验回放/独立评分基线；迁移边界和下一步 Body 适配见 `docs/agent-ui.md` 与 `docs/architecture.md`。
+- 2026-12-17 验证：Ruff 全仓相关代码通过，pytest 69 项通过。
+
+## 2026-12-17 Agent/Body 三块原型整合
+
+- `eaglehound/agent_app` 已形成新交互主路径：`Agent`、`InferenceSession`、`StandardAPIAdapter`、`HTTPInferenceSession`、SSE 事件、Tk GUI 和离线 Fake 实现；普通请求/响应后端与流式后端共用同一 Agent 语义。
+- `eaglehound/agent_app/game_body.py` 提供当前唯一桌面游戏 Body 原型：Windows 截图、`SendInput` 键鼠、可配置逻辑键位、动作超时自动松键和取消时释放；已清理未接入的第二套 `eaglehound/body/` 原型。
+- 游戏联调已暂停，尚未打开空洞骑士，也未对真实桌面发送输入。下一次联调前需要用户确认游戏窗口标题、焦点和键位配置；先用 Fake 后端继续开发。
+- 旧 `core.py`、`live.py`、`harness.py`、`model.py` 仍是历史实验路径，尚未完全迁移；暂时保留用于 MuJoCo 回放和评分基线。下一步应将 MuJoCo 执行适配为新 Body，并让新 Agent 成为唯一决策循环，再删除重复入口。
+- 本轮本地验证：`uv run --frozen python -m pytest -q` 通过 69 项；`uv run --frozen ruff check eaglehound tests` 通过。
+
+## 2026-12-17 游戏联调暂停
+
+- 用户已退出《空洞骑士》，当前没有进行真实窗口截图、键鼠注入、多屏坐标、窗口焦点或改键验证。后续需要这些验证时先通知用户打开游戏。
+- 本地 Agent/InferenceSession/Body 原型和离线测试已完成；远端 vLLM-Omni 安全启动器保持 dry-run，GPU 仍需后续重新检查。

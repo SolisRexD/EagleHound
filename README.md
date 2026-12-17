@@ -8,7 +8,7 @@ EagleHound 是面向具身智能研究的运行框架。第一版围绕自然语
 
 **换机器继续实验：** [教研室交接与复现](docs/handoff.md) · 包含离线自检、模型接入、视角记忆对照和动作理解诊断。
 
-**下一版设计（尚未实现）：** [一个持续看画面、调用工具的 Agent](docs/agent.md) · 以 vLLM-Omni 为首个视频后端。
+**Agent Workbench 已提供：** 可取消的 Agent 会话、普通 Responses API / SSE 流式适配，以及支持用户插话的 Tk 工作台。架构说明见 [三块架构](docs/architecture.md)。
 
 | 起点 · 第一人称 | 转向后 · 第一人称 | 结束时 · 仅评估端 |
 | --- | --- | --- |
@@ -26,6 +26,21 @@ cd EagleHound
 uv sync --frozen --extra mujoco
 uv run --frozen --extra mujoco python -m eaglehound --demo
 ```
+
+### Agent Workbench
+
+工作台不依赖 MuJoCo。它把用户对话、模型增量输出、当前状态和动作日志分栏显示；新消息会立即取消旧请求，迟到的模型输出不会继续触发动作。
+
+```powershell
+$env:EAGLEHOUND_BASE_URL = "http://127.0.0.1:8000/v1"
+$env:EAGLEHOUND_MODEL = "your-model"
+$env:EAGLEHOUND_API_KEY = ""
+uv run --frozen python -m eaglehound --desktop
+```
+
+不设置这三个变量也可以直接启动离线假身体工作台；配置齐全时，工作台自动使用真实 HTTP 会话。
+
+默认使用普通 `POST /responses`。对支持 SSE 的网关，可使用 `--stream --stream-endpoint /responses`；兼容 Chat Completions 的网关可把 endpoint 改为 `/chat/completions`。流式适配器识别 Responses API 的 `response.output_text.delta` 事件和常见 Chat Completions chunk；身体工具通过 `eaglehound.agent_app.ToolDefinition` 接入，GUI 右侧工作区为实时画面预留。
 
 打开终端输出的 `runs/<id>/index.html`，逐轮对照相机图、俯视轨迹、提示词、动作和反馈。默认任务是靠近桌下的红箱，脚本依次转向、平移两次并报告找到。预期共 4 轮，`success=true`、`initially_hidden=true`、`translated=true`。
 
