@@ -53,9 +53,10 @@ model = ""
 manual_file = "brain_manual.md"
 default_order = "m=R向右探索寻找出口或井口；出现对话弹窗立刻m=S连续a=J翻页；遇墙先m=L退到左悬台下方用j=1跳上；遇怪停步a=A反击后撤"
 interval_ms = 1200
-max_tokens = 96
+max_tokens = 140
 timeout_ms = 10000
 temperature = 0.2
+disable_thinking = true
 
 [keymap]
 left = "left"

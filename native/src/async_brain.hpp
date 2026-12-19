@@ -19,10 +19,12 @@ struct BrainConfig {
     std::string model;            // e.g. gpt-4o / claude-sonnet-4-5 / qwen-vl-max (also reads EAGLEHOUND_BRAIN_MODEL)
     std::string system_manual;    // full domain encyclopedia loaded from brain_manual_file
     std::string default_order;    // fallback tactical order before first API reply (or when offline)
-    int interval_ms = 2200;       // periodic background brain tick interval
-    int max_tokens = 200;         // brain reply cap (short, crisp visual-conditioned directive)
+    int interval_ms = 1500;       // periodic background brain tick interval
+    int max_tokens = 320;         // leave headroom for reasoning_content on thinking models
     int timeout_ms = 12000;       // HTTP request timeout
     float temperature = 0.2f;
+    std::string reasoning_effort; // optional: "none" / "minimal" / "low"
+    bool disable_thinking = false; // sends "enable_thinking": false for Qwen/compatible fast APIs
 };
 
 // Non-blocking asynchronous "Big Brain" (System-2) running on its own thread.

@@ -214,8 +214,14 @@ bool AsyncBrain::call_chat_completions(const std::vector<uint8_t>& jpeg, const s
     std::ostringstream body;
     body << "{\"model\":" << json::quote(cfg_.model)
          << ",\"max_tokens\":" << cfg_.max_tokens
-         << ",\"temperature\":" << cfg_.temperature
-         << ",\"messages\":["
+         << ",\"temperature\":" << cfg_.temperature;
+    if (!cfg_.reasoning_effort.empty()) {
+        body << ",\"reasoning_effort\":" << json::quote(cfg_.reasoning_effort);
+    }
+    if (cfg_.disable_thinking) {
+        body << ",\"enable_thinking\":false";
+    }
+    body << ",\"messages\":["
          << "{\"role\":\"system\",\"content\":" << json::quote(sys_prompt) << "},"
          << "{\"role\":\"user\",\"content\":["
          << "{\"type\":\"text\",\"text\":" << json::quote(user_prompt) << "},"

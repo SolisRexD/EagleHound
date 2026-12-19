@@ -142,6 +142,8 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "max_tokens") out.brain.max_tokens = std::clamp(std::atoi(val.c_str()), 32, 1024);
             else if (key == "timeout_ms") out.brain.timeout_ms = std::clamp(std::atoi(val.c_str()), 2000, 60000);
             else if (key == "temperature") out.brain.temperature = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.5f);
+            else if (key == "reasoning_effort") out.brain.reasoning_effort = unquote(val);
+            else if (key == "disable_thinking") out.brain.disable_thinking = parse_bool(val, false);
         } else if (section == "keymap") {
             out.keymap[key] = unquote(val);
         } else if (section == "macros") {
