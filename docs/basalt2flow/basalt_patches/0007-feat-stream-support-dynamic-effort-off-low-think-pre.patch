@@ -1,0 +1,151 @@
+From cca5251f3bb5b8632f2552e3bcb9cd894169e976 Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sat, 19 Dec 2026 22:37:35 +0800
+Subject: [PATCH 7/8] feat(stream): support dynamic effort off<->low <think>
+ prefill, tool_start prefetch, and Turn-1 user framing
+
+---
+ serve/stream.py                    | 39 ++++++++++++++++++++---------
+ serve/tests/test_stream_gateway.py | 40 ++++++++++++++++++++++++++++--
+ 2 files changed, 65 insertions(+), 14 deletions(-)
+
+diff --git a/serve/stream.py b/serve/stream.py
+index 5af4921..2a4373b 100644
+--- a/serve/stream.py
++++ b/serve/stream.py
+@@ -222,17 +222,18 @@ class StreamSession:
+         pt = PromptText(None, prompt, plain=plain, cuts=cuts)
+         root = self.sess.start(prompt, self.grammar, 1,
+                                spans=pt.byte_spans(), cuts=pt.byte_cuts())
+-        self.user_open = True
++        self.user_open = not prompt.endswith("<|im_end|>\n")
+         self.assistant_open = False
+         self.session_ready = True
+         self.emit({"type": "ready", "root_len": root})
+ 
+     def _frame(self, meta: dict, payload: bytes) -> None:
+         fmt = 0 if meta.get("fmt", "rgb") == "rgb" else 1
++        close_text = meta.get("text", "\n")
+         pos, vis, ms = self.sess.frame(payload, int(meta["w"]), int(meta["h"]),
+-                                       meta.get("text", "\n"), fmt=fmt)
+-        self.assistant_open = "assistant" in meta.get("text", "")
+-        self.user_open = not self.assistant_open
++                                       close_text, fmt=fmt)
++        self.assistant_open = "assistant" in close_text
++        self.user_open = not self.assistant_open and "<|im_end|>" not in close_text
+         self.emit({"type": "frame_ok", "pos": pos, "vis_tokens": vis, "encode_ms": ms})
+ 
+     def _send_frame_pair_payload(self, meta: dict, payload: bytes) -> None:
+@@ -261,7 +262,7 @@ class StreamSession:
+         pos, vis, ms = self.sess.frame_pair_recv()
+         close_text = meta.get("text", "\n")
+         self.assistant_open = "assistant" in close_text
+-        self.user_open = not self.assistant_open
++        self.user_open = not self.assistant_open and "<|im_end|>" not in close_text
+         self.emit({"type": "frame_ok", "pos": pos, "vis_tokens": vis, "encode_ms": ms, "pair": True})
+ 
+     def _frame_pair(self, meta: dict, payload: bytes) -> None:
+@@ -269,19 +270,31 @@ class StreamSession:
+         self._frame_pair_wait(meta)
+ 
+     def _step(self, msg: dict) -> None:
++        from serve.models.qwen4_encoding import IM_END, IM_START, THINK_C, THINK_O, Qwen4ChatEncoder
++        effort = msg.get("effort", self.effort)
++        thinking = effort != "off"
+         if not self.assistant_open:
+-            # a step decodes an assistant reply: open the turn when the last append left it closed
+-            from serve.models.qwen4_encoding import IM_END, IM_START
+-            self.sess.user(f"\n{IM_END}\n{IM_START}assistant\n", plain=False, keep_stop=True)
++            prefix = f"\n{IM_END}\n" if self.user_open else ""
++            if effort != self.effort or thinking:
++                text = Qwen4ChatEncoder.REASONING_INSTRUCTIONS.get(effort)
++                if text:
++                    prefix += f"{IM_START}system\n{text}{IM_END}\n"
++            self.effort = effort
++            prefix += f"{IM_START}assistant\n"
++            if thinking:
++                prefix += THINK_O
++            elif not self.grammar or self.grammar.get("kind") != "json_schema":
++                prefix += f"{THINK_O}{THINK_C}"
++            self.sess.user(prefix, plain=False, keep_stop=True)
+             self.assistant_open = True
+-        effort = msg.get("effort", self.effort)
+-        if effort != self.effort:
++            self.user_open = False
++        elif effort != self.effort:
+             tail = self._effort_tail(effort)
+             if tail:
+-                self.sess.user(tail, keep_stop=True)
++                self.sess.user(tail, plain=False, keep_stop=True)
+             self.effort = effort
+         detok = Detokenizer(self.svc.tok, self.svc.marks)
+-        parser = self.svc.dialect.parser_for_prompt([], self.svc.tok, False, self.tools,
++        parser = self.svc.dialect.parser_for_prompt([], self.svc.tok, thinking, self.tools,
+                                                     stream_tools=True, grammar=self.grammar)
+         sampling = {}
+         for key in ("temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_present",
+@@ -324,6 +337,8 @@ class StreamSession:
+             self.emit({"type": "text_delta", "text": ev.text})
+         elif ev.kind == "reasoning" and ev.text:
+             self.emit({"type": "reasoning_delta", "text": ev.text})
++        elif ev.kind == "tool_start" and ev.call is not None:
++            self.emit({"type": "tool_start", "name": ev.call.name})
+         elif ev.kind == "tool_call" and ev.call is not None:
+             self.emit({"type": "tool_call", "name": ev.call.name, "arguments": ev.call.arguments})
+ 
+diff --git a/serve/tests/test_stream_gateway.py b/serve/tests/test_stream_gateway.py
+index 89adc25..ac23cfa 100644
+--- a/serve/tests/test_stream_gateway.py
++++ b/serve/tests/test_stream_gateway.py
+@@ -263,10 +263,46 @@ class StreamGateway(unittest.TestCase):
+         finally:
+             s.close()
+         raw = bytes(self.stdin.raw)
+-        self.assertIn(b"SESS_FRAME_PAIR 4 5 1 672 378 14", raw)
+-        self.assertIn(b"<12.4 seconds>", raw)
++        self.assertIn(b"SESS_FRAME_PAIR 4 5 1 672 378 32 34", raw)
++        self.assertIn(b"\n<|im_start|>user\n<12.4 seconds>", raw)
+         self.assertTrue(any("SESS_STEP 96 temperature=0.25 penalty_repeat=1.08" in x for x in self.stdin.text))
+ 
++    def test_effort_switching_and_think_prefill(self):
++        s = self.connect()
++        try:
++            self.send_json(s, {"type": "start", "system": "play", "tools": [{"type": "function", "function": {"name": "act"}}]})
++            self.wait_command("SESS_START")
++            self.script("SESS_DONE 0 1 80 1.0 2.0 stop 0 0 0", "SESS_READY 0 79",
++                        "SESS_FRAME_OK 0 200 120 8.0",
++                        "SESS_USER_OK 0 212",
++                        "T 1", "SESS_DONE 0 1 212 30.0 10.0 stop 0 0 0",
++                        "SESS_FRAME_OK 0 340 120 8.0",
++                        "SESS_USER_OK 0 352",
++                        "T 1", "SESS_DONE 0 1 352 30.0 10.0 stop 0 0 0",
++                        "SESS_END_OK 0")
++            self.assertEqual(read_json(s)["type"], "ready")
++            img_a, img_b = b"\xff\xd8A1", b"\xff\xd8B23"
++            # Turn 1: effort="low" -> prefills Reasoning effort low + <think>
++            self.send_json(s, {"type": "frame_pair", "fmt": "jpeg", "w": 672, "h": 384, "t_sec": 0.1, "text": "\n<|im_end|>\n"})
++            s.sendall(mask_frame(ws.BINARY, struct.pack("<I", len(img_a)) + img_a + img_b))
++            self.assertEqual(read_json(s)["type"], "frame_ok")
++            self.send_json(s, {"type": "step", "max_new": 128, "effort": "low"})
++            while read_json(s)["type"] != "turn_finished":
++                pass
++            # Turn 2: effort="off" -> prefills Reasoning effort off + <think></think>
++            self.send_json(s, {"type": "frame_pair", "fmt": "jpeg", "w": 672, "h": 384, "t_sec": 0.3, "text": "\n<|im_end|>\n"})
++            s.sendall(mask_frame(ws.BINARY, struct.pack("<I", len(img_a)) + img_a + img_b))
++            self.assertEqual(read_json(s)["type"], "frame_ok")
++            self.send_json(s, {"type": "step", "max_new": 64, "effort": "off"})
++            while read_json(s)["type"] != "turn_finished":
++                pass
++            self.send_json(s, {"type": "end"})
++        finally:
++            s.close()
++        raw = bytes(self.stdin.raw)
++        self.assertIn(b"Reasoning effort is set to low.<|im_end|>\n<|im_start|>assistant\n<think>", raw)
++        self.assertIn(b"Reasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n<think></think>", raw)
++
+     def test_oversize_frame_refused(self):
+         s = self.connect()
+         try:
+-- 
+2.54.0.windows.1
+

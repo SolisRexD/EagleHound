@@ -10,6 +10,8 @@ EagleHound 是面向具身智能研究的运行框架。第一版围绕自然语
 
 **Agent Workbench 已提供：** 可取消的 Agent 会话、普通 Responses API / SSE 流式适配，以及支持用户插话的 Tk 工作台。架构说明见 [三块架构](docs/architecture.md)。
 
+**Basalt2Flow 高频流式推理与 C++20 原生控制（`basalt2flow` 分支）：** 详见 [当前进度与并行开发规划](docs/basalt2flow/PROGRESS_AND_PARALLEL_PLAN.md) · [部署与联调手册](docs/basalt2flow/RUNBOOK.md) · [Basalt 引擎补丁栈](docs/basalt2flow/basalt_patches/)。
+
 | 起点 · 第一人称 | 转向后 · 第一人称 | 结束时 · 仅评估端 |
 | --- | --- | --- |
 | ![起点视野中的蓝箱](docs/images/start.png) | ![桌下的红箱](docs/images/table.png) | ![机器人轨迹俯视图](docs/images/track.png) |

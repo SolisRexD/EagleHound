@@ -1,0 +1,49 @@
+From f58aa052cf538fcf1d96ed2970de36e339ac001a Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sat, 19 Dec 2026 22:55:20 +0800
+Subject: [PATCH 8/8] fix(stream): open <|im_start|>user header after
+ SESS_COMPACT so post-compact turns stay in-role
+
+---
+ serve/engine/process_sess.py | 4 ++--
+ serve/stream.py              | 7 ++++++-
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/serve/engine/process_sess.py b/serve/engine/process_sess.py
+index 601c86f..312c842 100644
+--- a/serve/engine/process_sess.py
++++ b/serve/engine/process_sess.py
+@@ -168,8 +168,8 @@ class SessClient:
+             raise SessError("unexpected SESS_USER reply: " + " ".join(f))
+         return int(f[2])
+ 
+-    def compact(self, summary: str) -> tuple[int, int]:
+-        self._payload("SESS_COMPACT", summary, plain=True)
++    def compact(self, summary: str, *, plain: bool = True) -> tuple[int, int]:
++        self._payload("SESS_COMPACT", summary, plain=plain)
+         f = self._read()
+         if f[0] != "SESS_COMPACT_OK":
+             raise SessError("unexpected SESS_COMPACT reply: " + " ".join(f))
+diff --git a/serve/stream.py b/serve/stream.py
+index 2a4373b..0b88c84 100644
+--- a/serve/stream.py
++++ b/serve/stream.py
+@@ -195,9 +195,14 @@ class StreamSession:
+                     self.assistant_open = False
+                     self.emit({"type": "user_ok", "pos": pos})
+                 elif kind == "compact":
+-                    root, pos = self.sess.compact(arg.get("summary", ""))
++                    from serve.models.qwen4_encoding import IM_START
++                    summary = arg.get("summary", "")
++                    root, pos = self.sess.compact(f"{IM_START}user\n", plain=False)
++                    if summary:
++                        pos = self.sess.user(summary + "\n", plain=True)
+                     self.user_open = True
+                     self.assistant_open = False
++                    self.effort = "off"
+                     self.emit({"type": "compact_ok", "root_len": root, "pos": pos})
+                 else:
+                     self.emit({"type": "error", "message": f"unknown type {kind}"})
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,1218 @@
+From c3bd2744f03a2c03dce74ed10124561c42dc3638 Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sat, 19 Dec 2026 03:36:24 +0800
+Subject: [PATCH 2/8] serve: SESS streaming session commands over the engine
+ pipe
+
+SESS_START reads a system prompt once and pins its root checkpoint; SESS_FRAME appends a picture (raw RGB wrapped as a bottom-up BMP, or compressed bytes) and its closing text in memory, the encode staying in the resident arena; SESS_STEP decodes from the held conversation, the restore path reading only the new suffix; SESS_USER appends plain-spanned text; SESS_COMPACT rewinds to the root and reads a summary; SESS_INTERRUPT ends a step at its verify-window boundary keeping the partial reply; SESS_END tears the session down. Frames arrive as read_exact binary payloads (the GENT framing), a session compiles its grammar once (Guard::begin_with), appends take no turn or media checkpoint, and a fresh START never resumes a parked conversation. The GEN/GENI/ENC paths are untouched. Verified on one RTX 5090: the sess_stream_test lifecycle passes (interrupt stop 5.5 ms, post-interrupt grammar clean), a 500-frame soak per token tier with a compact every 80 frames runs without error or unbounded drift, and the serve suite plus the grammar and conversation-restore program tests pass.
+---
+ cmake/tests_runs_kernels.cmake             |   8 +
+ include/basalt/program/grammar/guard.hpp   |   5 +
+ serve/engine/process_sess.py               | 107 ++++++++++
+ serve/tests/test_sess_client.py            |  76 +++++++
+ src/program/grammar/guard.cpp              |   9 +-
+ src/program/serve/commands.cpp             |   8 +-
+ src/program/serve/decode_loop.hpp          |   2 +-
+ src/program/serve/protocol.cpp             | 128 +++++++++--
+ src/program/serve/request.hpp              |   5 +
+ src/program/serve/request_finish.cpp       |   3 +-
+ src/program/serve/request_parse.cpp        |   6 +-
+ src/program/serve/request_prefill.cpp      |   6 +-
+ src/program/serve/request_restore.cpp      |  10 +-
+ src/program/serve/session_engine.cpp       |   5 +-
+ src/program/serve/session_request.cpp      | 210 ++++++++++++++++++
+ src/program/serve/session_request_read.cpp |  32 +++
+ src/program/serve/session_runtime.hpp      |   1 +
+ src/program/serve/state.hpp                |  31 +++
+ tests/program/sess_stream_test.py          | 236 +++++++++++++++++++++
+ 19 files changed, 848 insertions(+), 40 deletions(-)
+ create mode 100644 serve/engine/process_sess.py
+ create mode 100644 serve/tests/test_sess_client.py
+ create mode 100644 tests/program/sess_stream_test.py
+
+diff --git a/cmake/tests_runs_kernels.cmake b/cmake/tests_runs_kernels.cmake
+index 4c21727..3135e9d 100644
+--- a/cmake/tests_runs_kernels.cmake
++++ b/cmake/tests_runs_kernels.cmake
+@@ -115,6 +115,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+   set_tests_properties(split_vision_test PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77)
+ endif()
+ 
++# the SESS streaming session: start/frame/step/user/compact/interrupt over the engine pipe (one card, a vision pack)
++if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
++  basalt_gpu_test(NAME sess_stream_test
++                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/sess_stream_test.py
++                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
++  set_tests_properties(sess_stream_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
++endif()
++
+ # a seeded reply continued in a new run (solo, batch slot, a pass after a thinking budget) draws what one run draws
+ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+   basalt_gpu_test(NAME reply_seed_test
+diff --git a/include/basalt/program/grammar/guard.hpp b/include/basalt/program/grammar/guard.hpp
+index cb7df60..0ceb13c 100644
+--- a/include/basalt/program/grammar/guard.hpp
++++ b/include/basalt/program/grammar/guard.hpp
+@@ -55,6 +55,8 @@ enum class Redraw {
+     failed,     ///< a callback failed
+ };
+ 
++struct RequestGrammar;
++
+ class Guard {
+ public:
+     Guard(PackVocab vocab) : pv_(std::move(vocab)) {}
+@@ -65,6 +67,9 @@ public:
+     /// from the first answer token, the reply's thinking blocks pass (unless the request says "think": false) and the
+     /// grammar holds the answer block.
+     bool begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err);
++    /// begin with an already compiled grammar (a session compiles its schema once): the same state setup, without
++    /// the JSON parse and GBNF compile.
++    bool begin_with(const RequestGrammar& rg, const int64_t* prompt, size_t n_prompt, std::string& err);
+     bool on() const { return on_; }
+ 
+     /// Feeds out[first..rows) in order and returns the first row the grammar does not allow, or -1. The state has then
+diff --git a/serve/engine/process_sess.py b/serve/engine/process_sess.py
+new file mode 100644
+index 0000000..330bd2a
+--- /dev/null
++++ b/serve/engine/process_sess.py
+@@ -0,0 +1,107 @@
++"""The SESS streaming session client: the engine's persistent-session commands over its own pipe.
++
++A frame's bytes go through the raw buffer under the write lock, after the text wrapper is flushed, so the header line
++and the payload never interleave with other writers: the engine's reader takes the header, then exactly the payload
++bytes (the GENT framing). Text payloads carry ``plain`` spans so user data cannot inject control tokens.
++"""
++from __future__ import annotations
++
++import json
++import threading
++
++
++class SessError(RuntimeError):
++    pass
++
++
++class SessClient:
++    """One session over an engine's stdin/stdout. ``lock`` is the pipe's write lock (the server's wlock)."""
++
++    def __init__(self, stdin, stdout, lock: threading.Lock):
++        self._in = stdin
++        self._out = stdout
++        self._lock = lock
++
++    def _send(self, line: str) -> None:
++        with self._lock:
++            self._in.write(line + "\n")
++            self._in.flush()
++
++    def _read(self) -> list[str]:
++        line = self._out.readline()
++        if not line:
++            raise SessError("engine pipe closed")
++        line = line.rstrip("\n")
++        if line.startswith("ERR"):
++            raise SessError(line)
++        return line.split()
++
++    def _payload(self, head: str, text: str, plain: bool) -> None:
++        data = text.encode("utf-8")
++        mark = f" plain=0:{len(data)}" if plain else ""
++        with self._lock:
++            self._in.flush()
++            self._in.buffer.write(f"{head} {len(data)}{mark}\n".encode("utf-8") + data)
++            self._in.buffer.flush()
++
++    def start(self, system_text: str, grammar: dict | None = None, max_new: int = 8) -> int:
++        """SESS_START: read the system prompt once, keep its root checkpoint. Returns the root length."""
++        key = f" grammar={json.dumps(grammar, separators=(',', ':'))}" if grammar else ""
++        self._payload(f"SESS_START {max_new}{key}", system_text, plain=False)
++        while True:
++            f = self._read()
++            if f[0] == "SESS_READY":
++                return int(f[2])
++            if f[0] != "SESS_DONE":
++                raise SessError("unexpected SESS_START reply: " + " ".join(f))
++
++    def frame(self, rgb: bytes, w: int, h: int, close_text: str, fmt: int = 0) -> tuple[int, int, float]:
++        """SESS_FRAME: append a picture and its closing text. Returns (position, visual tokens, encode ms)."""
++        data = close_text.encode("utf-8")
++        head = f"SESS_FRAME {len(rgb)} {fmt} {w} {h} {len(data)}"
++        with self._lock:
++            self._in.flush()
++            self._in.buffer.write(head.encode("utf-8") + b"\n" + rgb + data)
++            self._in.buffer.flush()
++        f = self._read()
++        if f[0] != "SESS_FRAME_OK":
++            raise SessError("unexpected SESS_FRAME reply: " + " ".join(f))
++        return int(f[2]), int(f[3]), float(f[4])
++
++    def step(self, max_new: int = 48) -> tuple[list[int], dict]:
++        """SESS_STEP: decode from the held conversation. Returns the token ids and the SESS_DONE fields."""
++        self._send(f"SESS_STEP {max_new}")
++        ids: list[int] = []
++        while True:
++            f = self._read()
++            if f[0] == "T":
++                ids.append(int(f[1]))
++            elif f[0] == "SESS_DONE":
++                return ids, {"gen": int(f[2]), "prompt": int(f[3]), "pp_ms": float(f[4]),
++                             "dec_ms": float(f[5]), "finish": f[6]}
++            else:
++                raise SessError("unexpected SESS_STEP reply: " + " ".join(f))
++
++    def user(self, text: str) -> int:
++        self._payload("SESS_USER", text, plain=True)
++        f = self._read()
++        if f[0] != "SESS_USER_OK":
++            raise SessError("unexpected SESS_USER reply: " + " ".join(f))
++        return int(f[2])
++
++    def compact(self, summary: str) -> tuple[int, int]:
++        self._payload("SESS_COMPACT", summary, plain=True)
++        f = self._read()
++        if f[0] != "SESS_COMPACT_OK":
++            raise SessError("unexpected SESS_COMPACT reply: " + " ".join(f))
++        return int(f[2]), int(f[3])
++
++    def interrupt(self) -> None:
++        """End the running step at its next window boundary; its SESS_DONE says end=cancel."""
++        self._send("SESS_INTERRUPT")
++
++    def end(self) -> None:
++        self._send("SESS_END")
++        f = self._read()
++        if f[0] != "SESS_END_OK":
++            raise SessError("unexpected SESS_END reply: " + " ".join(f))
+\ No newline at end of file
+diff --git a/serve/tests/test_sess_client.py b/serve/tests/test_sess_client.py
+new file mode 100644
+index 0000000..bf09a7a
+--- /dev/null
++++ b/serve/tests/test_sess_client.py
+@@ -0,0 +1,76 @@
++"""The SESS client's wire format: binary frames under the write lock after the text flush, plain spans on user text."""
++import io
++import threading
++import unittest
++
++from serve.engine.process_sess import SessClient, SessError
++
++
++class FakeStdin:
++    def __init__(self):
++        self.buffer = io.BytesIO()
++        self.text_writes = []
++        self.flushes = 0
++        self.order = []
++
++    def write(self, s):
++        self.text_writes.append(s)
++        self.order.append("text")
++
++    def flush(self):
++        self.flushes += 1
++        self.order.append("flush")
++
++
++class FakeStdout:
++    def __init__(self, lines):
++        self._lines = iter(lines)
++
++    def readline(self):
++        return next(self._lines, "")
++
++
++def client(lines):
++    stdin = FakeStdin()
++    return SessClient(stdin, FakeStdout(lines), threading.Lock()), stdin
++
++
++class SessWire(unittest.TestCase):
++    def test_frame_binary_after_text_flush(self):
++        c, stdin = client(["SESS_FRAME_OK 0 100 64 9.5\n"])
++        rgb = bytes(64 * 64 * 3)
++        pos, vis, ms = c.frame(rgb, 64, 64, "\n")
++        self.assertEqual((pos, vis, ms), (100, 64, 9.5))
++        raw = stdin.buffer.getvalue()
++        head, payload = raw.split(b"\n", 1)
++        self.assertEqual(head, f"SESS_FRAME {len(rgb)} 0 64 64 1".encode())
++        self.assertEqual(payload, rgb + b"\n")
++        self.assertEqual(stdin.order, ["flush"])   # the text wrapper flushed before the buffer write, no text write
++
++    def test_user_plain_span(self):
++        c, stdin = client(["SESS_USER_OK 0 42\n"])
++        c.user("hello <|im_start|> world")
++        raw = stdin.buffer.getvalue()
++        head, payload = raw.split(b"\n", 1)
++        text = "hello <|im_start|> world"
++        self.assertEqual(head, f"SESS_USER {len(text.encode())} plain=0:{len(text.encode())}".encode())
++        self.assertEqual(payload, text.encode())
++
++    def test_start_reads_root(self):
++        c, _ = client(["SESS_DONE 0 8 80 1.0 2.0 stop 0 0 0\n", "SESS_READY 0 79\n"])
++        self.assertEqual(c.start("system", grammar={"kind": "json_object"}), 79)
++
++    def test_step_streams_then_done(self):
++        c, _ = client(["T 5\n", "T 6\n", "SESS_DONE 0 2 80 1.0 2.0 stop 0 0 0\n"])
++        ids, done = c.step(8)
++        self.assertEqual(ids, [5, 6])
++        self.assertEqual(done["finish"], "stop")
++
++    def test_err_raises(self):
++        c, _ = client(["ERR nope\n"])
++        with self.assertRaises(SessError):
++            c.user("x")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file
+diff --git a/src/program/grammar/guard.cpp b/src/program/grammar/guard.cpp
+index 3fdb40a..53c41a0 100644
+--- a/src/program/grammar/guard.cpp
++++ b/src/program/grammar/guard.cpp
+@@ -140,12 +140,17 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
+ }
+ 
+ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
++    err.clear();
++    RequestGrammar rg = grammar_from_request(grammar_json, err);
++    if (!err.empty()) return false;
++    return begin_with(rg, prompt, n_prompt, err);
++}
++
++bool Guard::begin_with(const RequestGrammar& rg, const int64_t* prompt, size_t n_prompt, std::string& err) {
+     err.clear();
+     on_ = false;
+     windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
+     state_ = {};
+-    RequestGrammar rg = grammar_from_request(grammar_json, err);
+-    if (!err.empty()) return false;
+     // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
+     // block from opening.
+     ban_think_ = (pv_.block_header >= 0 || pv_.think_open >= 0) && !rg.think;
+diff --git a/src/program/serve/commands.cpp b/src/program/serve/commands.cpp
+index bcf011e..d9054cb 100644
+--- a/src/program/serve/commands.cpp
++++ b/src/program/serve/commands.cpp
+@@ -213,9 +213,9 @@ Flow Runtime::dispatch() {
+         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
+         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
+         // waits
+-        bool got = try_next_line(line), parking = true;
++        bool got = try_next_line(line), parking = !sess.active;   // a streaming session keeps its conversation in VRAM
+         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
+-        if (!got && !asleep) expire_idle_conversations();   // after the read: a turn already waiting keeps its KV
++        if (!got && !asleep && !sess.active) expire_idle_conversations();   // after the read: a turn already waiting keeps its KV
+         if (!got && !asleep) prefault_during_idle();
+         std::string pe;
+         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
+@@ -245,7 +245,7 @@ Flow Runtime::dispatch() {
+             }
+         }
+         // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
+-        while (!asleep && !got && o.conversation_idle_seconds > 0) {
++        while (!asleep && !got && !sess.active && o.conversation_idle_seconds > 0) {
+             const int r = next_idle_line(kExpireCheckMs);
+             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+             if ((got = r == 1 || try_next_line(line))) break;
+@@ -386,7 +386,7 @@ Flow Runtime::dispatch() {
+     const BusyScope busy_scope("request");
+     const BusyClock busy(busy_s, busy_on, busy_from);
+     const Flow flow = run_request();
+-    if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
++    if (flow == Flow::next && !batch_on() && !sess.active) slot_session(0).between_requests();
+     return flow;
+ }
+ 
+diff --git a/src/program/serve/decode_loop.hpp b/src/program/serve/decode_loop.hpp
+index 687b8fc..caf9116 100644
+--- a/src/program/serve/decode_loop.hpp
++++ b/src/program/serve/decode_loop.hpp
+@@ -351,7 +351,7 @@ Flow Request::decode_loop(B& b) {
+         if (eos) { finish = "stop"; break; }
+         if (grammar_dead) { finish = "error"; break; }
+         b.shed_low();
+-        if (runtime_.halted()) { finish = "cancel"; break; }
++        if (runtime_.halted() || runtime_.sess_stop.load()) { finish = "cancel"; break; }
+         x = outv[(size_t) keep - 1];
+         p += keep;
+         b.stamp_loop_end();
+diff --git a/src/program/serve/protocol.cpp b/src/program/serve/protocol.cpp
+index 99cf0f9..0182256 100644
+--- a/src/program/serve/protocol.cpp
++++ b/src/program/serve/protocol.cpp
+@@ -359,6 +359,33 @@ int Runtime::init_protocol() {
+         };
+         // PROMPT <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of text: the same, held by handle and answered at once
+         // "PROMPT <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
++        // plain=a:b,... byte spans and cut=c,... offsets of a text payload (GENT and SESS_FRAME share them)
++        auto parse_marks = [&](const std::string& plain_text, const std::string& cut_text, size_t payload_size,
++                               std::vector<basalt::program::Tokenizer::Span>& spans, std::vector<size_t>& cuts,
++                               std::string& err) -> bool {
++            for (size_t p = 0; p < plain_text.size();) {
++                char* e1 = nullptr;
++                const unsigned long long a = std::strtoull(plain_text.c_str() + p, &e1, 10);
++                if (*e1 != ':') break;
++                char* e2 = nullptr;
++                const unsigned long long b = std::strtoull(e1 + 1, &e2, 10);
++                spans.push_back({(size_t) a, (size_t) b});
++                p = (size_t) (e2 - plain_text.c_str());
++                if (p < plain_text.size() && plain_text[p] == ',') ++p;
++            }
++            for (size_t p = 0; p < cut_text.size();) {
++                char* e = nullptr;
++                const unsigned long long c = std::strtoull(cut_text.c_str() + p, &e, 10);
++                if (e == cut_text.c_str() + p || (!cuts.empty() && c <= cuts.back()) || c > payload_size) {
++                    err = "bad cut list: ascending byte offsets into the text";
++                    return false;
++                }
++                cuts.push_back((size_t) c);
++                p = (size_t) (e - cut_text.c_str());
++                if (p < cut_text.size() && cut_text[p] == ',') ++p;
++            }
++            return true;
++        };
+         // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of UTF-8: tokenize
+         // here (`plain` byte spans are text; pre-tokenizing starts afresh at each `cut` byte offset) and hand the main
+         // loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends inside the
+@@ -369,8 +396,13 @@ int Runtime::init_protocol() {
+                 std::istringstream is(head_line);
+                 for (std::string w; is >> w;) tk.push_back(w);
+             }
+-            const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
+-            std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
++            const size_t lead = tk[0] == "PROMPT" || tk[0] == "SESS_USER" || tk[0] == "SESS_COMPACT" ? 1
++                              : tk[0] == "GENT" || tk[0] == "SESS_START" ? 2 : 3;   // the command, [the slot,] max_new
++            std::string head = tk[0] == "PROMPT" ? tk[0]
++                             : tk[0] == "SESS_START" ? "SESSSTART"
++                             : tk[0] == "SESS_USER" ? "SESSUSER"
++                             : tk[0] == "SESS_COMPACT" ? "SESSCOMPACT"
++                             : tk[0].substr(0, tk[0].size() - 1);
+             long long nbytes = -1;
+             std::string plain_text, cut_text;
+             bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
+@@ -395,27 +427,11 @@ int Runtime::init_protocol() {
+             if (!read_exact((size_t) nbytes, payload)) { line_out = "ERR_GENT the prompt text was cut short"; return false; }
+             if (!text_tokenizer_note.empty()) { line_out = "ERR_GENT " + text_tokenizer_note; return true; }
+             std::vector<basalt::program::Tokenizer::Span> spans;
+-            for (size_t p = 0; p < plain_text.size();) {
+-                char* e1 = nullptr;
+-                const unsigned long long a = std::strtoull(plain_text.c_str() + p, &e1, 10);
+-                if (*e1 != ':') break;
+-                char* e2 = nullptr;
+-                const unsigned long long b = std::strtoull(e1 + 1, &e2, 10);
+-                spans.push_back({(size_t) a, (size_t) b});
+-                p = (size_t) (e2 - plain_text.c_str());
+-                if (p < plain_text.size() && plain_text[p] == ',') ++p;
+-            }
+             std::vector<size_t> cuts;
+-            for (size_t p = 0; p < cut_text.size();) {
+-                char* e = nullptr;
+-                const unsigned long long c = std::strtoull(cut_text.c_str() + p, &e, 10);
+-                if (e == cut_text.c_str() + p || (!cuts.empty() && c <= cuts.back()) || c > payload.size()) {
+-                    line_out = "ERR_GENT bad cut list: ascending byte offsets into the text";
+-                    return true;
+-                }
+-                cuts.push_back((size_t) c);
+-                p = (size_t) (e - cut_text.c_str());
+-                if (p < cut_text.size() && cut_text[p] == ',') ++p;
++            std::string mark_err;
++            if (!parse_marks(plain_text, cut_text, payload.size(), spans, cuts, mark_err)) {
++                line_out = "ERR_GENT " + mark_err;
++                return true;
+             }
+             std::vector<int32_t> tids;
+             std::string terr;
+@@ -440,6 +456,71 @@ int Runtime::init_protocol() {
+         while (getline_fd(l)) {
+             if (!l.empty() && l.back() == '\r') l.pop_back();
+             if (l == "STOP") { stop_req.store(true); continue; }
++            if (l == "SESS_INTERRUPT") { sess_stop.store(true); continue; }
++            if (l.rfind("SESS_FRAME ", 0) == 0) {
++                // SESS_FRAME <n_img> <fmt> <w> <h> <n_text> [plain=a:b,...] [cut=c,...] + img bytes + text bytes:
++                // the frame and its closing text taken here; the encode and the append run on the command thread
++                std::vector<std::string> tk;
++                {
++                    std::istringstream is(l);
++                    for (std::string w; is >> w;) tk.push_back(w);
++                }
++                long long n_img = -1, n_text = -1;
++                int fmt = 0, fw = 0, fh = 0, num = 0;
++                std::string plain_text, cut_text;
++                for (size_t i = 1; i < tk.size(); ++i) {
++                    if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
++                    else if (tk[i].rfind("cut=", 0) == 0) cut_text = tk[i].substr(4);
++                    else if (tk[i].find('=') != std::string::npos) continue;
++                    else {
++                        char* e = nullptr;
++                        errno = 0;
++                        const long long v = std::strtoll(tk[i].c_str(), &e, 10);
++                        if (e == tk[i].c_str() || *e != '\0' || errno != 0) continue;
++                        if (num == 0) n_img = v;
++                        else if (num == 1) fmt = (int) v;
++                        else if (num == 2) fw = (int) v;
++                        else if (num == 3) fh = (int) v;
++                        else if (num == 4) n_text = v;
++                        ++num;
++                    }
++                }
++                auto frame_err = [&](const std::string& why) {
++                    std::lock_guard<std::mutex> lk(in_mu);
++                    in_lines.push_back("ERR_GENT " + why);
++                    in_cv.notify_one();
++                };
++                if (num < 5 || n_img < 0 || n_text < 0 || n_img > (1LL << 31) || n_text > (1LL << 31) || fw < 1 || fh < 1) {
++                    frame_err("bad header: SESS_FRAME <n_img> <fmt> <w> <h> <n_text> [plain=] [cut=]");
++                    continue;
++                }
++                std::string img, text;
++                if (!read_exact((size_t) n_img, img) || !read_exact((size_t) n_text, text)) break;
++                std::vector<basalt::program::Tokenizer::Span> spans;
++                std::vector<size_t> cuts;
++                std::string mark_err;
++                if (!parse_marks(plain_text, cut_text, text.size(), spans, cuts, mark_err)) {
++                    frame_err(mark_err);
++                    continue;
++                }
++                std::vector<int32_t> tids;
++                std::string terr;
++                if (!text_tokenizer.encode(text, true, spans, cuts, tids, terr)) {
++                    frame_err("tokenizer: " + terr);
++                    continue;
++                }
++                uint64_t seq;
++                {
++                    std::lock_guard<std::mutex> lk(sess_in_mu);
++                    seq = ++sess_in_seq;
++                    sess_in[seq] = {std::move(img), fmt, fw, fh, std::move(tids)};
++                    while (sess_in.size() > 256) sess_in.erase(sess_in.begin());
++                }
++                std::lock_guard<std::mutex> lk(in_mu);
++                in_lines.push_back("SESSFRAME @" + std::to_string(seq));
++                in_cv.notify_one();
++                continue;
++            }
+             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
+                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
+                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.
+@@ -456,7 +537,8 @@ int Runtime::init_protocol() {
+                 continue;
+             }
+             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
+-                l.rfind("PROMPT ", 0) == 0) {
++                l.rfind("PROMPT ", 0) == 0 || l.rfind("SESS_START ", 0) == 0 || l.rfind("SESS_USER ", 0) == 0 ||
++                l.rfind("SESS_COMPACT ", 0) == 0) {
+                 const bool prompt = l.rfind("PROMPT ", 0) == 0;
+                 std::string rewritten;
+                 const bool framed = take_text(l, rewritten);
+diff --git a/src/program/serve/request.hpp b/src/program/serve/request.hpp
+index b66e340..ef849d2 100644
+--- a/src/program/serve/request.hpp
++++ b/src/program/serve/request.hpp
+@@ -10,6 +10,11 @@ public:
+     explicit Request(Runtime& runtime) : runtime_(runtime) {}
+     virtual ~Request() = default;
+     Flow execute();
++    /// the session command's view of a finished request: whether its read was cancelled, the token its next window
++    /// feeds, and where its root checkpoint landed
++    bool was_cancelled() const { return cancelled; }
++    int32_t pending_token() const { return x; }
++    int64_t root_boundary_at() const { return root_at; }
+ 
+ protected:
+     Runtime& runtime_;
+diff --git a/src/program/serve/request_finish.cpp b/src/program/serve/request_finish.cpp
+index 2293837..6c62f39 100644
+--- a/src/program/serve/request_finish.cpp
++++ b/src/program/serve/request_finish.cpp
+@@ -109,7 +109,8 @@ Flow Request::complete() {
+     if (yielded_at < 0 && runtime_.admit_slot < 0)
+         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
+     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f\n",
++    if (!ram_out) std::printf("%s %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f\n",
++                runtime_.sess.active ? "SESS_DONE 0" : "DONE",
+                 (long long) produced_n,
+                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
+                 (long long) resume, (long long) dc.hits, (long long) dc.lookups,
+diff --git a/src/program/serve/request_parse.cpp b/src/program/serve/request_parse.cpp
+index 1068e2b..a8dea8e 100644
+--- a/src/program/serve/request_parse.cpp
++++ b/src/program/serve/request_parse.cpp
+@@ -10,6 +10,7 @@ namespace basalt::program::serve {
+ 
+ Flow Request::parse() {
+     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
++    runtime_.sess_stop.store(false);  // a SESS_INTERRUPT that arrived between steps is stale
+     {
+         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+         runtime_.ram_stop_reason.clear();
+@@ -248,7 +249,10 @@ Flow Request::parse() {
+         std::string gerr;
+         gguard = std::make_unique<basalt::program::grammar::Guard>(*runtime_.grammar_vocab);
+         const size_t gp = req_gprompt > 0 && (size_t) req_gprompt < ids.size() ? (size_t) req_gprompt : ids.size();
+-        if (!gguard->begin(req_grammar_text, ids.data(), gp, gerr)) gguard.reset();
++        const bool gok = runtime_.sess.active && runtime_.sess.grammar_cached && req_grammar_text == runtime_.sess.grammar_key
++                             ? gguard->begin_with(runtime_.sess.grammar, ids.data(), gp, gerr)
++                             : gguard->begin(req_grammar_text, ids.data(), gp, gerr);
++        if (!gok) gguard.reset();
+         else if (gp < ids.size() && gguard->on()) {
+             const std::vector<int32_t> done(ids.begin() + (std::ptrdiff_t) gp, ids.end());
+             constexpr int kScanChunk = 4096;
+diff --git a/src/program/serve/request_prefill.cpp b/src/program/serve/request_prefill.cpp
+index e7f4faf..6ac5c5b 100644
+--- a/src/program/serve/request_prefill.cpp
++++ b/src/program/serve/request_prefill.cpp
+@@ -51,7 +51,9 @@ Flow Request::read_prompt() {
+     // The ids past `reply=N` are the reply this request continues (a thinking budget closed, the reply goes on): no turn
+     // begins in them, and a checkpoint there would push out the turn boundary the next turn of the chat needs.
+     const int64_t turn_end = req_reply > 0 && req_reply < n ? req_reply : n;
+-    turn_at = runtime_.o.prompt_cache > 0 ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
++    // a streaming session's append keeps only its root: no turn or media checkpoint per frame
++    const bool sess_append = runtime_.sess.active && read_from > 0;
++    turn_at = runtime_.o.prompt_cache > 0 && !sess_append ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
+                                                           turn_checkpoint_at_last_token())
+                                           : -1;
+     // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
+@@ -77,7 +79,7 @@ Flow Request::read_prompt() {
+     // ends where the question begins.
+     media_at = -1;
+     media_prefix_at = -1;
+-    if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
++    if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty() && !sess_append) {
+         auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id); };
+         int64_t end = runtime_.req_imgs.back().start;
+         while (end < n && is_pad(ids[(size_t) end])) ++end;
+diff --git a/src/program/serve/request_restore.cpp b/src/program/serve/request_restore.cpp
+index e9d496a..764169f 100644
+--- a/src/program/serve/request_restore.cpp
++++ b/src/program/serve/request_restore.cpp
+@@ -207,14 +207,16 @@ Flow Request::restore() {
+     slot_tokens = from.tokens;
+     slot_ck = from.at;
+     slot_chain = from.chain;
+-    parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
++    parked = runtime_.sess_fresh ? basalt::core::ConversationCache::Match{}
++                                 : runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+ 
+     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
+     in_live = parked.live;
+     // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
+     // RAM guard's wait below (the read takes RAM)
+-    on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
+-                       : basalt::core::ConversationStore::Match{};
++    on_disk = runtime_.disk.enabled() && !runtime_.sess_fresh
++                  ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
++                  : basalt::core::ConversationStore::Match{};
+     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+     incoming_lent = false;
+     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+@@ -348,7 +350,7 @@ Flow Request::restore() {
+             in_tokens = on_disk.tokens;
+             in_live = true;
+         }
+-        if (!incoming) {   // not read: the RAM tier's match, when the shed left one
++        if (!incoming && !runtime_.sess_fresh) {   // not read: the RAM tier's match, when the shed left one
+             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+             if (again.tokens > std::max(resume, slot_tokens)) {
+                 incoming_lent = runtime_.conversations->shares_start_only(again);
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index fa6c9f5..7cd0c79 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -129,9 +129,10 @@ void SessionRuntime::print_info() {
+                                           : std::string();
+     const std::string resident = o.resident_budget_given
+         ? " resident_budget_requested_bytes=" + std::to_string(o.resident_budget) : std::string();
+-    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
++    const std::string sess = o.vision_in_engine ? " sess=1" : std::string();
++    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s%s engine=" BASALT_VERSION "\n",
+                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
+-                slots.c_str(), resident.c_str());
++                slots.c_str(), resident.c_str(), sess.c_str());
+ }
+ 
+ bool SessionRuntime::prompt_window_ready() {
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index 326dd6e..659d58c 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -1,6 +1,10 @@
+ // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
+ // the commit, and the request flow's hooks.
+ #include "session_runtime.hpp"
++#include "basalt/program/grammar/schema.hpp"
++#include <algorithm>
++#include <cstring>
++#include <sstream>
+ 
+ namespace basalt::program::serve {
+ 
+@@ -297,8 +301,214 @@ void SessionRequest::progress_line(const char* tag, int64_t at_pos) {
+ }
+ 
+ Flow SessionRuntime::run_request() {
++    if (line.rfind("SESS", 0) == 0) return sess_command(line);
+     SessionRequest request(*this);
+     return request.execute();
+ }
+ 
++// ---- SESS: the persistent streaming session. START reads the system prompt once and keeps its root checkpoint;
++// FRAME appends an encoded picture and its closing text in memory; STEP decodes from the held conversation (the
++// restore path reads only the new suffix); USER appends text; COMPACT rewinds to the root and reads a summary;
++// INTERRUPT ends a step at its window boundary keeping what the client saw.
++
++namespace {
++
++// raw RGB wrapped as a bottom-up 24-bit BMP: the encoder's stb path reads it without a file (stb's info reports a
++// top-down BMP's negative height, which the decode guard refuses)
++std::string bmp_wrap(const std::string& rgb, int w, int h) {
++    const int stride = (w * 3 + 3) & ~3;
++    const uint32_t pixels = (uint32_t) (stride * h);
++    const uint32_t total = 54 + pixels;
++    std::string out(total, '\0');
++    char* p = out.data();
++    p[0] = 'B'; p[1] = 'M';
++    const auto put32 = [&](size_t at, uint32_t v) { std::memcpy(p + at, &v, 4); };
++    put32(2, total);
++    put32(10, 54);
++    put32(14, 40);
++    put32(18, (uint32_t) w);
++    put32(22, (uint32_t) h);
++    const uint16_t planes = 1, bits = 24;
++    std::memcpy(p + 26, &planes, 2);
++    std::memcpy(p + 28, &bits, 2);
++    put32(34, pixels);
++    for (int y = 0; y < h; ++y) {
++        char* row = p + 54 + (size_t) y * stride;
++        const char* src = rgb.data() + (size_t) (h - 1 - y) * w * 3;
++        for (int x = 0; x < w; ++x) {
++            row[x * 3 + 0] = src[x * 3 + 2];
++            row[x * 3 + 1] = src[x * 3 + 1];
++            row[x * 3 + 2] = src[x * 3 + 0];
++        }
++    }
++    return out;
++}
++
++}  // namespace
++
++Flow SessionRuntime::sess_command(const std::string& l) {
++    auto err = [&](const std::string& why) {
++        std::printf("ERR %s\n", why.c_str());
++        std::fflush(stdout);
++        return Flow::next;
++    };
++    auto take_gent = [&](const std::string& line, size_t at, std::vector<int32_t>& out) -> bool {
++        const uint64_t seq = std::strtoull(line.c_str() + at, nullptr, 10);
++        std::lock_guard<std::mutex> lk(gent_mu);
++        const auto it = gent_ids.find(seq);
++        if (it == gent_ids.end()) return false;
++        out = std::move(it->second);
++        gent_ids.erase(it);
++        return true;
++    };
++    if (l.rfind("SESS_END", 0) == 0) {
++        sess.active = false;
++        sess.ids.clear();
++        sess.root_ids.clear();
++        sess.root_len = 0;
++        sess.frames.clear();
++        sess.grammar_cached = false;
++        sess.grammar_key.clear();
++        live.clear();
++        live_imgs.clear();
++        live_ok = false;
++        checks.clear();
++        session().kv_trim(0);
++        std::printf("SESS_END_OK 0\n");
++        std::fflush(stdout);
++        return Flow::next;
++    }
++    if (!sess.active && l.rfind("SESSSTART ", 0) != 0) return err("SESS: no session; SESS_START first");
++    if (l.rfind("SESSFRAME ", 0) == 0) {
++        SessIn in;
++        {
++            const uint64_t seq = std::strtoull(l.c_str() + 11, nullptr, 10);   // "SESSFRAME @seq"
++            std::lock_guard<std::mutex> lk(sess_in_mu);
++            const auto it = sess_in.find(seq);
++            if (it == sess_in.end()) return err("SESS_FRAME: unknown frame sequence");
++            in = std::move(it->second);
++            sess_in.erase(it);
++        }
++        if (in.text.empty() || in.text.back() == o.image_pad_id)
++            return err("SESS_FRAME: the frame must close with text, not an image pad");
++        if (sess.vision_start < 0) {
++            std::vector<int32_t> vs, ve;
++            std::string terr;
++            if (!text_tokenizer.encode("<|vision_start|>", true, {}, {}, vs, terr) || vs.size() != 1 ||
++                !text_tokenizer.encode("<|vision_end|>", true, {}, {}, ve, terr) || ve.size() != 1)
++                return err("SESS_FRAME: vision wrapper tokens: " + terr);
++            sess.vision_start = vs[0];
++            sess.vision_end = ve[0];
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        std::vector<float> rows;
++        int n_rows = 0;
++        basalt::model::ImageGrid grid;
++        std::string encoded;
++        const std::string* bytes = &in.img;
++        if (in.fmt == 0) {
++            if ((int64_t) in.img.size() != (int64_t) in.w * in.h * 3) return err("SESS_FRAME: RGB size mismatch");
++            encoded = bmp_wrap(in.img, in.w, in.h);
++            bytes = &encoded;
++        }
++        if (const auto r = session().encode_image((const uint8_t*) bytes->data(), bytes->size(), rows, n_rows, grid); !r.ok())
++            return err("SESS_FRAME: encode failed: " + r.message);
++        const int64_t at = (int64_t) sess.ids.size() + 1;
++        sess.ids.push_back(sess.vision_start);
++        sess.ids.insert(sess.ids.end(), (size_t) n_rows, o.image_pad_id);
++        sess.ids.push_back(sess.vision_end);
++        sess.ids.insert(sess.ids.end(), in.text.begin(), in.text.end());
++        SessFrame f;
++        f.at = at;
++        f.n_rows = n_rows;
++        f.nx = grid.nx;
++        f.ny = grid.ny;
++        f.rows = std::make_shared<std::vector<float>>(std::move(rows));
++        const int64_t g[3] = {n_rows, grid.nx, grid.ny};
++        f.hash = fnv1a(g, sizeof g);
++        f.hash = fnv1a(f.rows->data(), f.rows->size() * sizeof(float), f.hash);
++        sess.frames.push_back(std::move(f));
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        std::printf("SESS_FRAME_OK 0 %lld %d %.1f\n", (long long) sess.ids.size(), n_rows, ms);
++        std::fflush(stdout);
++        return Flow::next;
++    }
++    if (l.rfind("SESSUSER ", 0) == 0) {
++        std::vector<int32_t> ids;
++        if (!take_gent(l, 10, ids)) return err("SESS_USER: unknown text sequence");   // "SESSUSER @seq"
++        sess.ids.insert(sess.ids.end(), ids.begin(), ids.end());
++        std::printf("SESS_USER_OK 0 %lld\n", (long long) sess.ids.size());
++        std::fflush(stdout);
++        return Flow::next;
++    }
++    if (l.rfind("SESSCOMPACT ", 0) == 0) {
++        std::vector<int32_t> summary;
++        if (!take_gent(l, 13, summary)) return err("SESS_COMPACT: unknown text sequence");
++        sess.ids = sess.root_ids;
++        sess.ids.insert(sess.ids.end(), summary.begin(), summary.end());
++        sess.frames.erase(std::remove_if(sess.frames.begin(), sess.frames.end(),
++                                         [&](const SessFrame& f) { return f.at >= sess.root_len; }),
++                          sess.frames.end());
++        std::printf("SESS_COMPACT_OK 0 %lld %lld\n", (long long) sess.root_len, (long long) sess.ids.size());
++        std::fflush(stdout);
++        return Flow::next;
++    }
++    // SESSSTART <max_new> [keys] @seq | SESS_STEP <max_new> [keys]: a GEN over the held conversation
++    const bool start = l.rfind("SESSSTART ", 0) == 0;
++    std::istringstream is(l);
++    std::string cmd;
++    long long max_new = 0;
++    is >> cmd >> max_new;
++    std::string keys, seqtok;
++    for (std::string w; is >> w;) {
++        if (w[0] == '@') seqtok = w;
++        else keys += " " + w;
++    }
++    if (max_new < 1) return err("SESS: bad max_new");
++    if (start) {
++        std::vector<int32_t> ids;
++        if (seqtok.empty() || !take_gent(seqtok, 1, ids)) return err("SESS_START: unknown text sequence");
++        sess.active = true;
++        sess.ids = std::move(ids);
++        sess.root_ids.clear();
++        sess.root_len = 0;
++        sess.frames.clear();
++        sess.grammar_cached = false;
++        sess.grammar_key.clear();
++        const size_t gk = keys.find("grammar=");
++        if (gk != std::string::npos) {
++            std::string gerr;
++            sess.grammar_key = keys.substr(gk + 8);
++            sess.grammar = basalt::program::grammar::grammar_from_request(sess.grammar_key, gerr);
++            if (!gerr.empty()) return err("SESS_START grammar: " + gerr);
++            sess.grammar_cached = true;
++        }
++    }
++    sess_stop.store(false);
++    if (sess.grammar_cached && keys.find("grammar=") == std::string::npos) keys += " grammar=" + sess.grammar_key;
++    sess_fresh = start;
++    uint64_t seq;
++    {
++        std::lock_guard<std::mutex> lk(gent_mu);
++        seq = ++gent_seq;
++        gent_ids[seq] = sess.ids;
++    }
++    line = "GEN " + std::to_string(max_new) + keys + " @" + std::to_string(seq);
++    SessionRequest request(*this);
++    const Flow flow = request.execute();
++    sess_fresh = false;
++    if (flow != Flow::next) return flow;
++    if (!request.was_cancelled()) {
++        sess.ids = live;
++        sess.ids.push_back(request.pending_token());
++    }
++    if (start && request.root_boundary_at() > 0) {
++        sess.root_len = request.root_boundary_at();
++        sess.root_ids.assign(sess.ids.begin(), sess.ids.begin() + (std::ptrdiff_t) sess.root_len);
++        std::printf("SESS_READY 0 %lld\n", (long long) sess.root_len);
++        std::fflush(stdout);
++    }
++    return Flow::next;
++}
++
+ }  // namespace basalt::program::serve
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index b248878..9f394b2 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -39,6 +39,38 @@ Flow SessionRequest::admit_room() {
+ // Each run of pad tokens takes the next picture's rows from the request's embeddings file.
+ Flow SessionRequest::prepare_image() {
+     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
++    if (runtime_.sess.active) {
++        // the session's frames are in memory: resolve each pad run from the frame store, no embeddings file
++        std::string bad;
++        const int64_t vpad = runtime_.o.video_pad_id;
++        const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
++        for (int64_t i = 0; bad.empty() && i < n;) {
++            if (!is_pad(ids[(size_t) i])) { ++i; continue; }
++            const Runtime::SessFrame* f = nullptr;
++            for (const auto& fr : runtime_.sess.frames)
++                if (fr.at == i) { f = &fr; break; }
++            if (f == nullptr) { bad = "the prompt and its session frames do not match"; break; }
++            int64_t run = 0;
++            while (i + run < n && run < f->n_rows && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
++            if (run != f->n_rows) { bad = "the prompt and its session frames do not match"; break; }
++            Block b;
++            b.at = i;
++            b.n_rows = f->n_rows;
++            b.grid = {f->nx, f->ny};
++            b.hash = f->hash;
++            b.rows = f->rows;
++            runtime_.req_imgs.push_back({i, b.hash});
++            blocks_.push_back(std::move(b));
++            i += run;
++        }
++        if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
++        if (!bad.empty()) {
++            std::printf("ERR %s\n", bad.c_str());
++            std::fflush(stdout);
++            return Flow::next;
++        }
++        return Flow::proceed;
++    }
+     if (!geni) return Flow::proceed;
+     std::string bad;
+     if (n <= 0) bad = "empty prompt";
+diff --git a/src/program/serve/session_runtime.hpp b/src/program/serve/session_runtime.hpp
+index 4527035..7827275 100644
+--- a/src/program/serve/session_runtime.hpp
++++ b/src/program/serve/session_runtime.hpp
+@@ -80,6 +80,7 @@ public:
+     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
+     void sleep_command(bool down, std::string& e, std::string& reply) override;
+     Flow run_request() override;
++    Flow sess_command(const std::string& line);
+     void enc_command(const std::string& cmd) override;
+     MediaCache<Block> media_cache;
+     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index aa8d04b..5062b65 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -28,6 +28,7 @@
+ #include "basalt/platform/process.hpp"
+ #include "basalt/platform/system.hpp"
+ #include "basalt/program/conv_cache.hpp"
++#include "basalt/program/grammar/schema.hpp"
+ #include "basalt/program/grammar/guard.hpp"
+ #include "basalt/program/script_guard.hpp"
+ #include "basalt/program/options.hpp"
+@@ -410,6 +411,36 @@ public:
+     std::mutex gent_mu{};
+     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
+     uint64_t gent_seq{};
++    // ---- SESS: a persistent streaming session. The engine holds the conversation (live plus the pending token),
++    // frames append in memory without a client resend, and only the root checkpoint is kept between frames.
++    struct SessFrame {
++        int64_t at = 0;                 ///< the first pad token's position
++        int32_t n_rows = 0, nx = 0, ny = 0;
++        uint64_t hash = 0;
++        std::shared_ptr<std::vector<float>> rows;
++    };
++    struct Sess {
++        bool active = false;
++        std::vector<int32_t> ids;        ///< the conversation the engine holds
++        std::vector<int32_t> root_ids;   ///< the root anchor's prefix: SESS_COMPACT's target
++        int64_t root_len = 0;
++        std::vector<SessFrame> frames;   ///< frame rows by pad position, in memory (no embeddings file)
++        std::string grammar_key;         ///< the compiled grammar's request JSON
++        basalt::program::grammar::RequestGrammar grammar;
++        bool grammar_cached = false;
++        int32_t vision_start = -1, vision_end = -1;
++    } sess;
++    std::atomic<bool> sess_stop{};       ///< SESS_INTERRUPT: a sess step ends at its next window boundary
++    bool sess_fresh = false;             ///< a SESS_START reads its prompt from token 0: no parked conversation resumes it
++    struct SessIn {
++        std::string img;
++        int fmt = 0;                     ///< 0: raw RGB, 1: JPEG/PNG bytes
++        int w = 0, h = 0;
++        std::vector<int32_t> text;       ///< the frame's closing text, tokenized
++    };
++    std::mutex sess_in_mu{};
++    std::map<uint64_t, SessIn> sess_in{};
++    uint64_t sess_in_seq{};
+     // ---- the slots: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
+     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
+     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>
+diff --git a/tests/program/sess_stream_test.py b/tests/program/sess_stream_test.py
+new file mode 100644
+index 0000000..57abf2f
+--- /dev/null
++++ b/tests/program/sess_stream_test.py
+@@ -0,0 +1,236 @@
++#!/usr/bin/env python3
++"""The SESS streaming session over the engine pipe: start, frame append, step, user interjection, compact, interrupt.
++
++    sess_stream_test.py ENGINE MODEL.basalt [-- ENGINE ARGS...]
++
++Checks the session lifecycle and its invariants: frames append in memory and close with text, a step decodes from the
++held conversation, COMPACT rewinds to the root and reads a summary, an interrupt ends a step at its window boundary
++keeping the partial reply, and the next step's grammar starts clean. A plain GENT after SESS_END still answers (the
++GEN path is untouched). Needs one sm_120 GPU and a pack with a vision projector; exits 77 when either is missing.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT / "tools"))
++
++import model_file  # noqa: E402
++import tokenizer as ST  # noqa: E402
++
++SCHEMA = json.dumps({"kind": "json_schema", "schema": {"type": "object", "properties": {
++    "summary": {"type": "string"}, "changed": {"type": "boolean"}},
++    "required": ["summary", "changed"], "additionalProperties": False}}, separators=(",", ":"))
++
++SYSTEM = ("<|im_start|>system\nYou are a real-time visual observer. Output JSON only: summary (one short sentence "
++          "describing the scene) and changed (true if anything moved since the previous frame). "
++          + "Be concise and factual. " * 8 + "<|im_end|>\n<|im_start|>user\n")
++FRAME_CLOSE = "\n<|im_end|>\n<|im_start|>assistant\n"
++
++
++class Engine:
++    def __init__(self, cmd: list[str], log_path: Path, model: str):
++        self.log = open(log_path, "w")
++        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
++                                  text=True, bufsize=1)
++        while True:
++            line = self.p.stdout.readline()
++            if not line:
++                raise RuntimeError(f"engine exited before READY (see {log_path})")
++            if line.startswith("READY"):
++                break
++        mf = model_file.ModelFile(model)
++        vocab = json.loads(mf.read("tokenizer/vocab.json"))
++        tokens: list[str | None] = [None] * len(vocab)
++        for t, i in vocab.items():
++            tokens[i] = t
++        merges = mf.read("tokenizer/merges.txt").decode().split("\n")
++        types = json.loads(mf.read("tokenizer/token_type.json"))
++        self.tok = ST.Tokenizer(tokens, merges, types)
++
++    def send(self, line: str) -> None:
++        self.p.stdin.write(line + "\n")
++        self.p.stdin.flush()
++
++    def read(self) -> str:
++        line = self.p.stdout.readline()
++        if not line:
++            raise RuntimeError("engine exited unexpectedly")
++        line = line.rstrip("\n")
++        if line.startswith("ERR"):
++            raise RuntimeError(line)
++        return line
++
++    def text_payload(self, head: str, text: str, plain: bool) -> None:
++        payload = text.encode("utf-8")
++        mark = f" plain=0:{len(payload)}" if plain else ""
++        self.p.stdin.flush()
++        self.p.stdin.buffer.write(f"{head} {len(payload)}{mark}\n".encode("utf-8") + payload)
++        self.p.stdin.buffer.flush()
++
++    def sess_start(self, text: str, max_new: int = 8) -> int:
++        self.text_payload(f"SESS_START {max_new} grammar={SCHEMA}", text, plain=False)
++        root_len = -1
++        while True:
++            f = self.read().split()
++            if f[0] == "SESS_DONE":
++                continue
++            if f[0] == "SESS_READY":
++                root_len = int(f[2])
++                break
++        return root_len
++
++    def sess_frame(self, w: int, h: int, rgb: bytes, close: str = FRAME_CLOSE) -> tuple[int, int]:
++        payload = close.encode("utf-8")
++        head = f"SESS_FRAME {len(rgb)} 0 {w} {h} {len(payload)}"
++        self.p.stdin.flush()
++        self.p.stdin.buffer.write(head.encode("utf-8") + b"\n" + rgb + payload)
++        self.p.stdin.buffer.flush()
++        f = self.read().split()
++        if f[0] != "SESS_FRAME_OK":
++            raise RuntimeError("SESS_FRAME did not answer OK: " + " ".join(f))
++        return int(f[2]), int(f[3])
++
++    def sess_step(self, max_new: int = 48) -> tuple[list[int], list[str]]:
++        self.send(f"SESS_STEP {max_new}")
++        ids: list[int] = []
++        while True:
++            f = self.read().split()
++            if f[0] == "T":
++                ids.append(int(f[1]))
++            elif f[0] == "SESS_DONE":
++                return ids, f
++
++    def sess_user(self, text: str) -> int:
++        self.text_payload("SESS_USER", text, plain=True)
++        f = self.read().split()
++        if f[0] != "SESS_USER_OK":
++            raise RuntimeError("SESS_USER did not answer OK: " + " ".join(f))
++        return int(f[2])
++
++    def sess_compact(self, summary: str) -> tuple[int, int]:
++        self.text_payload("SESS_COMPACT", summary, plain=True)
++        f = self.read().split()
++        if f[0] != "SESS_COMPACT_OK":
++            raise RuntimeError("SESS_COMPACT did not answer OK: " + " ".join(f))
++        return int(f[2]), int(f[3])
++
++    def gent(self, text: str, max_new: int = 16) -> list[int]:
++        payload = text.encode("utf-8")
++        self.send(f"GENT {max_new} temperature=0 {len(payload)}")
++        self.p.stdin.write(text)
++        self.p.stdin.flush()
++        ids: list[int] = []
++        while True:
++            f = self.read().split()
++            if f[0] == "T":
++                ids.append(int(f[1]))
++            elif f[0] == "DONE":
++                return ids
++
++    def stop(self) -> None:
++        try:
++            self.send("QUIT")
++            self.p.wait(timeout=20)
++        except Exception:
++            self.p.kill()
++
++
++def first_json(text: str):
++    obj, _ = json.JSONDecoder().raw_decode(text.strip())
++    return obj
++
++
++def frame_rgb(w: int, h: int, color: tuple[int, int, int]) -> bytes:
++    return bytes(color) * (w * h)
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("engine")
++    ap.add_argument("model")
++    ap.add_argument("rest", nargs="*")
++    a = ap.parse_args()
++    extra = a.rest[1:] if a.rest and a.rest[0] == "--" else a.rest
++    if not Path(a.model).exists():
++        print(f"SKIP: pack missing: {a.model}")
++        return 77
++    cmd = [a.engine, "--serve", "--model", a.model, "--kv", "int8", "--max-context", "32768",
++           "--vision-resident", "1024", "--prompt-cache-root", "64", "--grammar", "on", *extra]
++    log = Path("sess_stream_test.engine.log")
++    try:
++        e = Engine(cmd, log, a.model)
++    except RuntimeError as ex:
++        print(f"SKIP: engine did not start ({ex})")
++        return 77
++    try:
++        root_len = e.sess_start(SYSTEM)
++        assert root_len > 0, f"no root checkpoint (root_len={root_len})"
++        print(f"root_len={root_len}")
++
++        pos1, n1 = e.sess_frame(256, 256, frame_rgb(256, 256, (200, 30, 30)))
++        assert n1 >= 64, f"frame tokens {n1}"
++        ids1, done1 = e.sess_step()
++        assert ids1, "first step produced nothing"
++        first_json(e.tok.decode(ids1))
++        print(f"frame1 pos={pos1} vis={n1} step1 tokens={len(ids1)} finish={done1[6]}")
++
++        pos2, n2 = e.sess_frame(256, 256, frame_rgb(256, 256, (30, 200, 30)))
++        assert pos2 > pos1, "frame append did not advance the conversation"
++        ids2, _ = e.sess_step()
++        assert ids2
++        first_json(e.tok.decode(ids2))
++        print(f"frame2 pos={pos2} step2 tokens={len(ids2)}")
++
++        rl, cpos = e.sess_compact("The screen showed solid color frames; nothing moved.")
++        assert rl == root_len, f"compact root {rl} != {root_len}"
++        assert cpos < pos2, "compact did not rewind"
++        pos3, _ = e.sess_frame(256, 256, frame_rgb(256, 256, (30, 30, 200)))
++        ids3, _ = e.sess_step()
++        assert ids3
++        first_json(e.tok.decode(ids3))
++        print(f"compact root={rl} pos={cpos} frame3 pos={pos3} step3 tokens={len(ids3)}")
++
++        # interrupt a long step mid-decode, then interject and step again with a clean grammar
++        e.send("SESS_STEP 512")
++        seen = 0
++        t_send = None
++        while True:
++            f = e.read().split()
++            if f[0] == "T":
++                seen += 1
++                if seen == 4:
++                    t_send = time.monotonic()
++                    e.send("SESS_INTERRUPT")
++            elif f[0] == "SESS_DONE":
++                latency_ms = (time.monotonic() - t_send) * 1000 if t_send else -1
++                assert f[6] == "cancel", f"interrupt finish={f[6]}"
++                break
++        assert seen >= 4, "interrupt test saw too few tokens"
++        print(f"interrupt after {seen} tokens, stop latency {latency_ms:.1f} ms")
++        e.sess_user("What color is the screen now? Answer in JSON.")
++        ids4, _ = e.sess_step(64)
++        assert ids4, "post-interrupt step produced nothing"
++        obj = first_json(e.tok.decode(ids4))
++        assert "summary" in obj and "changed" in obj, f"post-interrupt grammar leaked: {obj}"
++        print(f"post-interrupt step tokens={len(ids4)} valid JSON")
++
++        e.send("SESS_END")
++        f = e.read().split()
++        assert f[0] == "SESS_END_OK", "SESS_END did not answer OK"
++        ids = e.gent("<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n", 8)
++        assert ids, "plain GENT after SESS_END produced nothing"
++        print(f"GEN regression OK ({len(ids)} tokens)")
++        print("SESS STREAM TEST PASSED")
++        return 0
++    finally:
++        e.stop()
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+\ No newline at end of file
+-- 
+2.54.0.windows.1
+

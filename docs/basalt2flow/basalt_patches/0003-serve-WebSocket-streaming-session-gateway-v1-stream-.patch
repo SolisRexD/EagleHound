@@ -1,0 +1,1038 @@
+From 548c2f7579aa6dd43f42372de0b53c3944cdfc39 Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sat, 19 Dec 2026 17:39:50 +0800
+Subject: [PATCH 3/8] serve: WebSocket streaming session gateway
+ (/v1/stream/session)
+
+A stdlib RFC6455 codec (serve/ws.py) upgrades the existing ThreadingHTTPServer handler; serve/stream.py runs one persistent SESS session per connection on two threads (a reader that takes control frames and calls the out-of-band SESS_INTERRUPT at once, a worker holding the Router turn and service fifo), with a send lock, the same auth as the HTTP routes, ping/pong and a 16 MiB frame cap. Frames arrive as binary RGB/JPEG (no base64), replies stream through the shared Detokenizer + OutputParser pipeline as text_delta/tool_call/turn_finished/metrics. The engine routes T/SESS_/ERR lines to a per-session queue so a dead connection cannot steal a live one's replies; a step reads to SESS_DONE past its stop token; the gateway opens the assistant turn when needed and renders effort switches as tail turns (--tail-role-token) that keep the root anchor and a pending interrupt (keep_stop). Verified on one RTX 5090: 220 real screen frames over the WS with two compacts, e2e p50 94 ms / p95 125 ms, a mid-decode interjection interrupt finishing cancel in 93 ms with a coherent re-answer; the serve suite passes (2500) plus the new gateway tests.
+---
+ serve/engine/process_run.py           |   6 +
+ serve/engine/process_sess.py          |  81 +++++++--
+ serve/handler.py                      |  17 ++
+ serve/models/qwen4.py                 |   6 +-
+ serve/models/qwen4_encoding.py        |   7 +-
+ serve/stream.py                       | 248 ++++++++++++++++++++++++++
+ serve/tests/test_sess_client.py       |   4 +-
+ serve/tests/test_stream_gateway.py    | 243 +++++++++++++++++++++++++
+ serve/ws.py                           | 112 ++++++++++++
+ src/program/serve/decode_loop.hpp     |   6 +-
+ src/program/serve/protocol.cpp        |   6 +-
+ src/program/serve/request_parse.cpp   |   1 -
+ src/program/serve/session_request.cpp |  18 +-
+ 13 files changed, 724 insertions(+), 31 deletions(-)
+ create mode 100644 serve/stream.py
+ create mode 100644 serve/tests/test_stream_gateway.py
+ create mode 100644 serve/ws.py
+
+diff --git a/serve/engine/process_run.py b/serve/engine/process_run.py
+index be9ea9b..cc82aad 100644
+--- a/serve/engine/process_run.py
++++ b/serve/engine/process_run.py
+@@ -33,6 +33,7 @@ class EngineRun:
+         self.preempts = PreemptClock()
+         self.slot_q = []
+         self.lines: queue.Queue = queue.Queue()
++        self.sess_q = None                              # a streaming session's own reply queue (T/SESS_* lines), while it holds the engine
+         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
+         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
+         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
+@@ -148,6 +149,9 @@ class EngineRun:
+                         continue
+                     except (IndexError, ValueError):
+                         pass
++                if self.sess_q is not None and (line.startswith("T ") or line.startswith("SESS_") or line.startswith("ERR")):
++                    self.sess_q.put(line)
++                    continue
+                 lines.put(line)
+         except (OSError, ValueError):                       # pipe closed under us (killed or closed)
+             pass
+@@ -156,6 +160,8 @@ class EngineRun:
+             if line and line.startswith("ERR"):         # why it exited, when no request read it
+                 self.last_err = line[4:].strip()
+             lines.put(None)
++            if self.sess_q is not None:
++                self.sess_q.put(None)
+             prompt_q.put(None)
+             trace_q.put(None)
+             cache_q.put(None)
+diff --git a/serve/engine/process_sess.py b/serve/engine/process_sess.py
+index 330bd2a..fc76ddc 100644
+--- a/serve/engine/process_sess.py
++++ b/serve/engine/process_sess.py
+@@ -7,6 +7,7 @@ bytes (the GENT framing). Text payloads carry ``plain`` spans so user data canno
+ from __future__ import annotations
+ 
+ import json
++import queue
+ import threading
+ 
+ 
+@@ -14,13 +15,38 @@ class SessError(RuntimeError):
+     pass
+ 
+ 
++class LinesReadline:
++    """Reads engine reply lines from the ProcessEngine pump queue: the pump thread owns stdout, so a session
++    client takes its lines from the same queue the solo generator does (SESS_* lines fall there)."""
++
++    def __init__(self, lines, wake, stop=None):
++        self._lines = lines
++        self._wake = wake
++        self._stop = stop
++
++    def readline(self) -> str:
++        while True:
++            try:
++                line = self._lines.get(timeout=0.5)
++            except queue.Empty:
++                if self._stop is not None and self._stop.is_set():
++                    return ""
++                continue
++            if line is self._wake:
++                continue
++            if line is None:
++                return ""
++            return line if line.endswith("\n") else line + "\n"
++
++
+ class SessClient:
+-    """One session over an engine's stdin/stdout. ``lock`` is the pipe's write lock (the server's wlock)."""
++    """One session over an engine pipe. ``lock`` is the write lock (the server's wlock); ``readline`` returns one
++    reply line ("" when the pipe closes) — a LinesReadline over the pump queue in the server, a fake in tests."""
+ 
+-    def __init__(self, stdin, stdout, lock: threading.Lock):
++    def __init__(self, stdin, lock: threading.Lock, readline):
+         self._in = stdin
+-        self._out = stdout
+         self._lock = lock
++        self._readline = readline
+ 
+     def _send(self, line: str) -> None:
+         with self._lock:
+@@ -28,13 +54,20 @@ class SessClient:
+             self._in.flush()
+ 
+     def _read(self) -> list[str]:
+-        line = self._out.readline()
+-        if not line:
+-            raise SessError("engine pipe closed")
+-        line = line.rstrip("\n")
+-        if line.startswith("ERR"):
+-            raise SessError(line)
+-        return line.split()
++        while True:
++            line = self._readline()
++            if not line:
++                raise SessError("engine pipe closed")
++            line = line.rstrip("\n")
++            if line.startswith("ERR"):
++                raise SessError(line)
++            f = line.split()
++            # the served engine narrates progress (PT/PP/RESUME...) between the session replies: skip it
++            if f and f[0] in ("PT", "PP", "RESUME", "REUSED", "INFO", "CONV", "TRACE", "CACHE", "VRAM",
++                              "DONE", "PROMPT", "PMATCH", "YIELDED", "BWAIT", "BADM", "BT", "BP", "BDONE",
++                              "STATS", "XSLOT", "XMAP", "VIDEO"):
++                continue
++            return f
+ 
+     def _payload(self, head: str, text: str, plain: bool) -> None:
+         data = text.encode("utf-8")
+@@ -44,16 +77,22 @@ class SessClient:
+             self._in.buffer.write(f"{head} {len(data)}{mark}\n".encode("utf-8") + data)
+             self._in.buffer.flush()
+ 
+-    def start(self, system_text: str, grammar: dict | None = None, max_new: int = 8) -> int:
++    def start(self, system_text: str, grammar: dict | None = None, max_new: int = 8, spans=()) -> int:
+         """SESS_START: read the system prompt once, keep its root checkpoint. Returns the root length."""
+         key = f" grammar={json.dumps(grammar, separators=(',', ':'))}" if grammar else ""
+-        self._payload(f"SESS_START {max_new}{key}", system_text, plain=False)
++        mark = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
++        data = system_text.encode("utf-8")
++        with self._lock:
++            self._in.flush()
++            self._in.buffer.write(f"SESS_START {max_new}{key} {len(data)}{mark}\n".encode("utf-8") + data)
++            self._in.buffer.flush()
+         while True:
+             f = self._read()
+             if f[0] == "SESS_READY":
+                 return int(f[2])
+-            if f[0] != "SESS_DONE":
+-                raise SessError("unexpected SESS_START reply: " + " ".join(f))
++            if f[0] in ("T", "SESS_DONE"):
++                continue
++            raise SessError("unexpected SESS_START reply: " + " ".join(f))
+ 
+     def frame(self, rgb: bytes, w: int, h: int, close_text: str, fmt: int = 0) -> tuple[int, int, float]:
+         """SESS_FRAME: append a picture and its closing text. Returns (position, visual tokens, encode ms)."""
+@@ -82,8 +121,16 @@ class SessClient:
+             else:
+                 raise SessError("unexpected SESS_STEP reply: " + " ".join(f))
+ 
+-    def user(self, text: str) -> int:
+-        self._payload("SESS_USER", text, plain=True)
++    def step_send(self, max_new: int) -> None:
++        """SESS_STEP without reading: the gateway reads replies line by line (step_line) to stream deltas."""
++        self._send(f"SESS_STEP {max_new}")
++
++    def step_line(self) -> list[str]:
++        return self._read()
++
++    def user(self, text: str, plain: bool = True, keep_stop: bool = False) -> int:
++        head = "SESS_USER" + (" keep_stop=1" if keep_stop else "")
++        self._payload(head, text, plain=plain)
+         f = self._read()
+         if f[0] != "SESS_USER_OK":
+             raise SessError("unexpected SESS_USER reply: " + " ".join(f))
+@@ -104,4 +151,4 @@ class SessClient:
+         self._send("SESS_END")
+         f = self._read()
+         if f[0] != "SESS_END_OK":
+-            raise SessError("unexpected SESS_END reply: " + " ".join(f))
+\ No newline at end of file
++            raise SessError("unexpected SESS_END reply: " + " ".join(f))
+diff --git a/serve/handler.py b/serve/handler.py
+index 1242ec2..8f94d95 100644
+--- a/serve/handler.py
++++ b/serve/handler.py
+@@ -402,6 +402,23 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
+             if not _serves(path, surface):
+                 self._drain_body()
+                 return self._json(404, {"error": {"message": "not found"}})
++            if path == "/v1/stream/session" and self.headers.get("Upgrade", "").lower() == "websocket":
++                if not self._authorized():
++                    return
++                key = self.headers.get("Sec-WebSocket-Key")
++                if not key:
++                    return self._json(400, {"error": {"message": "missing Sec-WebSocket-Key"}})
++                shown = router.shown() if router.services else None
++                if shown is None:
++                    return self._json(503, {"error": {"message": "no model loaded"}})
++                from serve import ws
++                from serve.stream import StreamSession
++                self.wfile.write(ws.handshake_response(key))
++                self.wfile.flush()
++                self.connection.settimeout(None)
++                self.close_connection = True
++                StreamSession(self, shown, router, shared).run()
++                return
+             if path.startswith("/fonts/"):
+                 name = path[len("/fonts/"):]
+                 f = ROOT / "serve" / "web" / "fonts" / name
+diff --git a/serve/models/qwen4.py b/serve/models/qwen4.py
+index aa540f8..b52c534 100644
+--- a/serve/models/qwen4.py
++++ b/serve/models/qwen4.py
+@@ -38,7 +38,7 @@ class Qwen4Template:
+         return self.render_spans(messages, tools, **kwargs)[0]
+ 
+     def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None,
+-                     reasoning_effort=None, preserve_thinking=True, **_) -> tuple[str, list, list]:
++                     reasoning_effort=None, preserve_thinking=True, effort_at_end=False, **_) -> tuple[str, list, list]:
+         """(prompt, plain, cuts): the encoder's segments joined, the character spans of its data segments (control-token
+         text there is text) and the offsets between segments. The model's tokenizer reads each segment on its own, so
+         tokenizing starts afresh at every cut."""
+@@ -48,7 +48,7 @@ class Qwen4Template:
+         try:
+             segments = self.encoder.encode(messages, tools, add_generation_prompt=add_generation_prompt,
+                                            enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
+-                                           preserve_thinking=preserve_thinking)
++                                           preserve_thinking=preserve_thinking, effort_at_end=effort_at_end)
+         except (ValueError, TypeError, KeyError, AttributeError) as e:
+             raise frontend.TemplateRequestError(str(e)) from None
+         texts, plain, cuts, at = [], [], [], 0
+@@ -129,7 +129,7 @@ class Qwen4(Qwen):
+     uses_template_source = False
+     reasoning_close = "</think>"
+     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
+-    effort_turn = ""
++    effort_turn = "system\n{}"
+     marked_controls = MARKED
+     video_max_tokens = 12288    # the video processor's own budget (video_preprocessor_config.json's longest_edge)
+ 
+diff --git a/serve/models/qwen4_encoding.py b/serve/models/qwen4_encoding.py
+index 2b0f3dc..cf6e57f 100644
+--- a/serve/models/qwen4_encoding.py
++++ b/serve/models/qwen4_encoding.py
+@@ -195,6 +195,7 @@ class Qwen4ChatEncoder:
+         enable_thinking: bool | None = None,
+         reasoning_effort: ReasoningEffortType = None,
+         preserve_thinking: bool | None = True,
++        effort_at_end: bool = False,
+     ) -> list[EncodeSegment]:
+         """Build the segment list for a whole conversation."""
+ 
+@@ -208,7 +209,7 @@ class Qwen4ChatEncoder:
+ 
+         # reasoning effort instructions in system messages
+         effort_instructions = self.REASONING_INSTRUCTIONS.get(reasoning_effort)
+-        if effort_instructions is not None:
++        if effort_instructions is not None and not effort_at_end:
+             msgs.insert(0, {"role": "system", "content": effort_instructions})
+ 
+         # decide where tools go, synthesising a leading system turn if needed.
+@@ -241,6 +242,10 @@ class Qwen4ChatEncoder:
+                 )
+ 
+         if add_generation_prompt:
++            # effort at the end: a short trailing system turn the engine's --tail-role-token keeps out of the
++            # turn checkpoint, so switching effort re-renders only these tokens and the root anchor stays
++            if effort_at_end and effort_instructions is not None and reasoning_effort != "off":
++                self._sp(segs, f"{IM_START}system\n{effort_instructions}{IM_END}\n", "gen", trainable=False)
+             self._sp(segs, f"{IM_START}assistant\n", "gen", trainable=False)
+             # Adaptive mode: the next token may be </think> (no reasoning) or
+             # ordinary reasoning content. With thinking off (reasoning_effort ==
+diff --git a/serve/stream.py b/serve/stream.py
+new file mode 100644
+index 0000000..da88675
+--- /dev/null
++++ b/serve/stream.py
+@@ -0,0 +1,248 @@
++"""The /v1/stream/session WebSocket gateway: one persistent SESS session bridged to the engine pipe.
++
++Two threads per connection: the handler thread reads client frames (an interrupt or a disconnect calls the engine's
++out-of-band SESS_INTERRUPT at once, so a step's blocking read never delays it), and a worker thread owns the engine
++turn (Router turn + service fifo for the whole session) and runs the SESS commands. A send lock serializes socket
++writes across the two. Token replies go through the same Detokenizer + OutputParser pipeline as the SSE routes.
++"""
++from __future__ import annotations
++
++import json
++import queue
++import threading
++import traceback
++
++from serve import ws
++from serve.engine.process_control import _WAKE
++from serve.engine.process_sess import LinesReadline, SessClient, SessError
++from serve.util.text import Detokenizer
++
++
++class StreamSession:
++    def __init__(self, handler, svc, router, shared):
++        self.h = handler
++        self.svc = svc
++        self.router = router
++        self.shared = shared
++        self.send_lock = threading.Lock()
++        self.cmds: queue.Queue = queue.Queue()
++        self.sess: SessClient | None = None
++        self.stop = threading.Event()
++        self.turn = None
++        self.fifo_held = False
++        self.effort = "off"
++        self.assistant_open = False
++        self.tools = []
++        self.grammar = None
++        self.ws: ws.WSConnection | None = None
++
++    def emit(self, obj: dict) -> None:
++        try:
++            self.ws.send_text(json.dumps(obj, ensure_ascii=False))
++        except (OSError, ws.WSError, ValueError):
++            self.stop.set()
++
++    def run(self) -> None:
++        self.ws = ws.WSConnection(self.h.rfile, self.h.wfile, self.send_lock)
++        worker = threading.Thread(target=self._worker, daemon=True)
++        worker.start()
++        try:
++            self._read_loop()
++        finally:
++            self.stop.set()
++            if self.sess is not None:
++                try:
++                    self.sess.interrupt()
++                except (OSError, SessError, ValueError):
++                    pass
++            self.cmds.put(("eof", None))
++            worker.join(timeout=30)
++            try:
++                self.ws.send_close()
++            except (OSError, ws.WSError, ValueError):
++                pass
++
++    def _read_loop(self) -> None:
++        while not self.stop.is_set():
++            try:
++                op, payload = self.ws.recv()
++            except (ws.WSError, OSError):
++                break
++            if op == ws.CLOSE:
++                break
++            if op == ws.BINARY:
++                self.cmds.put(("binary", payload))
++                continue
++            try:
++                msg = json.loads(payload)
++            except (ValueError, UnicodeDecodeError):
++                self.emit({"type": "error", "message": "bad control frame"})
++                continue
++            kind = msg.get("type")
++            if kind == "interrupt":
++                if self.sess is not None:
++                    try:
++                        self.sess.interrupt()
++                    except (OSError, SessError, ValueError):
++                        pass
++                continue
++            self.cmds.put((kind, msg))
++            if kind == "end":
++                break
++
++    def _worker(self) -> None:
++        engine = self.svc.engine
++        try:
++            if getattr(engine, "unloaded", False):
++                self.svc.load()
++            self.turn = self.router.join(self.svc)
++            if not self.router.wait(self.turn, 300):
++                raise SessError("model turn timeout")
++            if not self.svc.fifo.acquire(timeout=300):
++                raise SessError("engine busy")
++            self.fifo_held = True
++            run = getattr(engine, "_run", None)
++            if run is not None and hasattr(run, "sess_q"):
++                self._sess_q = queue.Queue()
++                run.sess_q = self._sess_q
++            else:
++                self._sess_q = engine.lines
++            self.sess = SessClient(engine.proc.stdin, engine.wlock,
++                                   LinesReadline(self._sess_q, _WAKE, self.stop).readline)
++            self._loop()
++        except (SessError, OSError, ValueError) as e:
++            self.emit({"type": "error", "message": str(e)})
++        except Exception:
++            traceback.print_exc()
++            self.emit({"type": "error", "message": "stream worker crashed"})
++        finally:
++            if self.sess is not None:
++                try:
++                    self.sess.end()
++                except (OSError, SessError, ValueError):
++                    pass
++            run = getattr(self.svc.engine, "_run", None)
++            if run is not None and hasattr(run, "sess_q"):
++                run.sess_q = None
++            if self.fifo_held:
++                self.svc.fifo.release()
++            if self.turn is not None:
++                self.router.leave(self.turn)
++            self.stop.set()
++
++    def _loop(self) -> None:
++        pending = None
++        while not self.stop.is_set():
++            try:
++                kind, arg = self.cmds.get(timeout=0.5)
++            except queue.Empty:
++                continue
++            if kind in ("eof", "end"):
++                break
++            try:
++                if kind == "start":
++                    self._start(arg)
++                elif kind == "frame":
++                    pending = arg
++                elif kind == "binary":
++                    if pending is not None:
++                        self._frame(pending, arg)
++                        pending = None
++                elif kind == "step":
++                    self._step(arg)
++                elif kind == "user":
++                    pos = self.sess.user(arg.get("text", ""))
++                    self.assistant_open = False
++                    self.emit({"type": "user_ok", "pos": pos})
++                elif kind == "compact":
++                    root, pos = self.sess.compact(arg.get("summary", ""))
++                    self.emit({"type": "compact_ok", "root_len": root, "pos": pos})
++                else:
++                    self.emit({"type": "error", "message": f"unknown type {kind}"})
++            except SessError as e:
++                self.emit({"type": "error", "message": str(e)})
++                break
++            except Exception:
++                traceback.print_exc()
++                self.emit({"type": "error", "message": "stream command crashed"})
++                break
++
++    def _start(self, msg: dict) -> None:
++        self.tools = msg.get("tools") or []
++        self.grammar = msg.get("grammar")
++        self.effort = msg.get("effort", "off")
++        # a user turn opens after the system prompt: frames arrive as its content, and the root anchor sits at the
++        # system/user boundary (a prompt ending straight in the assistant header has no root by design)
++        messages = [{"role": "system", "content": msg.get("system", "")}, {"role": "user", "content": ""}]
++        prompt, plain, _cuts = self.svc.render_text(messages, self.tools,
++                                                    {"enable_thinking": False, "effort_at_end": True,
++                                                     "add_generation_prompt": False})
++        root = self.sess.start(prompt, self.grammar, int(msg.get("max_new", 8)), spans=plain)
++        self.emit({"type": "ready", "root_len": root})
++
++    def _frame(self, meta: dict, payload: bytes) -> None:
++        fmt = 0 if meta.get("fmt", "rgb") == "rgb" else 1
++        pos, vis, ms = self.sess.frame(payload, int(meta["w"]), int(meta["h"]),
++                                       meta.get("text", "\n"), fmt=fmt)
++        self.assistant_open = "assistant" in meta.get("text", "")
++        self.emit({"type": "frame_ok", "pos": pos, "vis_tokens": vis, "encode_ms": ms})
++
++    def _step(self, msg: dict) -> None:
++        if not self.assistant_open:
++            # a step decodes an assistant reply: open the turn when the last append left it closed
++            from serve.models.qwen4_encoding import IM_END, IM_START
++            self.sess.user(f"\n{IM_END}\n{IM_START}assistant\n", plain=False, keep_stop=True)
++            self.assistant_open = True
++        effort = msg.get("effort", self.effort)
++        if effort != self.effort:
++            tail = self._effort_tail(effort)
++            if tail:
++                self.sess.user(tail, keep_stop=True)
++            self.effort = effort
++        detok = Detokenizer(self.svc.tok, self.svc.marks)
++        parser = self.svc.dialect.parser_for_prompt([], self.svc.tok, False, self.tools,
++                                                    stream_tools=True, grammar=self.grammar)
++        self.sess.step_send(int(msg.get("max_new", 48)))
++        done = None
++        stopping = False
++        while True:
++            f = self.sess.step_line()
++            if f[0] == "T":
++                if stopping:
++                    continue
++                t = int(f[1])
++                if t in self.svc.stop_ids:
++                    stopping = True   # the reply ends here, but SESS_DONE still follows: read it before the next command
++                    continue
++                for ev in parser.feed(detok.push(t)):
++                    self._event(ev)
++            elif f[0] == "SESS_DONE":
++                done = f
++                break
++            else:
++                raise SessError("unexpected step reply: " + " ".join(f))
++        for ev in parser.finish():
++            self._event(ev)
++        metrics = {}
++        if done is not None:
++            gen, dec_ms = int(done[2]), float(done[5])
++            metrics = {"gen": gen, "prompt_tokens": int(done[3]), "pp_ms": float(done[4]),
++                       "dec_ms": dec_ms, "finish": done[6],
++                       "tok_s": round(gen / (dec_ms / 1000), 1) if dec_ms > 0 else 0}
++        self.assistant_open = False
++        self.emit({"type": "turn_finished", "metrics": metrics})
++
++    def _event(self, ev) -> None:
++        if ev.kind == "content" and ev.text:
++            self.emit({"type": "text_delta", "text": ev.text})
++        elif ev.kind == "reasoning" and ev.text:
++            self.emit({"type": "reasoning_delta", "text": ev.text})
++        elif ev.kind == "tool_call" and ev.call is not None:
++            self.emit({"type": "tool_call", "name": ev.call.name, "arguments": ev.call.arguments})
++
++    def _effort_tail(self, effort: str) -> str:
++        from serve.models.qwen4_encoding import IM_END, IM_START, Qwen4ChatEncoder
++        text = Qwen4ChatEncoder.REASONING_INSTRUCTIONS.get(effort)
++        if effort == "off" or text is None:
++            return ""
++        return f"{IM_START}system\n{text}{IM_END}\n{IM_START}assistant\n"
+diff --git a/serve/tests/test_sess_client.py b/serve/tests/test_sess_client.py
+index bf09a7a..1896f6e 100644
+--- a/serve/tests/test_sess_client.py
++++ b/serve/tests/test_sess_client.py
+@@ -32,7 +32,7 @@ class FakeStdout:
+ 
+ def client(lines):
+     stdin = FakeStdin()
+-    return SessClient(stdin, FakeStdout(lines), threading.Lock()), stdin
++    return SessClient(stdin, threading.Lock(), FakeStdout(lines).readline), stdin
+ 
+ 
+ class SessWire(unittest.TestCase):
+@@ -73,4 +73,4 @@ class SessWire(unittest.TestCase):
+ 
+ 
+ if __name__ == "__main__":
+-    unittest.main()
+\ No newline at end of file
++    unittest.main()
+diff --git a/serve/tests/test_stream_gateway.py b/serve/tests/test_stream_gateway.py
+new file mode 100644
+index 0000000..f54737a
+--- /dev/null
++++ b/serve/tests/test_stream_gateway.py
+@@ -0,0 +1,243 @@
++"""The /v1/stream/session WebSocket gateway: handshake, binary frames, the SESS bridge, interrupt, ping, close.
++
++A raw socket speaks RFC6455 to a real serve() instance whose mock engine carries a fake pipe: scripted SESS replies
++go into the pump queue, commands are recorded on the fake stdin. No GPU, no pack.
++"""
++from __future__ import annotations
++
++import base64
++import hashlib
++import json
++import os
++import queue
++import socket
++import struct
++import sys
++import threading
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
++sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
++
++from serve.frontend import ChatTemplate  # noqa: E402
++from serve.engine.mock import MockEngine  # noqa: E402
++from serve.handler import serve  # noqa: E402
++from serve.service import Service  # noqa: E402
++from serve.util.text import ByteTokenizer  # noqa: E402
++from serve import ws  # noqa: E402
++
++ROOT = Path(__file__).resolve().parents[2]
++
++
++class FakeStdin:
++    def __init__(self):
++        self.text: list[str] = []
++        self.raw = bytearray()
++        self.buffer = self
++
++    def write(self, s):
++        if isinstance(s, bytes):
++            self.raw.extend(s)
++        else:
++            self.text.append(s)
++
++    def flush(self):
++        pass
++
++
++def mask_frame(op: int, payload: bytes) -> bytes:
++    mask = os.urandom(4)
++    n = len(payload)
++    if n < 126:
++        head = struct.pack(">BB", 0x80 | op, 0x80 | n)
++    elif n < 65536:
++        head = struct.pack(">BBH", 0x80 | op, 0x80 | 126, n)
++    else:
++        head = struct.pack(">BBQ", 0x80 | op, 0x80 | 127, n)
++    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
++    return head + mask + masked
++
++
++def read_frame(sock) -> tuple[int, bytes]:
++    def exact(n):
++        buf = b""
++        while len(buf) < n:
++            chunk = sock.recv(n - len(buf))
++            if not chunk:
++                raise ConnectionError("closed")
++            buf += chunk
++        return buf
++    b0, b1 = exact(2)
++    op = b0 & 0x0F
++    ln = b1 & 0x7F
++    if ln == 126:
++        ln = struct.unpack(">H", exact(2))[0]
++    elif ln == 127:
++        ln = struct.unpack(">Q", exact(8))[0]
++    return op, exact(ln)
++
++
++def read_json(sock) -> dict:
++    op, payload = read_frame(sock)
++    assert op == ws.TEXT, f"expected text frame, got {op}"
++    return json.loads(payload)
++
++
++class StreamGateway(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.tok = ByteTokenizer()
++        cls.engine = MockEngine(cls.tok, "ok", max_context=4096)
++        cls.svc = Service(cls.engine, cls.tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        cls.stdin = FakeStdin()
++        cls.lines = queue.Queue()
++        cls.engine.proc = SimpleNamespace(stdin=cls.stdin)
++        cls.engine.wlock = threading.Lock()
++        cls.engine.lines = cls.lines
++        cls.engine.unloaded = False
++        cls.httpd = serve(cls.svc, port=0)
++        cls.port = cls.httpd.server_address[1]
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.httpd.shutdown()
++        cls.httpd.server_close()
++
++    def setUp(self):
++        self.stdin = FakeStdin()
++        self.lines = queue.Queue()
++        self.engine.proc = SimpleNamespace(stdin=self.stdin)
++        self.engine.lines = self.lines
++
++    def connect(self) -> socket.socket:
++        s = socket.create_connection(("127.0.0.1", self.port), timeout=15)
++        key = base64.b64encode(os.urandom(16)).decode()
++        s.sendall((f"GET /v1/stream/session HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
++                   f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
++                   f"Sec-WebSocket-Version: 13\r\n\r\n").encode())
++        resp = b""
++        while b"\r\n\r\n" not in resp:
++            resp += s.recv(4096)
++        assert b"101" in resp.split(b"\r\n")[0], resp
++        assert ws.accept_key(key).encode() in resp
++        return s
++
++    def script(self, *lines):
++        for l in lines:
++            self.lines.put(l)
++
++    def wait_command(self, prefix, timeout=15):
++        import time
++        end = time.monotonic() + timeout
++        while time.monotonic() < end:
++            if any(x.startswith(prefix) for x in self.stdin.text) or prefix.encode() in bytes(self.stdin.raw):
++                return
++            time.sleep(0.05)
++        raise AssertionError(f"engine never saw {prefix}")
++
++    def send_json(self, s, obj):
++        s.sendall(mask_frame(ws.TEXT, json.dumps(obj).encode()))
++
++    def test_session_lifecycle(self):
++        ids = self.tok.encode("hi")
++        s = self.connect()
++        try:
++            self.send_json(s, {"type": "start", "system": "You are an observer.", "effort": "off"})
++            self.wait_command("SESS_START")
++            self.script("SESS_DONE 0 8 80 1.0 2.0 stop 0 0 0", "SESS_READY 0 79",
++                        "SESS_FRAME_OK 0 100 64 9.5",
++                        "SESS_USER_OK 0 150",
++                        *[f"T {t}" for t in ids], "SESS_DONE 0 2 100 5.0 20.0 stop 0 0 0",
++                        "SESS_FRAME_OK 0 200 64 8.0", "SESS_END_OK 0")
++            self.assertEqual(read_json(s)["type"], "ready")
++            self.send_json(s, {"type": "frame", "fmt": "rgb", "w": 2, "h": 2, "text": "\n", "bytes": 12})
++            s.sendall(mask_frame(ws.BINARY, bytes(12)))
++            ok = read_json(s)
++            self.assertEqual(ok["type"], "frame_ok")
++            self.assertEqual(ok["vis_tokens"], 64)
++            self.send_json(s, {"type": "step", "max_new": 8})
++            text = ""
++            while True:
++                m = read_json(s)
++                if m["type"] == "text_delta":
++                    text += m["text"]
++                elif m["type"] == "turn_finished":
++                    self.assertEqual(m["metrics"]["finish"], "stop")
++                    break
++            self.assertEqual(text, "hi")
++            # a frame after a step must not read the step's leftover replies
++            self.send_json(s, {"type": "frame", "fmt": "rgb", "w": 2, "h": 2, "text": "\n", "bytes": 12})
++            s.sendall(mask_frame(ws.BINARY, bytes(12)))
++            self.assertEqual(read_json(s)["type"], "frame_ok")
++            self.send_json(s, {"type": "end"})
++        finally:
++            s.close()
++        raw = bytes(self.stdin.raw)
++        self.assertIn(b"SESS_FRAME 12 0 2 2", raw)
++        import time
++        end = time.monotonic() + 15
++        while time.monotonic() < end and not any(x.startswith("SESS_END") for x in self.stdin.text):
++            time.sleep(0.05)
++        self.assertIn(b"SESS_END", b"".join(x.encode() for x in self.stdin.text) + raw)
++
++    def test_interrupt_out_of_band(self):
++        s = self.connect()
++        try:
++            self.send_json(s, {"type": "start", "system": "obs"})
++            self.wait_command("SESS_START")
++            self.script("SESS_DONE 0 8 80 1.0 2.0 stop 0 0 0", "SESS_READY 0 79",
++                        "SESS_USER_OK 0 150",
++                        "T 1", "T 2", "SESS_DONE 0 2 100 5.0 20.0 cancel 0 0 0",
++                        "SESS_END_OK 0")
++            read_json(s)
++            self.send_json(s, {"type": "step", "max_new": 512})
++            self.send_json(s, {"type": "interrupt"})
++            while True:
++                m = read_json(s)
++                if m["type"] == "turn_finished":
++                    self.assertEqual(m["metrics"]["finish"], "cancel")
++                    break
++            self.send_json(s, {"type": "end"})
++        finally:
++            s.close()
++        self.assertIn("SESS_INTERRUPT\n", self.stdin.text)
++
++    def test_ping_pong(self):
++        s = self.connect()
++        try:
++            self.send_json(s, {"type": "start", "system": "obs"})
++            self.wait_command("SESS_START")
++            self.script("SESS_DONE 0 8 80 1.0 2.0 stop 0 0 0", "SESS_READY 0 79", "SESS_END_OK 0")
++            read_json(s)
++            s.sendall(mask_frame(ws.PING, b"probe"))
++            op, payload = read_frame(s)
++            self.assertEqual(op, ws.PONG)
++            self.assertEqual(payload, b"probe")
++            self.send_json(s, {"type": "end"})
++        finally:
++            s.close()
++
++    def test_oversize_frame_refused(self):
++        s = self.connect()
++        try:
++            head = struct.pack(">BBQ", 0x82, 0x80 | 127, ws.MAX_FRAME + 1)
++            s.sendall(head + os.urandom(4))
++            s.settimeout(5)
++            ended = False
++            try:
++                while True:
++                    op, _ = read_frame(s)
++                    if op == ws.CLOSE:
++                        ended = True
++                        break
++            except (ConnectionError, OSError):
++                ended = True
++            self.assertTrue(ended)
++        finally:
++            s.close()
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file
+diff --git a/serve/ws.py b/serve/ws.py
+new file mode 100644
+index 0000000..5760be5
+--- /dev/null
++++ b/serve/ws.py
+@@ -0,0 +1,112 @@
++"""RFC6455 server WebSocket framing over a connected socket, standard library only.
++
++The HTTP handler upgrades the connection (a raw HTTP/1.1 101 response, since the server speaks HTTP/1.0), then this
++codec owns the socket: masked client frames in, unmasked server frames out, ping answered with pong, close echoed.
++A single frame above MAX_FRAME is refused (a 1024-token RGB frame is about 3 MiB; 16 MiB leaves headroom).
++"""
++from __future__ import annotations
++
++import base64
++import hashlib
++import struct
++import threading
++
++GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
++MAX_FRAME = 16 * 1024 * 1024
++
++TEXT, BINARY, CLOSE, PING, PONG = 0x1, 0x2, 0x8, 0x9, 0xA
++
++
++class WSError(RuntimeError):
++    pass
++
++
++def accept_key(key: str) -> str:
++    return base64.b64encode(hashlib.sha1((key + GUID).encode("ascii")).digest()).decode("ascii")
++
++
++def handshake_response(key: str) -> bytes:
++    return (b"HTTP/1.1 101 Switching Protocols\r\n"
++            b"Upgrade: websocket\r\n"
++            b"Connection: Upgrade\r\n"
++            b"Sec-WebSocket-Accept: " + accept_key(key).encode("ascii") + b"\r\n\r\n")
++
++
++class WSConnection:
++    """One upgraded connection. ``send_lock`` serializes writes across the reader and worker threads."""
++
++    def __init__(self, rfile, wfile, send_lock: threading.Lock):
++        self._r = rfile
++        self._w = wfile
++        self._lock = send_lock
++        self.closed = False
++
++    def _read_exact(self, n: int) -> bytes:
++        data = self._r.read(n)
++        if data is None or len(data) < n:
++            raise WSError("connection closed mid-frame")
++        return data
++
++    def recv(self):
++        """One message: (opcode, payload). Ping is answered internally; close returns (CLOSE, code-bytes)."""
++        buf = bytearray()
++        first_op = None
++        while True:
++            b0, b1 = self._read_exact(2)
++            fin = b0 & 0x80
++            op = b0 & 0x0F
++            masked = b1 & 0x80
++            ln = b1 & 0x7F
++            if ln == 126:
++                ln = struct.unpack(">H", self._read_exact(2))[0]
++            elif ln == 127:
++                ln = struct.unpack(">Q", self._read_exact(8))[0]
++            if ln > MAX_FRAME:
++                raise WSError(f"frame too large: {ln} > {MAX_FRAME}")
++            if not masked:
++                raise WSError("client frame not masked")
++            mask = self._read_exact(4)
++            payload = bytearray(self._read_exact(ln))
++            for i in range(ln):
++                payload[i] ^= mask[i % 4]
++            if op == PING:
++                self._send_frame(PONG, bytes(payload))
++                continue
++            if op == PONG:
++                continue
++            if op == CLOSE:
++                self.closed = True
++                return CLOSE, bytes(payload)
++            if op in (TEXT, BINARY):
++                first_op = op
++                buf = payload
++            elif op == 0:
++                buf.extend(payload)
++            else:
++                raise WSError(f"bad opcode {op}")
++            if fin:
++                return first_op, bytes(buf)
++
++    def _send_frame(self, op: int, payload: bytes) -> None:
++        n = len(payload)
++        if n < 126:
++            head = struct.pack(">BB", 0x80 | op, n)
++        elif n < 65536:
++            head = struct.pack(">BBH", 0x80 | op, 126, n)
++        else:
++            head = struct.pack(">BBQ", 0x80 | op, 127, n)
++        with self._lock:
++            if self.closed:
++                return
++            self._w.write(head + payload)
++            self._w.flush()
++
++    def send_text(self, text: str) -> None:
++        self._send_frame(TEXT, text.encode("utf-8"))
++
++    def send_binary(self, data: bytes) -> None:
++        self._send_frame(BINARY, data)
++
++    def send_close(self, code: int = 1000) -> None:
++        self._send_frame(CLOSE, struct.pack(">H", code))
++        self.closed = True
+diff --git a/src/program/serve/decode_loop.hpp b/src/program/serve/decode_loop.hpp
+index caf9116..e34d38a 100644
+--- a/src/program/serve/decode_loop.hpp
++++ b/src/program/serve/decode_loop.hpp
+@@ -351,7 +351,11 @@ Flow Request::decode_loop(B& b) {
+         if (eos) { finish = "stop"; break; }
+         if (grammar_dead) { finish = "error"; break; }
+         b.shed_low();
+-        if (runtime_.halted() || runtime_.sess_stop.load()) { finish = "cancel"; break; }
++        if (runtime_.halted() || runtime_.sess_stop.load()) {
++            basalt::log::info("basalt serve", "decode halted: sess_stop=%d", (int) runtime_.sess_stop.load());
++            finish = "cancel";
++            break;
++        }
+         x = outv[(size_t) keep - 1];
+         p += keep;
+         b.stamp_loop_end();
+diff --git a/src/program/serve/protocol.cpp b/src/program/serve/protocol.cpp
+index 0182256..ebdf6d6 100644
+--- a/src/program/serve/protocol.cpp
++++ b/src/program/serve/protocol.cpp
+@@ -456,7 +456,11 @@ int Runtime::init_protocol() {
+         while (getline_fd(l)) {
+             if (!l.empty() && l.back() == '\r') l.pop_back();
+             if (l == "STOP") { stop_req.store(true); continue; }
+-            if (l == "SESS_INTERRUPT") { sess_stop.store(true); continue; }
++            if (l == "SESS_INTERRUPT") {
++                basalt::log::info("basalt serve", "SESS_INTERRUPT received, sess_stop set");
++                sess_stop.store(true);
++                continue;
++            }
+             if (l.rfind("SESS_FRAME ", 0) == 0) {
+                 // SESS_FRAME <n_img> <fmt> <w> <h> <n_text> [plain=a:b,...] [cut=c,...] + img bytes + text bytes:
+                 // the frame and its closing text taken here; the encode and the append run on the command thread
+diff --git a/src/program/serve/request_parse.cpp b/src/program/serve/request_parse.cpp
+index a8dea8e..c8a9234 100644
+--- a/src/program/serve/request_parse.cpp
++++ b/src/program/serve/request_parse.cpp
+@@ -10,7 +10,6 @@ namespace basalt::program::serve {
+ 
+ Flow Request::parse() {
+     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
+-    runtime_.sess_stop.store(false);  // a SESS_INTERRUPT that arrived between steps is stale
+     {
+         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+         runtime_.ram_stop_reason.clear();
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index 659d58c..bbb981b 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -353,7 +353,8 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         return Flow::next;
+     };
+     auto take_gent = [&](const std::string& line, size_t at, std::vector<int32_t>& out) -> bool {
+-        const uint64_t seq = std::strtoull(line.c_str() + at, nullptr, 10);
++        const size_t pos = line.find('@');
++        const uint64_t seq = std::strtoull(line.c_str() + (pos == std::string::npos ? at : pos + 1), nullptr, 10);
+         std::lock_guard<std::mutex> lk(gent_mu);
+         const auto it = gent_ids.find(seq);
+         if (it == gent_ids.end()) return false;
+@@ -380,6 +381,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     }
+     if (!sess.active && l.rfind("SESSSTART ", 0) != 0) return err("SESS: no session; SESS_START first");
+     if (l.rfind("SESSFRAME ", 0) == 0) {
++        sess_stop.store(false);   // a new frame is new user intent: it clears a pending interrupt
+         SessIn in;
+         {
+             const uint64_t seq = std::strtoull(l.c_str() + 11, nullptr, 10);   // "SESSFRAME @seq"
+@@ -434,6 +436,8 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         return Flow::next;
+     }
+     if (l.rfind("SESSUSER ", 0) == 0) {
++        if (l.find("keep_stop=1") == std::string::npos)
++            sess_stop.store(false);   // the gateway's structural header append keeps a pending interrupt
+         std::vector<int32_t> ids;
+         if (!take_gent(l, 10, ids)) return err("SESS_USER: unknown text sequence");   // "SESSUSER @seq"
+         sess.ids.insert(sess.ids.end(), ids.begin(), ids.end());
+@@ -442,6 +446,8 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         return Flow::next;
+     }
+     if (l.rfind("SESSCOMPACT ", 0) == 0) {
++        if (sess.root_len == 0)
++            return err("SESS_COMPACT: no root anchor (the system prompt is shorter than --prompt-cache-root)");
+         std::vector<int32_t> summary;
+         if (!take_gent(l, 13, summary)) return err("SESS_COMPACT: unknown text sequence");
+         sess.ids = sess.root_ids;
+@@ -484,7 +490,8 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             sess.grammar_cached = true;
+         }
+     }
+-    sess_stop.store(false);
++    if (start)
++        sess_stop.store(false);   // a new session clears stale interrupts; a step keeps one that arrived while it queued
+     if (sess.grammar_cached && keys.find("grammar=") == std::string::npos) keys += " grammar=" + sess.grammar_key;
+     sess_fresh = start;
+     uint64_t seq;
+@@ -502,9 +509,10 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         sess.ids = live;
+         sess.ids.push_back(request.pending_token());
+     }
+-    if (start && request.root_boundary_at() > 0) {
+-        sess.root_len = request.root_boundary_at();
+-        sess.root_ids.assign(sess.ids.begin(), sess.ids.begin() + (std::ptrdiff_t) sess.root_len);
++    if (start) {
++        sess.root_len = std::max<int64_t>(request.root_boundary_at(), 0);
++        if (sess.root_len > 0)
++            sess.root_ids.assign(sess.ids.begin(), sess.ids.begin() + (std::ptrdiff_t) sess.root_len);
+         std::printf("SESS_READY 0 %lld\n", (long long) sess.root_len);
+         std::fflush(stdout);
+     }
+-- 
+2.54.0.windows.1
+

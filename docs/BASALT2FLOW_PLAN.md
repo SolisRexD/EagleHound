@@ -170,3 +170,15 @@
    - 协议定稿后（Phase 2 定义好 `SESS_*` 行/帧协议与 WebSocket JSON Schema），就可以与 C++ 开发并行编写 `BasaltFlowSession`、纯画面理解 `ObserverBody` 及 Mock 单元测试，最后到 5090 联调。
 4. **验证门禁（独立 Review / 测试步骤）**：
    - 任何涉及 `E:\basalt` 的改动，必须验证：① 原有 `GEN`/`GENI` 兼容无回归；② 500 帧长跑无显存泄漏（监控 `nvidia-smi` 显存平稳）；③ 实测分段延迟表对比 Phase 0 确有显著提升。
+
+---
+
+## 6. 采集与传输分层约定（归属 EagleHound「身体抽象」的顺带优化项）
+
+取帧方式、硬件缩放与硬件编码强依赖具体终端设备，**不属于通用推理引擎核心**，按 `EagleHound` 三块架构严格隔离在 **Body（身体抽象）** 侧，作为 Phase 3/4 的顺带优化项：
+
+- **推理端契约保持设备无关**：`Basalt2Flow` 服务端仅约定接收轻量二进制图像帧（首选已缩放到目标分辨率的二进制 `JPEG` 或原始 `RGB` 字节，禁止 Base64/PNG 膨胀；未来外场弱网再可选接低延迟无 B 帧 H.264 + 5090 NVDEC 解码适配层）。
+- **Body 侧按设备独立演进**：
+  - Windows 桌面/游戏 Body：优先用 DXGI (`dxcam`/WGC) + GPU 缩图 + `turbojpeg` 二进制发帧（替代慢速 GDI + PNG + Base64），采集+传输压在 ~3–5 ms；
+  - 无人车/机器狗/无人机 Body：按板载硬件能力走 V4L2/ISP/RGA/NVENC，上行仍统一产出推理端约定格式。
+

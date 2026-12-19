@@ -1,0 +1,144 @@
+From 7ed114d0f3e60f6f13e54287138b9498b1984410 Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sat, 19 Dec 2026 20:51:37 +0800
+Subject: [PATCH 4/8] fix(stream): normalize grammar, UTF-8 byte spans/cuts,
+ and start max_new=1
+
+---
+ serve/engine/process_sess.py       | 10 ++++++----
+ serve/stream.py                    | 22 +++++++++++++++++-----
+ serve/tests/test_sess_client.py    |  9 +++++++--
+ serve/tests/test_stream_gateway.py | 18 ++++++++++++++++++
+ 4 files changed, 48 insertions(+), 11 deletions(-)
+
+diff --git a/serve/engine/process_sess.py b/serve/engine/process_sess.py
+index fc76ddc..826abd8 100644
+--- a/serve/engine/process_sess.py
++++ b/serve/engine/process_sess.py
+@@ -6,10 +6,11 @@ bytes (the GENT framing). Text payloads carry ``plain`` spans so user data canno
+ """
+ from __future__ import annotations
+ 
+-import json
+ import queue
+ import threading
+ 
++from serve.api.grammar import engine_key as grammar_key
++
+ 
+ class SessError(RuntimeError):
+     pass
+@@ -77,10 +78,11 @@ class SessClient:
+             self._in.buffer.write(f"{head} {len(data)}{mark}\n".encode("utf-8") + data)
+             self._in.buffer.flush()
+ 
+-    def start(self, system_text: str, grammar: dict | None = None, max_new: int = 8, spans=()) -> int:
++    def start(self, system_text: str, grammar: dict | None = None, max_new: int = 8, spans=(), cuts=()) -> int:
+         """SESS_START: read the system prompt once, keep its root checkpoint. Returns the root length."""
+-        key = f" grammar={json.dumps(grammar, separators=(',', ':'))}" if grammar else ""
+-        mark = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
++        key = grammar_key(grammar)
++        mark = (" plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else "") + \
++               (" cut=" + ",".join(str(c) for c in cuts) if cuts else "")
+         data = system_text.encode("utf-8")
+         with self._lock:
+             self._in.flush()
+diff --git a/serve/stream.py b/serve/stream.py
+index da88675..d86862e 100644
+--- a/serve/stream.py
++++ b/serve/stream.py
+@@ -15,9 +15,19 @@ import traceback
+ from serve import ws
+ from serve.engine.process_control import _WAKE
+ from serve.engine.process_sess import LinesReadline, SessClient, SessError
++from serve.prompt import PromptText
+ from serve.util.text import Detokenizer
+ 
+ 
++def _normalize_grammar(grammar):
++    """Wrap a bare JSON schema dict as a basalt grammar spec so clients can pass either shape."""
++    if not grammar:
++        return None
++    if isinstance(grammar, dict) and "kind" not in grammar:
++        return {"kind": "json_schema", "schema": grammar}
++    return grammar
++
++
+ class StreamSession:
+     def __init__(self, handler, svc, router, shared):
+         self.h = handler
+@@ -169,15 +179,17 @@ class StreamSession:
+ 
+     def _start(self, msg: dict) -> None:
+         self.tools = msg.get("tools") or []
+-        self.grammar = msg.get("grammar")
++        self.grammar = _normalize_grammar(msg.get("grammar"))
+         self.effort = msg.get("effort", "off")
+         # a user turn opens after the system prompt: frames arrive as its content, and the root anchor sits at the
+         # system/user boundary (a prompt ending straight in the assistant header has no root by design)
+         messages = [{"role": "system", "content": msg.get("system", "")}, {"role": "user", "content": ""}]
+-        prompt, plain, _cuts = self.svc.render_text(messages, self.tools,
+-                                                    {"enable_thinking": False, "effort_at_end": True,
+-                                                     "add_generation_prompt": False})
+-        root = self.sess.start(prompt, self.grammar, int(msg.get("max_new", 8)), spans=plain)
++        prompt, plain, cuts = self.svc.render_text(messages, self.tools,
++                                                   {"enable_thinking": False, "effort_at_end": True,
++                                                    "add_generation_prompt": False})
++        pt = PromptText(None, prompt, plain=plain, cuts=cuts)
++        root = self.sess.start(prompt, self.grammar, 1,
++                               spans=pt.byte_spans(), cuts=pt.byte_cuts())
+         self.emit({"type": "ready", "root_len": root})
+ 
+     def _frame(self, meta: dict, payload: bytes) -> None:
+diff --git a/serve/tests/test_sess_client.py b/serve/tests/test_sess_client.py
+index 1896f6e..9ed47b1 100644
+--- a/serve/tests/test_sess_client.py
++++ b/serve/tests/test_sess_client.py
+@@ -57,8 +57,13 @@ class SessWire(unittest.TestCase):
+         self.assertEqual(payload, text.encode())
+ 
+     def test_start_reads_root(self):
+-        c, _ = client(["SESS_DONE 0 8 80 1.0 2.0 stop 0 0 0\n", "SESS_READY 0 79\n"])
+-        self.assertEqual(c.start("system", grammar={"kind": "json_object"}), 79)
++        c, stdin = client(["SESS_DONE 0 8 80 1.0 2.0 stop 0 0 0\n", "SESS_READY 0 79\n"])
++        self.assertEqual(c.start("system", grammar={"kind": "json_schema", "schema": {"description": "a b"}}), 79)
++        head = stdin.buffer.getvalue().split(b"\n", 1)[0].decode()
++        self.assertIn(r'grammar={"kind":"json_schema","schema":{"description":"a\u0020b"}}', head)
++        # grammar value must remain a single whitespace-delimited token
++        g_tokens = [w for w in head.split() if w.startswith("grammar=")]
++        self.assertEqual(len(g_tokens), 1)
+ 
+     def test_step_streams_then_done(self):
+         c, _ = client(["T 5\n", "T 6\n", "SESS_DONE 0 2 80 1.0 2.0 stop 0 0 0\n"])
+diff --git a/serve/tests/test_stream_gateway.py b/serve/tests/test_stream_gateway.py
+index f54737a..fb28fa6 100644
+--- a/serve/tests/test_stream_gateway.py
++++ b/serve/tests/test_stream_gateway.py
+@@ -219,6 +219,24 @@ class StreamGateway(unittest.TestCase):
+         finally:
+             s.close()
+ 
++    def test_bare_schema_normalized_and_utf8_spans(self):
++        s = self.connect()
++        try:
++            bare = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
++            self.send_json(s, {"type": "start", "system": "观察空洞骑士画面", "grammar": bare, "effort": "off"})
++            self.wait_command("SESS_START")
++            self.script("SESS_DONE 0 8 80 1.0 2.0 stop 0 0 0", "SESS_READY 0 79", "SESS_END_OK 0")
++            self.assertEqual(read_json(s)["type"], "ready")
++            self.send_json(s, {"type": "end"})
++        finally:
++            s.close()
++        raw = bytes(self.stdin.raw)
++        head, payload = raw.split(b"\n", 1)
++        head_s = head.decode("utf-8")
++        self.assertIn('"kind":"json_schema"', head_s)
++        # payload length header must match UTF-8 byte length of the rendered Chinese prompt
++        self.assertIn("观察空洞骑士画面".encode("utf-8"), payload)
++
+     def test_oversize_frame_refused(self):
+         s = self.connect()
+         try:
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,563 @@
+From 85435e9c4f77ad30a59fedfde1a8933a5d12e6dd Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sat, 19 Dec 2026 01:21:58 +0800
+Subject: [PATCH 1/8] vision: resident in-engine encoder arena
+ (--vision-resident)
+
+The server --vision resident keeps the ViT weights and work buffers in a standing arena sized by --vision-resident-tokens (default 1024 merged tokens), allocated before the expert cache is sized. The encode path skips the per-image expert-cache borrow, the whole-device synchronize and the weight re-upload; frames above the cap downsample through fit_size, and encode_patches refuses tokens past the cap. A resident start refuses a cap that would leave any routed expert off the card; the dry-run ledger counts the arena. ABBA on one RTX 5090: encode media_ms P50 80/87/99 -> 9/16/27 ms at 68/122/254-token frames, greedy output token-identical to dynamic, experts 100% resident in all four runs; the serve suite passes (2492).
+---
+ data/flags.toml                              | 14 ++++++---
+ docs/configuration/basalt_config.schema.json |  6 ++--
+ docs/configuration/index.md                  |  6 ++--
+ include/basalt/model/flag_defaults.hpp       |  1 +
+ include/basalt/model/flag_table.inc          |  3 +-
+ include/basalt/program/options.hpp           |  3 ++
+ serve/engine/modelfile.py                    | 30 ++++++++++++-------
+ serve/engine/vision.py                       | 13 ++++----
+ serve/server.py                              | 18 +++++++-----
+ serve/tests/test_lazy_vision.py              |  8 ++++-
+ serve/tests/test_request_shapes.py           |  4 +--
+ serve/tests/test_vision_resident.py          | 31 ++++++++++++++++++++
+ src/models/qwen4exp/load/cache_size.cpp      |  3 ++
+ src/models/qwen4exp/load/memory_plan.cpp     | 10 +++++++
+ src/models/qwen4exp/load/vision.cpp          | 31 ++++++++++++++------
+ src/models/qwen4exp/serve/vision.cpp         | 15 +++++++++-
+ src/program/cli/arguments.cpp                |  1 +
+ src/program/cli/flag_help.inc                |  3 ++
+ 18 files changed, 154 insertions(+), 46 deletions(-)
+ create mode 100644 serve/tests/test_vision_resident.py
+
+diff --git a/data/flags.toml b/data/flags.toml
+index 28fa1b2..0a44131 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -157,6 +157,9 @@ no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Ne
+ vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
+ vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
+ vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
++vision-resident.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp"]}
++vision-resident.help = "--serve keeps the in-engine image encoder in its own VRAM arena sized for N merged tokens,\nattached once at load: no expert-cache borrow, no per-image weight upload; frames above N\ndownsample to N. 0 (default): each image borrows cache slots (dynamic)"
++vision-resident.doc = {type = "merged tokens", default = "0", text = "With `--serve` images: the in-engine encoder holds a standing arena for N merged tokens instead of borrowing expert-cache slots per image. The arena is allocated before the expert cache is sized; the start refuses a cap that would leave any expert off the card. Frames above N are downsampled to N. 0 (default): dynamic borrow."}
+ no-prompt-skip.flag = {models = ["deepseek41"]}
+ no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
+ no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
+@@ -474,14 +477,17 @@ config.flag = {value = "FILE", scope = "command-line"}
+ config.help = "a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to every model that takes it, a model entry that model's own; a list gives a flag several values; the command line wins over it, for every model"
+ config.doc = {type = "path", default = "none", text = "The config file. Command line only."}
+ vision.flag = {value = "MODE|GPU", type = "vision", action = "optional", const = "", default = "off", scope = "entry"}
+-vision.help = "image input: off (default), dynamic (inside the engine: it borrows expert-cache slots on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card"
+-vision.doc = {type = "`off`, `dynamic`, `cpu`, GPU number", default = "`off`", text = "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"}
++vision.help = "image input: off (default), dynamic (inside the engine: it borrows expert-cache slots on the main GPU while it reads an image, no standing VRAM), resident (inside the engine: a standing VRAM arena sized by vision-resident-tokens, no borrow per image), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card"
++vision.doc = {type = "`off`, `dynamic`, `resident`, `cpu`, GPU number", default = "`off`", text = "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. `resident` keeps the in-engine encoder in a standing arena (vision-resident-tokens, default 1024 merged tokens); frames above the cap downsample. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"}
+ vision-exe.flag = {value = "PATH", scope = "entry"}
+ vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
+ vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
++vision-resident-tokens.flag = {value = "N", type = "int", default = 1024, scope = "entry"}
++vision-resident-tokens.help = "with --vision resident: the standing arena's merged-token cap (default 1024); frames above it downsample to it"
++vision-resident-tokens.doc = {type = "merged tokens", default = "1024", text = "With `vision` `resident`: the merged-token cap of the standing encoder arena. About 1.04 GiB at 1024 with the Qwen4-35B-A3B tower (864 MiB of weights plus the work buffers). The start refuses a cap that would leave any routed expert off the card."}
+ media-cache.flag = {action = "switch", scope = "entry"}
+-media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
+-media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
++media-cache.help = "reuse in-memory image embeddings with --vision dynamic or resident when the engine supports it"
++media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic` or `resident`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
+ image-url-host.flag = {value = "HOST[:PORT]", type = "image-url-host", action = "append"}
+ image-url-host.help = "let requests from other machines name http(s) image URLs on exactly this host (repeatable; without a port, 80 and 443). A name must resolve to public addresses; an IP address is taken as written. Requests from this machine need no flag"
+ image-url-host.doc = {type = "`HOST` or `HOST:PORT`, repeatable", default = "none", text = "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index ab752c7..0328401 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -80,9 +80,10 @@
+    "properties": {
+     "max-running": {"type": ["string", "number"], "description": "The most requests that run at once, vLLM's `max_num_seqs` (running.md). 1 given is the same as leaving it out, on every model. The batch windows and the slots' shared buffers are sized for it at start, so more slots reserve more memory. Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it."},
+     "kv-pool": {"anyOf": [{"const": true}, {"type": ["string", "integer"]}], "description": "A model with a KV pool backs every slot's cells from one pool, each slot reaching the whole `max-context`. `true`: it grows and shrinks with the conversations. A count (`300000`, `\"300k\"`, `\"1M\"`): that many tokens of KV held from start, a floor; above it the pool grows and shrinks as with `true`. `\"full\"`: each of `max-running` slots holds its whole `max-context`, all allocated at start and never trimmed (`max-running` 1 holds one). A floor that does not fit is refused with the largest count that does."},
+-    "vision": {"type": ["string", "integer", "null"], "description": "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"},
++    "vision": {"type": ["string", "integer", "null"], "description": "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. `resident` keeps the in-engine encoder in a standing arena (vision-resident-tokens, default 1024 merged tokens); frames above the cap downsample. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"},
+     "vision-exe": {"type": "string", "description": "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."},
+-    "media-cache": {"type": "boolean", "description": "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."},
++    "vision-resident-tokens": {"type": ["string", "number"], "description": "With `vision` `resident`: the merged-token cap of the standing encoder arena. About 1.04 GiB at 1024 with the Qwen4-35B-A3B tower (864 MiB of weights plus the work buffers). The start refuses a cap that would leave any routed expert off the card."},
++    "media-cache": {"type": "boolean", "description": "With `vision` `dynamic` or `resident`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."},
+     "gpu": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": "number"}}], "description": "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"},
+     "gpu-mode": {"type": ["string", "number"], "description": "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"},
+     "gpu-share": {"anyOf": [{"type": ["string", "number"]}, {"type": "array", "items": {"type": "number"}}], "description": "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"},
+@@ -144,6 +145,7 @@
+     "dump-routing": {"type": ["string", "number"], "description": "Routed expert ids and weights per layer and position."},
+     "no-capture": {"type": "boolean", "description": "Run layers directly, not as graphs. Needs `--no-pool`."},
+     "vision-external": {"type": "boolean", "description": "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."},
++    "vision-resident": {"type": ["string", "number"], "description": "With `--serve` images: the in-engine encoder holds a standing arena for N merged tokens instead of borrowing expert-cache slots per image. The arena is allocated before the expert cache is sized; the start refuses a cap that would leave any expert off the card. Frames above N are downsampled to N. 0 (default): dynamic borrow."},
+     "no-prompt-skip": {"type": "boolean", "description": "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"},
+     "prompt-cache": {"type": ["string", "number"], "description": "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."},
+     "checkpoint-pool-mib": {"type": ["string", "number"], "description": "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index da4d725..b2001d6 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -256,9 +256,11 @@ When `conversation-cache-mib` is enabled, every parked conversation counts towar
+ <!-- flag rows: server engine -->
+ | Setting | Where | Type, values | Default | What it does |
+ | --- | --- | --- | --- | --- |
+-| `vision` | entry or engine | `off`, `dynamic`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
++| `vision` | entry or engine | `off`, `dynamic`, `resident`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. `resident` keeps the in-engine encoder in a standing arena (vision-resident-tokens, default 1024 merged tokens); frames above the cap downsample. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
++| `vision-resident` | entry or engine | merged tokens | 0 | With `--serve` images: the in-engine encoder holds a standing arena for N merged tokens instead of borrowing expert-cache slots per image. The arena is allocated before the expert cache is sized; the start refuses a cap that would leave any expert off the card. Frames above N are downsampled to N. 0 (default): dynamic borrow. |
+ | `vision-exe` | entry or engine | path | none | The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary. |
+-| `media-cache` | entry or engine | switch | off | With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it. |
++| `vision-resident-tokens` | entry or engine | merged tokens | 1024 | With `vision` `resident`: the merged-token cap of the standing encoder arena. About 1.04 GiB at 1024 with the Qwen4-35B-A3B tower (864 MiB of weights plus the work buffers). The start refuses a cap that would leave any routed expert off the card. |
++| `media-cache` | entry or engine | switch | off | With `vision` `dynamic` or `resident`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it. |
+ | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
+ | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
+ | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |
+diff --git a/include/basalt/model/flag_defaults.hpp b/include/basalt/model/flag_defaults.hpp
+index ffa14cc..4e93ec8 100644
+--- a/include/basalt/model/flag_defaults.hpp
++++ b/include/basalt/model/flag_defaults.hpp
+@@ -27,6 +27,7 @@ inline constexpr int seed = 0;
+ inline constexpr int top_k = 20;
+ inline constexpr double top_p = 0.95;
+ inline constexpr double temperature = 1.0;
++inline constexpr int64_t vision_resident = 0;
+ inline constexpr int prompt_cache = 6;
+ inline constexpr int64_t checkpoint_pool_mib = 4096;
+ inline constexpr int64_t conversation_cache_mib = 0;
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index ddd6ca3..6af3b0a 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 ace9b847cb0e5c34e9af11381c6f163593e4a4657196e836bcd95571a3dc7bf2
++// table sha256 4db421a7b2e294ae828eff689acd6fbc746177c43abda27ee02e222d86d439a4
+ // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+@@ -152,6 +152,7 @@ BASALT_FLAG(turn_token, "--turn-token", I64, true, false, 0x0, 0x0, 0, "", "", "
+ BASALT_FLAG_COMMAND(version, "--version")
+ BASALT_FLAG(vision, "--vision", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(vision_external, "--vision-external", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(vision_resident, "--vision-resident", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(vram_elastic, "--vram-elastic", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(vram_reserve_mib, "--vram-reserve-mib", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(vram_segment_mib, "--vram-segment-mib", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
+index 0e1f409..5c34f44 100644
+--- a/include/basalt/program/options.hpp
++++ b/include/basalt/program/options.hpp
+@@ -171,6 +171,9 @@ struct CommonOptions {
+     /// model file's `vision/mmproj` section in place; its weights stay in pinned host memory; each ENC command borrows
+     /// expert-cache slots, encodes in them and refills them.
+     bool vision_in_engine = false;
++    /// --vision-resident N: the in-engine encoder keeps its own VRAM arena sized for N merged tokens, attached once at
++    /// load and never lent back; frames above N downsample to N. 0: each ENC borrows expert-cache slots (dynamic).
++    int vision_resident = 0;
+     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
+     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
+     /// RAM); the KV cache itself is positional and stays where it is.
+diff --git a/serve/engine/modelfile.py b/serve/engine/modelfile.py
+index 6b3a74c..40d0a23 100644
+--- a/serve/engine/modelfile.py
++++ b/serve/engine/modelfile.py
+@@ -88,13 +88,15 @@ def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, vision_e
+ @dataclass(frozen=True)
+ class ModelSpec:
+     """One model the server runs. `engine_words` are its engine flags as given. `vision`: a GPU number as a string, "cpu"
+-    or "dynamic". `gpu`: as --gpu. `vision_exe`: optional custom path to the vision executable (for --vision cpu)."""
++    , "dynamic" or "resident". `gpu`: as --gpu. `vision_exe`: optional custom path to the vision executable (for
++    --vision cpu). `vision_resident_tokens`: the standing arena's merged-token cap with "resident"."""
+     path: str
+     alias: str | None = None
+     gpu: object = None
+     vision: bool | str = False
+     engine_words: tuple[str, ...] = ()
+     vision_exe: str | None = None
++    vision_resident_tokens: int = 1024
+ 
+ 
+ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
+@@ -123,24 +125,30 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
+            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
+            "tokenizer": tokenizer_files(mf)}
+     if vision and dialect_for(cfg["arch"]).in_engine_vision:
+-        if vision != "dynamic":
+-            raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
++        if vision not in ("dynamic", "resident"):
++            raise ValueError(f"this model's images are encoded in the engine: --vision dynamic or resident, not {vision}")
+         if "vision/mmproj" not in mf.sections:
+             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
+-        args.append("--vision")
+-        cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
++        if vision == "resident":
++            args += ["--vision-resident", str(spec.vision_resident_tokens)]
++        else:
++            args.append("--vision")
++        cfg["vision"] = {"mode": vision, "gpu": True, "engine_bin": cfg["engine_bin"]}
+         return cfg
+-    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic", vision_exe=spec.vision_exe) if vision else None
++    v = vision_config(mf, engine_bin, sidecar=vision not in ("dynamic", "resident"),
++                      vision_exe=spec.vision_exe) if vision else None
+     if v:
+         v["mode"] = vision
+         v["gpu"] = vision != "cpu"
+-        if vision == "dynamic":
++        if vision in ("dynamic", "resident"):
+             v["engine_bin"] = cfg["engine_bin"]         # the in-engine encoder is the engine process: name its image
+         cfg["vision"] = v
+-        # dynamic: the engine encodes, opening the projector inside the model file itself; else the sidecar's
+-        # embeddings come in with each image
+-        if vision == "dynamic" and "--vision" not in args:
++        # dynamic/resident: the engine encodes, opening the projector inside the model file itself; else the
++        # sidecar's embeddings come in with each image
++        if vision == "resident" and "--vision-resident" not in args:
++            args += ["--vision-resident", str(spec.vision_resident_tokens)]
++        elif vision == "dynamic" and "--vision" not in args:
+             args.append("--vision")
+-        elif vision != "dynamic" and "--vision-external" not in args:
++        elif vision not in ("dynamic", "resident") and "--vision-external" not in args:
+             args.append("--vision-external")
+     return cfg
+diff --git a/serve/engine/vision.py b/serve/engine/vision.py
+index 038f7c8..93a8f17 100644
+--- a/serve/engine/vision.py
++++ b/serve/engine/vision.py
+@@ -731,12 +731,13 @@ class Vision:
+ 
+ 
+ class EngineVision(Vision):
+-    """The encoder inside the engine process (`--vision dynamic`): `ENC` lines go over the engine's own pipe, the engine
+-    borrows expert-cache slots for the encode and gives them back. Same cache, same files as the sidecar's."""
++    """The encoder inside the engine process (`--vision dynamic` or `resident`): `ENC` lines go over the engine's own
++    pipe; dynamic borrows expert-cache slots per encode, resident holds a standing arena. Same cache and files as the
++    sidecar's."""
+     in_engine = True
+ 
+     def __init__(self, cfg: dict):
+-        self.mode = "dynamic"
++        self.mode = cfg.get("mode", "dynamic")
+         self._init_workdir(cfg.get("engine_bin"))       # the engine process writes the .part: gate on its image label
+         self.engine = None                              # set by attach() once the engine exists
+         self.stopped = False
+@@ -918,7 +919,7 @@ def child_env(cfg: dict) -> dict:
+     return env
+ 
+ 
+-VISION_MODES = ("off", "dynamic", "cpu")
++VISION_MODES = ("off", "dynamic", "resident", "cpu")
+ VISION_USAGE = "vision: use one of " + ", ".join(VISION_MODES) + " or a GPU number, as nvidia-smi numbers them"
+ 
+ 
+@@ -936,7 +937,7 @@ def vision_mode(value) -> str:
+ 
+ 
+ def vision_card(mode) -> int | None:
+-    """The GPU number a vision mode names (the sidecar's own card); None for off, dynamic and cpu."""
++    """The GPU number a vision mode names (the sidecar's own card); None for off, dynamic, resident and cpu."""
+     text = str(mode).strip()
+     return int(text) if text.isascii() and text.isdigit() else None
+ 
+@@ -971,7 +972,7 @@ def vision_item(vision: dict | None, cfg: dict) -> str | None:
+     gpu = vision_card(vision.get("mode") or "cpu")
+     if gpu is not None:
+         return f"vision=gpu{gpu}"
+-    if vision.get("mode") == "dynamic":
++    if vision.get("mode") in ("dynamic", "resident"):
+         listed = gpu_list(cfg)
+         return f"vision=gpu{listed[0] if listed else 0}"
+     return "vision=cpu"
+diff --git a/serve/server.py b/serve/server.py
+index 53b73cb..363e683 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -270,7 +270,10 @@ def print_gpu_plan(settings) -> int:
+     check_settings(a, file_engine, words)
+     words = ["--serve", *words]
+     if a.vision != "off":
+-        words.append("--vision" if a.vision == "dynamic" else "--vision-external")
++        if a.vision == "resident":
++            words += ["--vision-resident", str(a.vision_resident_tokens)]
++        else:
++            words.append("--vision" if a.vision == "dynamic" else "--vision-external")
+     try:
+         answer = model_plan(a.engine_bin, a.model, a.gpu, words, a.gpu_mode, a.gpu_share)
+     except ValueError as e:
+@@ -296,7 +299,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
+         spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
+                                    vision=False if a.mock_engine or mode == "off" else mode,
+                                    engine_words=tuple(file_engine + cli_engine),
+-                                   vision_exe=a.vision_exe)
++                                   vision_exe=a.vision_exe,
++                                   vision_resident_tokens=a.vision_resident_tokens)
+         try:
+             cfg.update(modelfile.model_config(spec, a.engine_bin))
+         except (OSError, ValueError, KeyError) as e:
+@@ -371,11 +375,11 @@ def tokenizer_of(files: dict):
+ 
+ 
+ def drop_sidecar_vision(cfg: dict) -> None:
+-    """Only a sidecar encoder holds VRAM before the first request; `dynamic` encodes inside the engine, which the
+-    request loads first anyway."""
+-    if not cfg.get("vision") or cfg["vision"].get("mode") == "dynamic":
++    """Only a sidecar encoder holds VRAM before the first request; `dynamic` and `resident` encode inside the engine,
++    which the request loads first anyway."""
++    if not cfg.get("vision") or cfg["vision"].get("mode") in ("dynamic", "resident"):
+         return
+-    print(tagged("warning", "lazy loading drops a sidecar image encoder, vision off; --vision dynamic stays on"), flush=True)
++    print(tagged("warning", "lazy loading drops a sidecar image encoder, vision off; --vision dynamic/resident stays on"), flush=True)
+     del cfg["vision"]
+ 
+ 
+@@ -456,7 +460,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
+             print(line, flush=True)
+         if cfg.get("vision"):
+             mode = cfg["vision"].get("mode")
+-            if mode == "dynamic":
++            if mode in ("dynamic", "resident"):
+                 vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
+             else:
+                 vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
+diff --git a/serve/tests/test_lazy_vision.py b/serve/tests/test_lazy_vision.py
+index 8abe103..9e51f97 100644
+--- a/serve/tests/test_lazy_vision.py
++++ b/serve/tests/test_lazy_vision.py
+@@ -1,4 +1,4 @@
+-"""--lazy drops only a sidecar image encoder: --vision dynamic encodes inside the engine, which a request loads first."""
++"""--lazy drops only a sidecar image encoder: --vision dynamic/resident encodes inside the engine, loaded first."""
+ import contextlib
+ import io
+ import unittest
+@@ -20,6 +20,12 @@ class LazyVision(unittest.TestCase):
+         self.assertEqual(cfg["vision"], {"mode": "dynamic"})
+         self.assertEqual(cfg["args"], ["--vision"])
+ 
++    def test_resident_stays(self):
++        cfg = {"vision": {"mode": "resident"}, "args": ["--vision-resident", "1024"]}
++        self.assertEqual(drop(cfg), "")
++        self.assertEqual(cfg["vision"], {"mode": "resident"})
++        self.assertEqual(cfg["args"], ["--vision-resident", "1024"])
++
+     def test_sidecar_goes_with_its_flags(self):
+         for mode in ("cpu", "1"):
+             cfg = {"vision": {"mode": mode}, "args": ["--ctx", "4096", "--vision-external"]}
+diff --git a/serve/tests/test_request_shapes.py b/serve/tests/test_request_shapes.py
+index c754387..727363a 100644
+--- a/serve/tests/test_request_shapes.py
++++ b/serve/tests/test_request_shapes.py
+@@ -458,9 +458,9 @@ class GpuChoice(unittest.TestCase):
+ 
+     def test_vision_modes(self):
+         from serve.engine.vision import vision_mode
+-        for given, want in ((None, "off"), ("off", "off"), ("dynamic", "dynamic"), ("cpu", "cpu"),
++        for given, want in ((None, "off"), ("off", "off"), ("dynamic", "dynamic"), ("resident", "resident"), ("cpu", "cpu"),
+                             ("2", "2"), (1, "1"), ("01", "1")):
+             self.assertEqual(vision_mode(given), want)
+         for bad in (True, False, "true", "false", "gpu", "on", "peer", "-1", "1.5", "٢", "²"):
+-            with self.assertRaisesRegex(ValueError, "vision: use one of off, dynamic, cpu or a GPU number"):
++            with self.assertRaisesRegex(ValueError, "vision: use one of off, dynamic, resident, cpu or a GPU number"):
+                 vision_mode(bad)
+diff --git a/serve/tests/test_vision_resident.py b/serve/tests/test_vision_resident.py
+new file mode 100644
+index 0000000..1d0ae83
+--- /dev/null
++++ b/serve/tests/test_vision_resident.py
+@@ -0,0 +1,31 @@
++"""--vision resident: mode parsing, the startup item, and the arena cap flag."""
++import unittest
++
++from serve.config import build_parser
++from serve.engine.modelfile import ModelSpec
++from serve.engine.vision import vision_item, vision_mode
++
++
++class VisionResident(unittest.TestCase):
++    def test_mode_parses(self):
++        self.assertEqual(vision_mode("resident"), "resident")
++        self.assertEqual(vision_mode("RESIDENT"), "resident")
++
++    def test_item_names_the_main_card(self):
++        self.assertEqual(vision_item({"mode": "resident"}, {"gpu": "5"}), "vision=gpu5")
++
++    def test_parser_accepts_the_cap(self):
++        a = build_parser().parse_args(["--model", "m.basalt", "--vision", "resident", "--vision-resident-tokens", "704"])
++        self.assertEqual(a.vision, "resident")
++        self.assertEqual(a.vision_resident_tokens, 704)
++
++    def test_parser_default_cap(self):
++        a = build_parser().parse_args(["--model", "m.basalt", "--vision", "resident"])
++        self.assertEqual(a.vision_resident_tokens, 1024)
++
++    def test_spec_default_cap(self):
++        self.assertEqual(ModelSpec("m.basalt").vision_resident_tokens, 1024)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/models/qwen4exp/load/cache_size.cpp b/src/models/qwen4exp/load/cache_size.cpp
+index 7a91ad3..cc7d02a 100644
+--- a/src/models/qwen4exp/load/cache_size.cpp
++++ b/src/models/qwen4exp/load/cache_size.cpp
+@@ -255,6 +255,9 @@ int cache_size(Context& context) {
+             slots = ((int64_t) free_b - reserve) / blob;
+         }
+         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
++        // resident vision holds its arena before this sizing: refuse a cap that would spill any expert off the card
++        if (o.vision_resident > 0 && !profile.empty() && slots < (int64_t) profile.size())
++            return fatal_start_error("--vision-resident leaves no room for every expert on the card; lower the token cap");
+         o.expert_cache = (int) std::max<int64_t>(slots, 0);
+         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
+                              "draft head, +%lld MiB for what the start loads after, +%lld MiB for the first requests) -> "
+diff --git a/src/models/qwen4exp/load/memory_plan.cpp b/src/models/qwen4exp/load/memory_plan.cpp
+index 025e2e2..5583354 100644
+--- a/src/models/qwen4exp/load/memory_plan.cpp
++++ b/src/models/qwen4exp/load/memory_plan.cpp
+@@ -3,6 +3,8 @@
+ // the start deals them, or each card's layers and cache at the start's layer split, and the host's share, all from the
+ // pack's metadata and small sections.
+ #include "basalt/core/alloc_granule.hpp"
++#include "basalt/vision/encoder_cuda.hpp"
++#include "basalt/vision/mmproj.hpp"
+ #include "basalt/core/elastic_kv.hpp"
+ #include "basalt/core/expert_cache.hpp"
+ #include "basalt/core/ram_load.hpp"
+@@ -498,6 +500,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+         p.host.pinned += 2 * k.dflash2_book;
+     }
+     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
++    // the resident vision arena, allocated before the cache is sized (load/vision.cpp)
++    if (o.vision_in_engine && o.vision_resident > 0 && !srcs.vision.empty()) {
++        basalt::vision::Mmproj vmp;
++        basalt::vision::CudaEncoder venc;
++        std::string verr;
++        if (vmp.open(srcs.vision, verr) && venc.stage(vmp, false, verr))
++            c.workspace += core::cuda_malloc_bytes(venc.arena_bytes(o.vision_resident));
++    }
+     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor
+     const core::ModelGeometry* draft_ptr = k.has_mtp ? &k.draft : nullptr;
+     const bool mtp_on = draft_ptr != nullptr && spec >= 2;
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+index 825385a..9e24a52 100644
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -160,28 +160,41 @@ int vision(Context& context) {
+         }
+         mp.release();
+         void* tmp = nullptr;
+-        const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
+-        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
++        const bool resident = o.vision_resident > 0;
++        const int enc_tokens = resident ? o.vision_resident : vis_max_tokens;
++        const size_t tmp_bytes = vis_enc.arena_bytes(enc_tokens);
++        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, enc_tokens, verr)) {
+             basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
+             return 1;
+         }
+         const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
+-        const basalt::vision::Geometry geo = vision_geometry();
++        basalt::vision::Geometry geo = vision_geometry();
++        if (resident) geo.max_tokens = enc_tokens;
+         const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
+         std::vector<float> planar, patches, out;
+         basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
+         basalt::vision::patchify(planar, sz, geo, patches);
+         const bool warm = vis_enc.encode(patches, sz, out);
+-        vis_enc.detach();
+-        cudaFree(tmp);
++        if (!resident) {
++            vis_enc.detach();
++            cudaFree(tmp);
++        }
+         if (!warm) {
+             basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
+             return 1;
+         }
+-        basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows up "
+-                             "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
+-                     (double) vis_enc.weights_bytes() / 1048576.0, (double) tmp_bytes / 1073741824.0,
+-                     std::chrono::duration<double>(Clock::now() - t0).count());
++        if (resident)
++            basalt::log::info("basalt serve", "image encoder resident: %.0f MiB of weights + %.0f MiB of work arena for up "
++                                 "to %d merged tokens (%.2f GiB standing VRAM, %.1f s)",
++                         (double) vis_enc.weights_bytes() / 1048576.0,
++                         (double) (tmp_bytes - vis_enc.weights_bytes()) / 1048576.0, enc_tokens,
++                         (double) tmp_bytes / 1073741824.0,
++                         std::chrono::duration<double>(Clock::now() - t0).count());
++        else
++            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows up "
++                                 "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
++                         (double) vis_enc.weights_bytes() / 1048576.0, (double) tmp_bytes / 1073741824.0,
++                         std::chrono::duration<double>(Clock::now() - t0).count());
+     }
+ 
+     float* d_parts = nullptr;
+diff --git a/src/models/qwen4exp/serve/vision.cpp b/src/models/qwen4exp/serve/vision.cpp
+index 1075a2b..bc8e5e3 100644
+--- a/src/models/qwen4exp/serve/vision.cpp
++++ b/src/models/qwen4exp/serve/vision.cpp
+@@ -242,6 +242,12 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
+ // missing meanwhile, and vis_detach gives each its expert back from RAM.
+ bool Engine::vis_attach(int64_t tokens, std::string& e) {
+     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
++    if (o.vision_resident > 0) {
++        if (tokens > o.vision_resident) { e = "the frame exceeds the resident vision arena's token cap"; return false; }
++        const basalt::core::OnDevice on_main(0);
++        vis_attached_tokens = o.vision_resident;   // the arena was attached at load and stays
++        return true;
++    }
+     if (pf_parts.empty()) { e = "the in-engine image encoder needs an expert cache"; return false; }
+     if (vis_attached_tokens >= tokens) return true;
+     if (vis_attached_tokens > 0) vis_detach();
+@@ -329,6 +335,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
+ 
+ // the lent slots get their experts back from RAM, in the same slots, then the table goes up again
+ void Engine::vis_detach() {
++    if (o.vision_resident > 0) return;   // the resident arena stays attached across requests
+     if (pf_parts.empty()) return;
+     // the refill targets the main card's cache: its own device must be current while the copies are queued
+     const basalt::core::OnDevice on_main(0);
+@@ -373,7 +380,8 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
+     basalt::vision::Image img;
+     std::string err;
+     if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
+-    const basalt::vision::Geometry geo = vision_geometry();
++    basalt::vision::Geometry geo = vision_geometry();
++    if (e_.o.vision_resident > 0) geo.max_tokens = e_.o.vision_resident;
+     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
+     std::vector<float> planar, patches;
+     basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);
+@@ -385,6 +393,11 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
+ }
+ 
+ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
++    if (e_.o.vision_resident > 0) {
++        const int64_t tokens = std::max<int64_t>((int64_t) (w / 16) * (h / 16) / 4, 1);
++        if (tokens > e_.o.vision_resident)
++            return {Status::Error, "the frame exceeds the resident vision arena's token cap"};
++    }
+     std::string err;
+     if (!e_.vis_encode(patches, basalt::vision::Size{w, h}, rows, err)) return {Status::Error, err};
+     return {};
+diff --git a/src/program/cli/arguments.cpp b/src/program/cli/arguments.cpp
+index 0371ac7..a4681a9 100644
+--- a/src/program/cli/arguments.cpp
++++ b/src/program/cli/arguments.cpp
+@@ -208,6 +208,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
+     case Flag::reproducible: o.reproducible = true; break;
+     case Flag::vision: o.vision = true; o.vision_in_engine = true; break;
+     case Flag::vision_external: o.vision = true; break;
++    case Flag::vision_resident: o.vision_resident = (int) v.number; o.vision = true; o.vision_in_engine = true; break;
+     case Flag::prompt_cache: o.prompt_cache = (int) v.number; break;
+     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
+     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
+diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
+index 18fc869..58bb58e 100644
+--- a/src/program/cli/flag_help.inc
++++ b/src/program/cli/flag_help.inc
+@@ -74,6 +74,9 @@
+ "                       for the encoder and give them back refilled\n"
+ "  --vision-external    --serve takes images whose embeddings come from basalt-vision --model FILE\n"
+ "                       (GENI requests)\n"
++"  --vision-resident N  --serve keeps the in-engine image encoder in its own VRAM arena sized for N merged tokens,\n"
++"                       attached once at load: no expert-cache borrow, no per-image weight upload; frames above N\n"
++"                       downsample to N. 0 (default): each image borrows cache slots (dynamic)\n"
+ "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
+ "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
+ "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
+-- 
+2.54.0.windows.1
+

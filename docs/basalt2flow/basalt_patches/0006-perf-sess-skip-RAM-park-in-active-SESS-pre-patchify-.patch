@@ -1,0 +1,309 @@
+From 49e01578025096979add9b725878f6d659ab08a7 Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sat, 19 Dec 2026 21:56:20 +0800
+Subject: [PATCH 6/8] perf(sess): skip RAM park in active SESS, pre-patchify
+ pairs on reader thread, and add 1-step prefetch
+
+---
+ serve/engine/process_sess.py          | 15 +++++++--
+ serve/stream.py                       | 34 ++++++++++++++++++--
+ src/program/serve/protocol.cpp        | 45 +++++++++++++++++++++++++--
+ src/program/serve/session_request.cpp | 39 +++++++++++++----------
+ src/program/serve/session_write.cpp   |  1 +
+ src/program/serve/state.hpp           |  5 +++
+ 6 files changed, 115 insertions(+), 24 deletions(-)
+
+diff --git a/serve/engine/process_sess.py b/serve/engine/process_sess.py
+index 1ff162b..601c86f 100644
+--- a/serve/engine/process_sess.py
++++ b/serve/engine/process_sess.py
+@@ -109,9 +109,9 @@ class SessClient:
+             raise SessError("unexpected SESS_FRAME reply: " + " ".join(f))
+         return int(f[2]), int(f[3]), float(f[4])
+ 
+-    def frame_pair(self, img_a: bytes, img_b: bytes, w: int, h: int, close_text: str, *,
+-                   pre_text: str = "", fmt: int = 0) -> tuple[int, int, float]:
+-        """SESS_FRAME_PAIR: append two frames encoded as one native 2-frame video group (wpatch2)."""
++    def frame_pair_send(self, img_a: bytes, img_b: bytes, w: int, h: int, close_text: str, *,
++                        pre_text: str = "", fmt: int = 0) -> None:
++        """Write SESS_FRAME_PAIR to engine stdin without blocking on the reply (enables overlap with decode)."""
+         pre = pre_text.encode("utf-8")
+         post = close_text.encode("utf-8")
+         head = f"SESS_FRAME_PAIR {len(img_a)} {len(img_b)} {fmt} {w} {h} {len(pre)} {len(post)}"
+@@ -119,11 +119,20 @@ class SessClient:
+             self._in.flush()
+             self._in.buffer.write(head.encode("utf-8") + b"\n" + img_a + img_b + pre + post)
+             self._in.buffer.flush()
++
++    def frame_pair_recv(self) -> tuple[int, int, float]:
++        """Read the SESS_FRAME_OK reply matching a prior frame_pair_send()."""
+         f = self._read()
+         if f[0] != "SESS_FRAME_OK":
+             raise SessError("unexpected SESS_FRAME_PAIR reply: " + " ".join(f))
+         return int(f[2]), int(f[3]), float(f[4])
+ 
++    def frame_pair(self, img_a: bytes, img_b: bytes, w: int, h: int, close_text: str, *,
++                   pre_text: str = "", fmt: int = 0) -> tuple[int, int, float]:
++        """SESS_FRAME_PAIR: append two frames encoded as one native 2-frame video group (wpatch2)."""
++        self.frame_pair_send(img_a, img_b, w, h, close_text, pre_text=pre_text, fmt=fmt)
++        return self.frame_pair_recv()
++
+     def step(self, max_new: int = 48, **sampling) -> tuple[list[int], dict]:
+         """SESS_STEP: decode from the held conversation. Returns the token ids and the SESS_DONE fields."""
+         self.step_send(max_new, **sampling)
+diff --git a/serve/stream.py b/serve/stream.py
+index 98cb5a7..5af4921 100644
+--- a/serve/stream.py
++++ b/serve/stream.py
+@@ -44,6 +44,7 @@ class StreamSession:
+         self.effort = "off"
+         self.user_open = False
+         self.assistant_open = False
++        self.session_ready = False
+         self.tools = []
+         self.grammar = None
+         self.ws: ws.WSConnection | None = None
+@@ -75,6 +76,7 @@ class StreamSession:
+                 pass
+ 
+     def _read_loop(self) -> None:
++        eager_pair = None
+         while not self.stop.is_set():
+             try:
+                 op, payload = self.ws.recv()
+@@ -83,8 +85,20 @@ class StreamSession:
+             if op == ws.CLOSE:
+                 break
+             if op == ws.BINARY:
++                if eager_pair is not None and self.sess is not None and self.session_ready:
++                    meta = eager_pair
++                    eager_pair = None
++                    try:
++                        self._send_frame_pair_payload(meta, payload)
++                        self.cmds.put(("frame_pair_wait", meta))
++                    except (SessError, OSError, ValueError) as e:
++                        self.emit({"type": "error", "message": str(e)})
++                        break
++                    continue
++                eager_pair = None
+                 self.cmds.put(("binary", payload))
+                 continue
++            eager_pair = None
+             try:
+                 msg = json.loads(payload)
+             except (ValueError, UnicodeDecodeError):
+@@ -98,6 +112,9 @@ class StreamSession:
+                     except (OSError, SessError, ValueError):
+                         pass
+                 continue
++            if kind == "frame_pair" and msg.get("prefetch") and self.sess is not None and self.session_ready:
++                eager_pair = msg
++                continue
+             self.cmds.put((kind, msg))
+             if kind == "end":
+                 break
+@@ -156,6 +173,8 @@ class StreamSession:
+                     self._start(arg)
+                 elif kind in ("frame", "frame_pair"):
+                     pending = (kind, arg)
++                elif kind == "frame_pair_wait":
++                    self._frame_pair_wait(arg)
+                 elif kind == "binary":
+                     if pending is not None:
+                         pkind, parg = pending
+@@ -205,6 +224,7 @@ class StreamSession:
+                                spans=pt.byte_spans(), cuts=pt.byte_cuts())
+         self.user_open = True
+         self.assistant_open = False
++        self.session_ready = True
+         self.emit({"type": "ready", "root_len": root})
+ 
+     def _frame(self, meta: dict, payload: bytes) -> None:
+@@ -215,7 +235,7 @@ class StreamSession:
+         self.user_open = not self.assistant_open
+         self.emit({"type": "frame_ok", "pos": pos, "vis_tokens": vis, "encode_ms": ms})
+ 
+-    def _frame_pair(self, meta: dict, payload: bytes) -> None:
++    def _send_frame_pair_payload(self, meta: dict, payload: bytes) -> None:
+         if len(payload) < 6:
+             raise SessError("frame_pair binary payload too short")
+         (len_a,) = struct.unpack_from("<I", payload, 0)
+@@ -234,12 +254,20 @@ class StreamSession:
+             from serve.models.qwen4_encoding import IM_START
+             pre_text = f"\n{IM_START}user\n" + pre_text
+         close_text = meta.get("text", "\n")
+-        pos, vis, ms = self.sess.frame_pair(img_a, img_b, int(meta["w"]), int(meta["h"]),
+-                                            close_text, pre_text=pre_text, fmt=fmt)
++        self.sess.frame_pair_send(img_a, img_b, int(meta["w"]), int(meta["h"]),
++                                  close_text, pre_text=pre_text, fmt=fmt)
++
++    def _frame_pair_wait(self, meta: dict) -> None:
++        pos, vis, ms = self.sess.frame_pair_recv()
++        close_text = meta.get("text", "\n")
+         self.assistant_open = "assistant" in close_text
+         self.user_open = not self.assistant_open
+         self.emit({"type": "frame_ok", "pos": pos, "vis_tokens": vis, "encode_ms": ms, "pair": True})
+ 
++    def _frame_pair(self, meta: dict, payload: bytes) -> None:
++        self._send_frame_pair_payload(meta, payload)
++        self._frame_pair_wait(meta)
++
+     def _step(self, msg: dict) -> None:
+         if not self.assistant_open:
+             # a step decodes an assistant reply: open the turn when the last append left it closed
+diff --git a/src/program/serve/protocol.cpp b/src/program/serve/protocol.cpp
+index 7f9b0a5..613f0f5 100644
+--- a/src/program/serve/protocol.cpp
++++ b/src/program/serve/protocol.cpp
+@@ -6,6 +6,7 @@
+ #include "basalt_version.h"
+ #include "basalt/platform/cpu.hpp"
+ #include "basalt/platform/memory.hpp"
++#include "basalt/vision/video.hpp"
+ 
+ namespace basalt::program::serve {
+ 
+@@ -517,7 +518,13 @@ int Runtime::init_protocol() {
+                 {
+                     std::lock_guard<std::mutex> lk(sess_in_mu);
+                     seq = ++sess_in_seq;
+-                    sess_in[seq] = {std::move(img), {}, fmt, fw, fh, {}, std::move(tids), false};
++                    SessIn s;
++                    s.img = std::move(img);
++                    s.fmt = fmt;
++                    s.w = fw;
++                    s.h = fh;
++                    s.text = std::move(tids);
++                    sess_in[seq] = std::move(s);
+                     while (sess_in.size() > 256) sess_in.erase(sess_in.begin());
+                 }
+                 std::lock_guard<std::mutex> lk(in_mu);
+@@ -587,11 +594,45 @@ int Runtime::init_protocol() {
+                     frame_err("tokenizer: " + terr);
+                     continue;
+                 }
++                SessIn s;
++                s.fmt = fmt;
++                s.w = fw;
++                s.h = fh;
++                s.pre_text = std::move(pre_tids);
++                s.text = std::move(post_tids);
++                s.is_pair = true;
++                // Pre-decode & patchify JPEG/PNG pairs right here on the reader thread (overlaps with GPU decode!).
++                if (fmt == 1 && o.vision_resident > 0) {
++                    basalt::vision::Image ia, ib;
++                    std::string derr;
++                    if (basalt::vision::decode_image((const uint8_t*) img_a.data(), img_a.size(), ia, derr) &&
++                        basalt::vision::decode_image((const uint8_t*) img_b.data(), img_b.size(), ib, derr)) {
++                        basalt::vision::Geometry geo;
++                        geo.max_tokens = (int) o.vision_resident;
++                        const basalt::vision::Size sz = basalt::vision::fit_size(ib.w, ib.h, geo);
++                        const basalt::vision::Image ca = basalt::vision::to_canvas(ia, sz);
++                        const basalt::vision::Image cb = basalt::vision::to_canvas(ib, sz);
++                        std::vector<uint8_t> pair_rgb;
++                        pair_rgb.reserve(ca.rgb.size() + cb.rgb.size());
++                        pair_rgb.insert(pair_rgb.end(), ca.rgb.begin(), ca.rgb.end());
++                        pair_rgb.insert(pair_rgb.end(), cb.rgb.begin(), cb.rgb.end());
++                        basalt::vision::patchify_video(pair_rgb, 2, sz, geo, s.patches);
++                        s.canvas_w = sz.w;
++                        s.canvas_h = sz.h;
++                        s.grid_nx = sz.w / (geo.patch * geo.merge);
++                        s.grid_ny = sz.h / (geo.patch * geo.merge);
++                        s.patches_ready = true;
++                    }
++                }
++                if (!s.patches_ready) {
++                    s.img = std::move(img_a);
++                    s.img2 = std::move(img_b);
++                }
+                 uint64_t seq;
+                 {
+                     std::lock_guard<std::mutex> lk(sess_in_mu);
+                     seq = ++sess_in_seq;
+-                    sess_in[seq] = {std::move(img_a), std::move(img_b), fmt, fw, fh, std::move(pre_tids), std::move(post_tids), true};
++                    sess_in[seq] = std::move(s);
+                     while (sess_in.size() > 256) sess_in.erase(sess_in.begin());
+                 }
+                 std::lock_guard<std::mutex> lk(in_mu);
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index f43dbfd..e0d3be6 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -407,23 +407,30 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         int n_rows = 0;
+         basalt::model::ImageGrid grid;
+         if (in.is_pair) {
+-            std::string enc_a, enc_b;
+-            const std::string* ba = &in.img;
+-            const std::string* bb = &in.img2;
+-            if (in.fmt == 0) {
+-                const int64_t expect = (int64_t) in.w * in.h * 3;
+-                if ((int64_t) in.img.size() != expect || (int64_t) in.img2.size() != expect)
+-                    return err("SESS_FRAME_PAIR: RGB size mismatch");
+-                enc_a = bmp_wrap(in.img, in.w, in.h);
+-                enc_b = bmp_wrap(in.img2, in.w, in.h);
+-                ba = &enc_a;
+-                bb = &enc_b;
++            if (in.patches_ready) {
++                if (const auto r = session().encode_patches(in.patches, in.canvas_w, in.canvas_h, rows); !r.ok())
++                    return err("SESS_FRAME_PAIR: encode_patches failed: " + r.message);
++                grid = {in.grid_nx, in.grid_ny};
++                n_rows = grid.nx * grid.ny;
++            } else {
++                std::string enc_a, enc_b;
++                const std::string* ba = &in.img;
++                const std::string* bb = &in.img2;
++                if (in.fmt == 0) {
++                    const int64_t expect = (int64_t) in.w * in.h * 3;
++                    if ((int64_t) in.img.size() != expect || (int64_t) in.img2.size() != expect)
++                        return err("SESS_FRAME_PAIR: RGB size mismatch");
++                    enc_a = bmp_wrap(in.img, in.w, in.h);
++                    enc_b = bmp_wrap(in.img2, in.w, in.h);
++                    ba = &enc_a;
++                    bb = &enc_b;
++                }
++                if (const auto r = session().encode_image_pair(
++                        (const uint8_t*) ba->data(), ba->size(),
++                        (const uint8_t*) bb->data(), bb->size(),
++                        rows, n_rows, grid); !r.ok())
++                    return err("SESS_FRAME_PAIR: encode failed: " + r.message);
+             }
+-            if (const auto r = session().encode_image_pair(
+-                    (const uint8_t*) ba->data(), ba->size(),
+-                    (const uint8_t*) bb->data(), bb->size(),
+-                    rows, n_rows, grid); !r.ok())
+-                return err("SESS_FRAME_PAIR: encode failed: " + r.message);
+         } else {
+             std::string encoded;
+             const std::string* bytes = &in.img;
+diff --git a/src/program/serve/session_write.cpp b/src/program/serve/session_write.cpp
+index ce42809..a592a74 100644
+--- a/src/program/serve/session_write.cpp
++++ b/src/program/serve/session_write.cpp
+@@ -216,6 +216,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
+ // no room in it.  One written from the session has the batch slots decode beside it (write_beside).
+ bool SessionRuntime::park_current(size_t held, int64_t kept) {
+     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
++    if (sess.active) return true;   // streaming sessions discard pre-compact turns; never stall ~200ms parking them
+     if (!live_ok || live.empty()) return true;
+     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
+     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index c7390c7..e562865 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -440,6 +440,11 @@ public:
+         std::vector<int32_t> pre_text;   ///< optional prefix tokens before <|vision_start|> (e.g. "<12.4 seconds>")
+         std::vector<int32_t> text;       ///< the frame's closing text, tokenized
+         bool is_pair = false;
++        // Pre-decoded & patchified on the stdin reader thread while GPU finishes previous step decode
++        bool patches_ready = false;
++        int canvas_w = 0, canvas_h = 0;
++        int grid_nx = 0, grid_ny = 0;
++        std::vector<float> patches;
+     };
+     std::mutex sess_in_mu{};
+     std::map<uint64_t, SessIn> sess_in{};
+-- 
+2.54.0.windows.1
+

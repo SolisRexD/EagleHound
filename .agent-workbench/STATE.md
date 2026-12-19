@@ -152,3 +152,12 @@ cd /root/basalt && bin/basalt serve /root/models/Qwen4-35B-A3B-Basalt/Qwen4-35B-
 - pyproject [tool.pytest.ini_options] 加 pythonpath=["."]，使 `uv run pytest` 直接可收集。
 - 验证：uv run pytest -m "not simulation" → 85 passed, 15 deselected（基线 65 + 新增 20，含真实
   ffmpeg 解码测试，本机 D:\ffmpeg 存在）；ruff check 新增及改动文件全过。未跑真实网络/GPU。
+
+## Phase 4 演进与并行开发就绪（2026-12-19 晚 ~ 2026-12-20 凌晨）
+
+- **Basalt 引擎（`basalt2flow @ f58aa05`）**：在 Phase 3 基础上完成 5 项高频流式强化（原生 Qwen4 双帧 `SESS_FRAME_PAIR` `wpatch2` + `video_pad`、跳过 `RAM_PARK`、reader 线程并行 pre-patchify、1-step 提前 `prefetch`、动态 `effort` `off<->low` 与 post-compact `<|im_start|>user\n` 修复）。完整 8 提交补丁栈已导出至 `docs/basalt2flow/basalt_patches/`。
+- **EagleHound C++20 原生客户端（`native/`）**：落地 DXGI Desktop Duplication + D3D11 三档 GPU 缩放 + WIC JPEG + WinHTTP WS + 500Hz `InputController`。5090 实机闭环速率达 **480p 10.5–16.1 Hz（62–95ms）**、**672p 8.2–11.2 Hz（89–122ms）**。
+- **鼠标控制四项升级（`6e3fc39`）**：新增鼠标按键持续锁定（`mouse.hold` / `mb`）、微步平滑相对转向（`rx/ry` & `dx/dy`）与平滑拖拽（`drag_button`）、持续角速度扫描（`yaw/pitch`）、`MouseCalib` 配置段与 `--calibrate-mouse` 离线标定工具。
+- **战略收敛与四套单本地模型场景**：空洞骑士 60fps 零样本动作微操与外置 API 双脑（`qwen4-max` ~1.8s）存在延迟/配合瓶颈，收敛回单本地 Qwen4-35B 高频流式，已落地 `profiles/bilibili_watch`、`profiles/minecraft_nav`（OVON 1:1 预演）、`profiles/cs_range`（`-insecure` 离线靶场）与 `profiles/go_board`。
+- **并行开发总文档**：见 `docs/basalt2flow/PROGRESS_AND_PARALLEL_PLAN.md` 与 `docs/basalt2flow/RUNBOOK.md`。
+- **服务器状态**：GPU 5 已释放（496 MiB / 32607 MiB, 0%），所有单测全绿（`eaglehound_native_tests.exe` 8 组全过）。
