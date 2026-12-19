@@ -3,6 +3,7 @@
 from .adapters import APIRequest, APIResponse, StandardAPIAdapter
 from .body import Body, FakeBody, Observation, ToolDefinition, ToolResult
 from .game_body import (
+    DEFAULT_DESKTOP_KEYS,
     DEFAULT_HOLLOW_KNIGHT_KEYS,
     GameBody,
     HollowKnightBody,
@@ -25,6 +26,7 @@ from .runtime import Agent, AgentEvent
 from .websocket import WebSocketInferenceSession
 
 __all__ = [
+    "DEFAULT_DESKTOP_KEYS",
     "DEFAULT_HOLLOW_KNIGHT_KEYS",
     "APIRequest",
     "APIResponse",

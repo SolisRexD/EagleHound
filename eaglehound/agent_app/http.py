@@ -18,6 +18,14 @@ from .inference import InferenceEvent, SessionError, TextDelta, ToolCallRequest,
 class HTTPInferenceSession:
     """Persistent Agent-facing session backed by a request or SSE endpoint."""
 
+    DEFAULT_INSTRUCTIONS = (
+        "You are an embodied agent operating a real body. Treat successive observations as one continuous timeline. "
+        "Report only facts visible in the current observation; never invent objects, lore, or area names. "
+        "Do not write long visual essays. Decide the next action and prefer tool calls when action is needed. "
+        "Use short, bounded actions and hold_keys for a planned combination; continue from the next frame. "
+        "Unless the user asks for an explanation, emit only a brief status or a tool call."
+    )
+
     def __init__(
         self,
         base_url: str,
@@ -27,6 +35,7 @@ class HTTPInferenceSession:
         stream: bool = False,
         endpoint: str = "/responses",
         request_on_observation: bool = False,
+        instructions: str | None = None,
         client: httpx.AsyncClient | None = None,
     ):
         parsed = urlsplit(base_url)
@@ -40,6 +49,7 @@ class HTTPInferenceSession:
         self.model = model
         self.stream_enabled = stream
         self.request_on_observation = request_on_observation
+        self.instructions = instructions or self.DEFAULT_INSTRUCTIONS
         self._client = client or httpx.AsyncClient()
         self._owns_client = client is None
         self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -115,9 +125,10 @@ class HTTPInferenceSession:
         if observation:
             context.append(f"Observation {observation.frame_id}: {observation.description}")
         text = "\n".join(context)
-        content: list[dict[str, Any]] = [{"type": "input_text", "text": text}]
+        text_part_type = "text" if self._is_chat_endpoint else "input_text"
+        content: list[dict[str, Any]] = [{"type": text_part_type, "text": text}]
         if observation and observation.image:
-            image_url = "data:image/png;base64," + base64.b64encode(observation.image).decode("ascii")
+            image_url = _image_data_url(observation.image)
             if self._is_chat_endpoint:
                 content.append({"type": "image_url", "image_url": {"url": image_url}})
             else:
@@ -125,7 +136,10 @@ class HTTPInferenceSession:
         if self._is_chat_endpoint:
             payload = {
                 "model": self.model,
-                "messages": [{"role": "user", "content": content}],
+                "messages": [
+                    {"role": "system", "content": self.instructions},
+                    {"role": "user", "content": content},
+                ],
                 "stream": False,
             }
             if self._tools:
@@ -133,7 +147,7 @@ class HTTPInferenceSession:
             return payload
         payload = {
             "model": self.model,
-            "instructions": "Use the available tools when action is needed.",
+            "instructions": self.instructions,
             "input": [{"role": "user", "content": content}],
             "store": False,
         }
@@ -198,7 +212,7 @@ class HTTPInferenceSession:
                 data = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            event_type = data.get("type", event_name)
+            event_type = data.get("type") or event_name or data.get("object", "")
             if event_type in {"response.output_text.delta", "output_text.delta"}:
                 delta = data.get("delta", "")
                 if delta:
@@ -262,6 +276,18 @@ def _tool_schema(tool: ToolDefinition) -> dict:
         "description": tool.description,
         "parameters": dict(tool.parameters),
     }
+
+
+def _image_data_url(image: bytes) -> str:
+    if image.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif image.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif image.startswith(b"BM"):
+        mime = "image/bmp"
+    else:
+        mime = "application/octet-stream"
+    return f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
 
 
 def _json_arguments(value: Any) -> dict:

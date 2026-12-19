@@ -9,22 +9,42 @@ from tkinter import ttk
 
 from .adapters import FakeInferenceSession
 from .body import FakeBody
+from .game_body import (
+    DEFAULT_DESKTOP_KEYS,
+    GameBody,
+    KeyMap,
+    WindowsInputDriver,
+    WindowsScreenCapturer,
+)
 from .http import HTTPInferenceSession
 from .runtime import Agent, AgentController, AgentEvent
+from .websocket import WebSocketInferenceSession
 
 
 class AgentApp:
-    def __init__(self, root: tk.Tk, session=None):
+    def __init__(
+        self,
+        root: tk.Tk,
+        session=None,
+        body=None,
+        *,
+        poll_interval_ms: int = 1000,
+    ):
         self.root = root
         self.root.title("EagleHound Agent")
         self.root.geometry("1280x760")
         self._image = None
+        self._poll_interval_ms = max(50, int(poll_interval_ms))
         self._build_layout()
         self._controller = AgentController(
-            Agent(session or FakeInferenceSession(), FakeBody(), on_event=self._on_agent_event)
+            Agent(
+                session or FakeInferenceSession(),
+                body or FakeBody(),
+                on_event=self._on_agent_event,
+            )
         )
         self._controller.start("在当前身体中观察并执行用户要求")
-        self.root.after(1000, self._poll_observation)
+        self.root.after(self._poll_interval_ms, self._poll_observation)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_layout(self) -> None:
@@ -75,7 +95,7 @@ class AgentApp:
 
     def _poll_observation(self) -> None:
         self._controller.observe()
-        self.root.after(1000, self._poll_observation)
+        self.root.after(self._poll_interval_ms, self._poll_observation)
 
     def _on_agent_event(self, event: AgentEvent) -> None:
         self.root.after(0, lambda: self._render_event(event))
@@ -92,7 +112,8 @@ class AgentApp:
         observation = event.data.get("observation")
         if observation is not None:
             self.view_status.configure(text=observation.description or f"frame {observation.frame_id}")
-            self._render_image(observation.image)
+            image = observation.image
+            self._render_image(image)
 
     def _render_image(self, image: bytes | None) -> None:
         self.canvas.delete("all")
@@ -118,19 +139,33 @@ def run_gui(
     *,
     stream: bool = False,
     endpoint: str = "/responses",
+    ws_url: str | None = None,
+    window_title: str | None = None,
+    keymap_path: str | None = None,
+    poll_interval_ms: int | None = None,
 ) -> int:
     root = tk.Tk()
     session = None
-    if base_url and model:
+    body = None
+    if ws_url and model:
+        session = WebSocketInferenceSession(ws_url, model, api_key)
+        if poll_interval_ms is None:
+            poll_interval_ms = 200
+    elif base_url and model:
         session = HTTPInferenceSession(base_url, model, api_key, stream=stream, endpoint=endpoint)
-    AgentApp(root, session=session)
+    if session is not None and body is None and os.name == "nt":
+        keymap = KeyMap.from_json(keymap_path) if keymap_path else KeyMap(dict(DEFAULT_DESKTOP_KEYS))
+        body = GameBody(
+            WindowsScreenCapturer(window_title),
+            WindowsInputDriver(),
+            keymap=keymap,
+            name=window_title or "desktop",
+        )
+    AgentApp(
+        root,
+        session=session,
+        body=body,
+        poll_interval_ms=poll_interval_ms or 1000,
+    )
     root.mainloop()
     return 0
-
-
-def main() -> None:
-    run_gui(
-        os.getenv("EAGLEHOUND_BASE_URL"),
-        os.getenv("EAGLEHOUND_MODEL"),
-        os.getenv("EAGLEHOUND_API_KEY", ""),
-    )

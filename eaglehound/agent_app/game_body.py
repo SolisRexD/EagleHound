@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import struct
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +63,26 @@ DEFAULT_HOLLOW_KNIGHT_KEYS = {
     "interact": "e",
     "map": "tab",
     "pause": "esc",
+}
+
+
+DEFAULT_DESKTOP_KEYS = {
+    "left": "left",
+    "right": "right",
+    "up": "up",
+    "down": "down",
+    "a": "a",
+    "d": "d",
+    "w": "w",
+    "s": "s",
+    "space": "space",
+    "enter": "enter",
+    "esc": "esc",
+    "tab": "tab",
+    "shift": "shift",
+    "ctrl": "ctrl",
+    "alt": "alt",
+    **{str(digit): str(digit) for digit in range(10)},
 }
 
 
@@ -132,6 +153,29 @@ class GameBody:
                 },
             ),
             ToolDefinition(
+                name="run_action_sequence",
+                description="Run a finite sequence of configured key actions in order.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "actions": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 32,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "tool": {"type": "string", "enum": ["press_key", "hold_keys"]},
+                                    "arguments": {"type": "object"},
+                                },
+                                "required": ["tool", "arguments"],
+                            },
+                        }
+                    },
+                    "required": ["actions"],
+                },
+            ),
+            ToolDefinition(
                 name="release_all",
                 description="Release every key currently held by this Body.",
                 parameters={"type": "object", "properties": {}},
@@ -153,6 +197,8 @@ class GameBody:
         )
 
     async def call_tool(self, call_id: str, name: str, arguments: Mapping[str, Any]) -> ToolResult:
+        if name == "run_action_sequence":
+            return await self._run_action_sequence(call_id, arguments)
         if name == "release_all":
             await self.cancel_current_action()
             return ToolResult(call_id, name, "released all inputs", cancelled=True)
@@ -173,6 +219,73 @@ class GameBody:
             return ToolResult(call_id, name, f"unknown tool: {name}", success=False)
         if self._action_lock.locked():
             return ToolResult(call_id, name, "another action is already running", success=False)
+        async with self._action_lock:
+            self._cancel_event.clear()
+            self.current_action = name
+            try:
+                return await self._execute_key_action(call_id, name, arguments)
+            finally:
+                self.current_action = None
+
+    async def _run_action_sequence(
+        self, call_id: str, arguments: Mapping[str, Any]
+    ) -> ToolResult:
+        raw_actions = arguments.get("actions")
+        if not isinstance(raw_actions, Sequence) or isinstance(raw_actions, (str, bytes)):
+            return ToolResult(call_id, "run_action_sequence", "actions must be a list", success=False)
+        if not raw_actions or len(raw_actions) > 32:
+            return ToolResult(
+                call_id,
+                "run_action_sequence",
+                "actions must contain between 1 and 32 items",
+                success=False,
+            )
+        if self._action_lock.locked():
+            return ToolResult(
+                call_id,
+                "run_action_sequence",
+                "another action is already running",
+                success=False,
+            )
+        async with self._action_lock:
+            self._cancel_event.clear()
+            self.current_action = f"run_action_sequence ({len(raw_actions)} steps)"
+            try:
+                for index, step in enumerate(raw_actions):
+                    if not isinstance(step, Mapping):
+                        return ToolResult(
+                            call_id, "run_action_sequence", f"step {index} must be an object", success=False
+                        )
+                    step_name = step.get("tool")
+                    step_arguments = step.get("arguments")
+                    if step_name not in {"press_key", "hold_keys"}:
+                        return ToolResult(
+                            call_id, "run_action_sequence", f"step {index} has unsupported tool", success=False
+                        )
+                    if not isinstance(step_arguments, Mapping):
+                        return ToolResult(
+                            call_id, "run_action_sequence", f"step {index} arguments must be an object", success=False
+                        )
+                    result = await self._execute_key_action(
+                        f"{call_id}:{index}", step_name, step_arguments
+                    )
+                    if not result.success:
+                        return ToolResult(
+                            call_id,
+                            "run_action_sequence",
+                            f"step {index} failed: {result.output or result.error}",
+                            success=False,
+                            cancelled=result.cancelled,
+                        )
+                return ToolResult(
+                    call_id, "run_action_sequence", f"completed {len(raw_actions)} actions"
+                )
+            finally:
+                self.current_action = None
+
+    async def _execute_key_action(
+        self, call_id: str, name: str, arguments: Mapping[str, Any]
+    ) -> ToolResult:
         if name == "press_key":
             logical_keys = [str(arguments.get("key", ""))]
         else:
@@ -187,24 +300,20 @@ class GameBody:
             return ToolResult(call_id, name, str(exc), success=False)
         if not physical_keys or any(not key for key in physical_keys):
             return ToolResult(call_id, name, "at least one key is required", success=False)
-        async with self._action_lock:
-            self.current_action = f"{name} {','.join(logical_keys)}"
-            self._cancel_event.clear()
-            try:
-                for key in physical_keys:
-                    await asyncio.to_thread(self.input_driver.key_down, key)
-                    self._held_physical.add(key)
-                deadline = asyncio.get_running_loop().time() + duration
-                while asyncio.get_running_loop().time() < deadline:
-                    if self._cancel_event.is_set():
-                        return ToolResult(call_id, name, "action cancelled", success=False, cancelled=True)
-                    await asyncio.sleep(min(0.05, deadline - asyncio.get_running_loop().time()))
-                return ToolResult(call_id, name, f"completed {','.join(logical_keys)}")
-            finally:
-                for key in reversed(physical_keys):
-                    await asyncio.to_thread(self.input_driver.key_up, key)
-                    self._held_physical.discard(key)
-                self.current_action = None
+        try:
+            for key in physical_keys:
+                await asyncio.to_thread(self.input_driver.key_down, key)
+                self._held_physical.add(key)
+            deadline = asyncio.get_running_loop().time() + duration
+            while asyncio.get_running_loop().time() < deadline:
+                if self._cancel_event.is_set():
+                    return ToolResult(call_id, name, "action cancelled", success=False, cancelled=True)
+                await asyncio.sleep(min(0.05, deadline - asyncio.get_running_loop().time()))
+            return ToolResult(call_id, name, f"completed {','.join(logical_keys)}")
+        finally:
+            for key in reversed(physical_keys):
+                await asyncio.to_thread(self.input_driver.key_up, key)
+                self._held_physical.discard(key)
 
     async def cancel_current_action(self) -> None:
         self._cancel_event.set()
@@ -311,17 +420,27 @@ class WindowsInputDriver:
 
 
 class WindowsScreenCapturer:
-    """Capture a window or the full desktop as a BMP byte string."""
+    """Capture a window or the full desktop as PNG (or BMP) bytes."""
 
-    def __init__(self, window_title: str | None = None):
+    def __init__(
+        self,
+        window_title: str | None = None,
+        *,
+        image_format: str = "png",
+        max_side: int = 768,
+    ):
         if os.name != "nt":
             raise OSError("WindowsScreenCapturer requires Windows")
+        if image_format not in {"png", "bmp"}:
+            raise ValueError("image_format must be 'png' or 'bmp'")
         self.window_title = window_title
+        self.image_format = image_format
+        self.max_side = max(0, int(max_side))
         self._user32 = ctypes.windll.user32
         self._gdi32 = ctypes.windll.gdi32
 
     def capture(self) -> bytes:
-        hwnd = self._user32.FindWindowW(None, self.window_title) if self.window_title else 0
+        hwnd = _find_window(self._user32, self.window_title) if self.window_title else 0
         if self.window_title and not hwnd:
             raise RuntimeError(f"window not found: {self.window_title}")
         if hwnd:
@@ -333,31 +452,104 @@ class WindowsScreenCapturer:
             left, top = 0, 0
             right = self._user32.GetSystemMetrics(0)
             bottom = self._user32.GetSystemMetrics(1)
-        return _capture_bmp(self._user32, self._gdi32, left, top, right - left, bottom - top)
+        width, height = right - left, bottom - top
+        target_width, target_height = width, height
+        if self.max_side and max(width, height) > self.max_side:
+            scale = self.max_side / max(width, height)
+            target_width = max(1, round(width * scale))
+            target_height = max(1, round(height * scale))
+        width, height, pixels = _capture_pixels(
+            self._user32,
+            self._gdi32,
+            left,
+            top,
+            width,
+            height,
+            target_width=target_width,
+            target_height=target_height,
+        )
+        if self.image_format == "bmp":
+            return _encode_bmp(width, height, pixels)
+        return _encode_png(width, height, pixels)
 
 
-def _capture_bmp(user32, gdi32, left: int, top: int, width: int, height: int) -> bytes:
+def _find_window(user32, title: str) -> int:
+    hwnd = user32.FindWindowW(None, title)
+    if hwnd:
+        return hwnd
+    needle = title.casefold()
+    matches: list[int] = []
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def visit(hwnd, _lparam):
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buffer = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buffer, length + 1)
+                if needle in buffer.value.casefold():
+                    matches.append(hwnd)
+                    return False
+        return True
+
+    user32.EnumWindows(enum_proc(visit), 0)
+    return matches[0] if matches else 0
+
+
+def _capture_pixels(
+    user32,
+    gdi32,
+    left: int,
+    top: int,
+    width: int,
+    height: int,
+    *,
+    target_width: int | None = None,
+    target_height: int | None = None,
+):
     if width <= 0 or height <= 0:
         raise ValueError("capture region must have positive dimensions")
+    target_width = target_width or width
+    target_height = target_height or height
     desktop = user32.GetDesktopWindow()
     source_dc = user32.GetWindowDC(desktop)
     memory_dc = gdi32.CreateCompatibleDC(source_dc)
-    bitmap = gdi32.CreateCompatibleBitmap(source_dc, width, height)
+    bitmap = gdi32.CreateCompatibleBitmap(source_dc, target_width, target_height)
     old_bitmap = gdi32.SelectObject(memory_dc, bitmap)
     try:
-        if not gdi32.BitBlt(memory_dc, 0, 0, width, height, source_dc, left, top, SRCCOPY):
-            raise ctypes.WinError()
+        if (target_width, target_height) == (width, height):
+            if not gdi32.BitBlt(memory_dc, 0, 0, width, height, source_dc, left, top, SRCCOPY):
+                raise ctypes.WinError()
+        else:
+            gdi32.SetStretchBltMode(memory_dc, HALFTONE)
+            gdi32.SetBrushOrgEx(memory_dc, 0, 0, None)
+            if not gdi32.StretchBlt(
+                memory_dc,
+                0,
+                0,
+                target_width,
+                target_height,
+                source_dc,
+                left,
+                top,
+                width,
+                height,
+                SRCCOPY,
+            ):
+                raise ctypes.WinError()
         header = BITMAPINFOHEADER()
         header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        header.biWidth = width
-        header.biHeight = -height
+        header.biWidth = target_width
+        header.biHeight = -target_height
         header.biPlanes = 1
         header.biBitCount = 32
         header.biCompression = BI_RGB
-        pixels = (ctypes.c_ubyte * (width * height * 4))()
-        if not gdi32.GetDIBits(memory_dc, bitmap, 0, height, pixels, ctypes.byref(header), DIB_RGB_COLORS):
+        pixels = (ctypes.c_ubyte * (target_width * target_height * 4))()
+        if not gdi32.GetDIBits(
+            memory_dc, bitmap, 0, target_height, pixels, ctypes.byref(header), DIB_RGB_COLORS
+        ):
             raise ctypes.WinError()
-        return _encode_bmp(width, height, bytes(pixels))
+        return target_width, target_height, bytes(pixels)
     finally:
         gdi32.SelectObject(memory_dc, old_bitmap)
         gdi32.DeleteObject(bitmap)
@@ -371,6 +563,33 @@ def _encode_bmp(width: int, height: int, pixels: bytes) -> bytes:
     file_header = struct.pack("<2sIHHI", b"BM", size, 0, 0, offset)
     info_header = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, len(pixels), 0, 0, 0, 0)
     return file_header + info_header + pixels
+
+
+def _encode_png(width: int, height: int, pixels: bytes) -> bytes:
+    stride = width * 4
+    raw = bytearray()
+    for offset in range(0, len(pixels), stride):
+        row = bytearray(pixels[offset : offset + stride])
+        row[0::4], row[2::4] = row[2::4], row[0::4]
+        row[3::4] = b"\xff" * width
+        raw.append(0)
+        raw.extend(row)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 1))
+        + chunk(b"IEND", b"")
+    )
 
 
 class RECT(ctypes.Structure):
@@ -433,5 +652,6 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 SRCCOPY = 0x00CC0020
+HALFTONE = 4
 BI_RGB = 0
 DIB_RGB_COLORS = 0

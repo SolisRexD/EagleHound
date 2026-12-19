@@ -1,4 +1,5 @@
 ﻿import asyncio
+import json
 
 import httpx
 
@@ -125,3 +126,69 @@ def test_http_session_normalizes_standard_and_sse_responses():
         await client.aclose()
 
     asyncio.run(run())
+
+
+def test_http_session_uses_chat_completions_content_types():
+    captured = {}
+
+    async def handler(request):
+        captured.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "观察完成"}}],
+            },
+        )
+
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        session = HTTPInferenceSession(
+            "http://127.0.0.1:8000/v1",
+            "demo",
+            endpoint="/chat/completions",
+            client=client,
+        )
+        await session.start("observe", ())
+        await session.push_user_message("看画面")
+        events = [await anext(session.events()), await anext(session.events())]
+        await session.close()
+        await client.aclose()
+        return events
+
+    events = asyncio.run(run())
+    assert captured["messages"][0]["role"] == "system"
+    content = captured["messages"][1]["content"]
+    assert content[0] == {"type": "text", "text": "Task: observe\nUser: 看画面"}
+    assert events[0].text == "观察完成"
+
+
+def test_http_session_reads_eventless_chat_completion_chunks():
+    async def handler(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"object":"chat.completion.chunk","choices":[{"delta":{"content":"hi"}}]}\n\n'
+                b'data: [DONE]\n\n'
+            ),
+        )
+
+    async def run():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        session = HTTPInferenceSession(
+            "http://127.0.0.1:8000/v1",
+            "demo",
+            stream=True,
+            endpoint="/chat/completions",
+            client=client,
+        )
+        await session.start("observe", ())
+        await session.push_user_message("看画面")
+        events = [await anext(session.events()), await anext(session.events())]
+        await session.close()
+        await client.aclose()
+        return events
+
+    events = asyncio.run(run())
+    assert events[0].text == "hi"
+    assert events[1].reason == "completed"

@@ -18,16 +18,10 @@ The three boundaries are:
 session interface. `HTTPInferenceSession` provides the networked version and supports
 `request_on_observation=True` for simple observation-triggered requests.
 
-`WebSocketInferenceSession` keeps one JSON WebSocket open. Control messages are sent in
-order, while observations use a one-slot mailbox: if the receiver is slow, a newer frame
-replaces an older unsent frame. Server text deltas, tool calls, turn completion and errors
-are converted to the same `InferenceEvent` types. The current wire messages are
-`session.start`, `input.frame`, `input.user_message`, `input.tool_result` and `turn.cancel`.
+`WebSocketInferenceSession` connects directly to vLLM-Omni's OpenAI Realtime WebSocket. It keeps one session open and appends camera frames through `input_audio_buffer.append.video_frames`, so observations remain a continuous stream instead of separate image turns. User messages use the same append/commit path. MiniCPM-o's native duplex capability reports no server-side tools; the client therefore accepts an explicit streamed `ACTION {"name":"...","arguments":{...}}` line as the application-level bridge into Body tools.
 
-Install the optional transport with `uv sync --extra realtime`, then construct it with a
-`ws://` or `wss://` endpoint and pass it to the same `Agent` class. The WebSocket backend
-does not assume a specific vLLM-Omni model protocol; its small JSON envelope is the first
-adapter boundary to adjust when the deployed server's event names are known.
+Install the optional transport with `uv sync --extra realtime`, then pass the `ws://` or `wss://` endpoint to the same `Agent` class. For the current MiniCPM-o deployment, use `?duplex=1&autostart=0&model=minicpm-o-4_5`; `autostart=0` is required when the client sends session instructions. The native path supports continuous video append and model-native turn policy, but it may emit `response.listen` instead of speaking for a pure visual unit.
+
 
 ## Offline demo
 

@@ -1,4 +1,4 @@
-﻿"""Agent orchestration and a thread-safe bridge for the Tkinter UI."""
+"""Agent orchestration and a thread-safe bridge for the Tkinter UI."""
 
 from __future__ import annotations
 
@@ -33,7 +33,12 @@ EventHandler = Callable[[AgentEvent], None]
 class Agent:
     """Small event-driven Agent independent of a particular inference vendor."""
 
-    def __init__(self, session: InferenceSession, body: Body, on_event: EventHandler | None = None):
+    def __init__(
+        self,
+        session: InferenceSession,
+        body: Body,
+        on_event: EventHandler | None = None,
+    ):
         self.session = session
         self.body = body
         self.on_event = on_event
