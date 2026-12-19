@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,6 +40,7 @@ public:
     void stop();
 
     bool is_api_active() const { return api_active_.load(); }
+    void set_order_callback(std::function<void(const std::string&, double)> cb);
     void submit_frame(std::vector<uint8_t> jpeg_bytes, const std::string& status_note, bool urgent = false);
     void add_user_directive(const std::string& msg);
 
@@ -73,6 +75,7 @@ private:
     std::string current_order_;
     std::deque<std::string> user_directives_;
     std::deque<std::string> history_journal_;
+    std::function<void(const std::string&, double)> on_order_cb_;
 };
 
 }  // namespace eh

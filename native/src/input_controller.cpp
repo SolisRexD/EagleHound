@@ -642,7 +642,9 @@ void InputController::apply(const ActionCommand& cmd) {
         if (cmd.latch_jump == 1) s.hold_keys.push_back("jump");
 
         const std::string ac = to_lower_ascii(cmd.latch_act);
-        if (ac == "a" || ac == "attack") s.tap_keys.push_back("attack");
+        if (ac == "j" || ac == "jl" || ac == "jump_low") s.tap_keys.push_back("jump_low");
+        else if (ac == "jh" || ac == "jump_high") s.tap_keys.push_back("jump_high");
+        else if (ac == "a" || ac == "attack") s.tap_keys.push_back("attack");
         else if (ac == "us" || ac == "up_slash") s.tap_keys.push_back("up_slash");
         else if (ac == "pg" || ac == "pogo") s.tap_keys.push_back("pogo");
         else if (ac == "d" || ac == "dash") s.tap_keys.push_back("dash");
@@ -652,6 +654,7 @@ void InputController::apply(const ActionCommand& cmd) {
         else if (ac == "i" || ac == "interact") s.tap_keys.push_back("interact");
         else if (ac == "hl" || ac == "heal") s.tap_keys.push_back("heal");
         else if (ac == "m" || ac == "map") s.tap_keys.push_back("quick_map");
+        else if (ac == "esc" || ac == "pause") s.tap_keys.push_back("pause");
 
         s.tap_ms = cmd.tap_ms;
         // Closed-loop latch: hold continuously until visual feedback updates state (1500ms disconnect watchdog).

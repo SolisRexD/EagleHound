@@ -49,12 +49,12 @@ enabled = true
 base_url = ""
 api_key = ""
 model = ""
-# Big Brain holds the full 4000-word Hollow Knight novice encyclopedia!
-manual_file = "../hollow_knight_play/manual.md"
-default_order = "向右探索并寻找可通行出口或井口；遇墙先左退借低矮悬浮台阶大跳上去；遇近身敌人立刻停步挥刀反击并后撤拉开距离"
-interval_ms = 2200
-max_tokens = 200
-timeout_ms = 12000
+# Big Brain holds the full Hollow Knight encyclopedia with unified Latch-ONLY vocabulary!
+manual_file = "brain_manual.md"
+default_order = "m=R向右探索寻找出口或井口；出现对话弹窗立刻m=S连续a=J翻页；遇墙先m=L退到左悬台下方用j=1跳上；遇怪停步a=A反击后撤"
+interval_ms = 1200
+max_tokens = 96
+timeout_ms = 10000
 temperature = 0.2
 
 [keymap]
@@ -75,6 +75,8 @@ pause = "esc"
 interact = "up"
 
 [macros]
+jump_low = "jump:85"
+jump_high = "jump:280"
 up_slash = "up+attack:90"
 pogo = "down+attack:110"
 down_cast = "down+cast:100"

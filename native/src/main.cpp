@@ -390,6 +390,33 @@ int main(int argc, char** argv) {
     SteadyClock::time_point step_sent_at = SteadyClock::now();
     SteadyClock::time_point last_turn_finished_at = SteadyClock::now();
     std::atomic<int> completed_turns{0};
+    std::map<std::string, int> recent_act_counts;
+
+    auto drain_recent_actions_locked = [&]() -> std::string {
+        if (recent_act_counts.empty()) return "无";
+        std::ostringstream ss;
+        bool first = true;
+        for (const auto& [act, cnt] : recent_act_counts) {
+            if (!first) ss << ", ";
+            first = false;
+            ss << act << "x" << cnt;
+        }
+        recent_act_counts.clear();
+        return ss.str();
+    };
+
+    if (is_dual_brain) {
+        brain.set_order_callback([&](const std::string& order, double ms) {
+            std::lock_guard<std::mutex> lk(state_mu);
+            const std::string ts = now_hms();
+            jsonl_out << "{\"ts\":" << eh::json::quote(ts)
+                      << ",\"type\":\"brain_order\",\"brain_ms\":" << ms
+                      << ",\"order\":" << eh::json::quote(order) << "}\n";
+            jsonl_out.flush();
+            md_out << "- **[" << ts << " | BRAIN | " << (int)ms << "ms]** " << order << "\n";
+            md_out.flush();
+        });
+    }
 
     // Background 60Hz capture thread (live mode only)
     std::thread capture_thread;
@@ -661,6 +688,7 @@ int main(int argc, char** argv) {
                         pending_action = eh::InputController::parse_action_json(raw);
                         act_desc = eh::InputController::describe_action(pending_action);
                         run_action = true;
+                        if (is_dual_brain) recent_act_counts[act_desc]++;
                     } else {
                         act_desc = "noop(text)";
                     }
@@ -816,7 +844,13 @@ int main(int argc, char** argv) {
             if (feed_brain_urgent ||
                 std::chrono::duration_cast<std::chrono::milliseconds>(now_b - last_brain_feed).count() >= 500) {
                 last_brain_feed = now_b;
-                const std::string st = brain_status.empty() ? ("KEYS=" + input_ctrl.describe_held_state()) : brain_status;
+                std::string recent_acts;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    recent_acts = drain_recent_actions_locked();
+                }
+                std::string st = brain_status.empty() ? ("KEYS=" + input_ctrl.describe_held_state()) : brain_status;
+                st += " | 最近小脑输出: " + recent_acts;
                 brain.submit_frame(jpg_b, st, feed_brain_urgent);
             }
         }
@@ -1048,7 +1082,11 @@ int main(int argc, char** argv) {
             bool feed_brain_urgent = false;
             if (is_control_mode && (profile.planner.enabled || is_dual_brain) && has_last_sent) {
                 const auto sm = eh::compare_grids(last_sent_grid, fb.grid, profile.planner.stuck_diff_threshold);
-                if (input_ctrl.is_active_move_intent() && sm.changed_blocks <= 1) {
+                // In Dual-Brain mode, detect BOTH movement stalls (wall) AND static-screen deadlocks (dialogue/bench/menu)!
+                const bool stuck_cond = is_dual_brain
+                                            ? (sm.changed_blocks <= 1)
+                                            : (input_ctrl.is_active_move_intent() && sm.changed_blocks <= 1);
+                if (stuck_cond) {
                     if (!stuck_tracking) {
                         stuck_tracking = true;
                         stuck_since = now_tp;
@@ -1061,12 +1099,12 @@ int main(int argc, char** argv) {
                             if (is_dual_brain) {
                                 char bbuf[256];
                                 std::snprintf(bbuf, sizeof(bbuf),
-                                              "STUCK: 小脑按住 %s 已停滞 %.1fs，疑似撞墙或卡障碍，请立刻给新绕路/跳台指令！",
-                                              input_ctrl.describe_held_state().c_str(), stuck_s);
+                                              "STUCK: 画面已静止停滞 %.1fs (当前按住=%s)，此前按键无效！请检查是否在对话框(需a=J翻页)/长椅(需m=L/R起身)/菜单(需a=ESC)/撞墙(需换向绕路)！",
+                                              stuck_s, input_ctrl.describe_held_state().c_str());
                                 brain_urgent_note = bbuf;
                                 feed_brain_urgent = true;
-                                sensor_alert = "[STUCK! 前方堵死，立刻反方向或起跳脱困]";
-                                std::printf("[%s | STUCK] %.1fs low motion -> waking AsyncBrain + evasive cue\n",
+                                sensor_alert = "[STUCK! 画面静止无进展，若在弹窗按a=J翻页，若撞墙立刻换向或j=1起跳]";
+                                std::printf("[%s | STUCK] %.1fs static screen -> waking AsyncBrain with telemetry\n",
                                             now_hms().c_str(), stuck_s);
                                 std::fflush(stdout);
                             } else {

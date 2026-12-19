@@ -147,6 +147,11 @@ void AsyncBrain::stop() {
     api_active_.store(false);
 }
 
+void AsyncBrain::set_order_callback(std::function<void(const std::string&, double)> cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    on_order_cb_ = std::move(cb);
+}
+
 void AsyncBrain::submit_frame(std::vector<uint8_t> jpeg_bytes, const std::string& status_note, bool urgent) {
     if (!api_active_.load() || jpeg_bytes.empty()) return;
     {
@@ -198,12 +203,13 @@ bool AsyncBrain::call_chat_completions(const std::vector<uint8_t>& jpeg, const s
     const std::string b64 = base64_encode(jpeg.data(), jpeg.size());
     const std::string sys_prompt =
         cfg_.system_manual +
-        "\n\n=== 大脑输出协议（严格遵守）===\n"
-        "你是高层【大脑】，负责看高清截屏并向本地 15Hz 极速【小脑】下达清晰、可直接视觉验证的执行指令。\n"
-        "每次只输出 1 句精炼中文指令（<=90字，禁Markdown/禁多余解释），必须包含：\n"
-        "1) 当前目标（如：向中央走跳进井口 / 借左悬台爬右上高台 / 清理前方爬虫）；\n"
-        "2) 具体按键锁存指引（持续方向 m=L/R/S，按住跳 j=1 拉满高度，落台松开 j=0，瞬时动作 a=A挥刀/US上劈/PG下劈/D冲刺/I交互/HL回血）；\n"
-        "3) 明确的视觉停止/切换条件（例如：到达井口正上方立刻 m=S 下落；若卡墙先 m=L 退到左悬台下方再跳）。";
+        "\n\n=== 大脑输出协议（必须严格遵守，严禁发明未定义键名）===\n"
+        "你是高层【大脑】，负责看高清截屏与小脑反馈，向本地 10-16Hz 【小脑】下达清晰、可直接视觉验证的执行指令。\n"
+        "每次只输出 1 句精炼中文（<=75字，禁Markdown），只能使用以下合法键码：\n"
+        "- m=L/R/U/DN/S（持续方向或停步）\n"
+        "- j=1（按住跳键拉满高度）/ j=0（松开跳键）\n"
+        "- a=J（点按跳键：对话翻页/弹窗确认/短跳）、a=A（挥刀）、a=US（上劈）、a=PG（下劈）、a=D（冲刺）、a=C（法术）、a=I（仅用于开启交互/进门/坐椅，禁用于翻页）、a=HL（回血）、a=ESC（退出菜单）、a=N（无）。\n"
+        "严禁输出 JL/JH/seq 等非法键码！若小脑反馈画面静止无变化，必须换有效按键脱困。";
 
     std::ostringstream body;
     body << "{\"model\":" << json::quote(cfg_.model)
@@ -320,13 +326,16 @@ void AsyncBrain::worker_loop() {
         if (call_chat_completions(jpeg, user_prompt, reply, err)) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             last_latency_ms_.store(ms);
+            std::function<void(const std::string&, double)> cb;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 current_order_ = reply;
                 history_journal_.push_back(reply);
                 if (history_journal_.size() > 6) history_journal_.pop_front();
+                cb = on_order_cb_;
             }
             order_version_.fetch_add(1);
+            if (cb) cb(reply, ms);
             std::printf("\n[BRAIN | %.0fms] %s\n", ms, reply.c_str());
             std::fflush(stdout);
         } else {
