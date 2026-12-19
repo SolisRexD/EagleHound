@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <string>
 
 namespace eh {
@@ -8,36 +9,44 @@ namespace eh {
 struct CaptureConfig {
     std::string window_title;
     int monitor_index = 0;
-    int max_side = 672;
-    int jpeg_quality = 85;
+    int max_side = 672;          // normal tier default
+    int fast_max_side = 480;     // fast combat tier
+    int detail_max_side = 1024;  // high-res detail inspection tier
+    int jpeg_quality = 78;
     int capture_fps = 60;
     int ring_buffer_frames = 20;
     bool pair_mode = true;
-    int pair_min_delta_ms = 50;
-    int pair_max_delta_ms = 140;
+    int pair_min_delta_ms = 33;
+    int pair_max_delta_ms = 85;
     float block_diff_threshold = 12.0f;
     int min_changed_blocks = 2;
     int idle_heartbeat_ms = 2000;
+    bool prefetch = true;        // 1-step eager frame_pair prefetch overlapped with decode
 };
 
 struct InferenceConfig {
     int max_new = 144;
     std::string effort = "off";
-    int compact_every = 45;
+    int compact_every = 35;
     int token_watermark = 22000;
     int compact_max_chars = 800;
     float temperature = 0.2f;
     float top_p = 0.9f;
     float penalty_repeat = 1.08f;
+    float penalty_present = 0.0f;
     int penalty_last_n = 256;
 };
 
 struct Profile {
     std::string name = "desktop_general";
+    std::string mode = "observe";  // "observe" or "control"
     std::string description;
     std::string system_manual;
+    std::string grammar_json;      // optional custom grammar override from schema.json
+    std::string focus_guard;
     CaptureConfig capture;
     InferenceConfig inference;
+    std::map<std::string, std::string> keymap;
 };
 
 bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::string& err);

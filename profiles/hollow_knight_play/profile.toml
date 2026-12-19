@@ -1,0 +1,51 @@
+# Control Mode Profile: Hollow Knight Real-Time Gameplay Agent
+name = "hollow_knight_play"
+mode = "control"
+description = "High-frequency real-time Hollow Knight control with working memory, dynamic 3-tier resolution, and keyboard/gamepad output"
+manual_file = "manual.md"
+focus_guard = "Hollow Knight"
+
+[capture]
+window_title = ""
+monitor_index = 0
+fast_max_side = 480
+max_side = 672
+detail_max_side = 1024
+jpeg_quality = 75
+capture_fps = 60
+ring_buffer_frames = 20
+pair_mode = true
+pair_min_delta_ms = 33
+pair_max_delta_ms = 80
+prefetch = true
+# Control mode should stay responsive even on subtle enemy telegraphs
+block_diff_threshold = 8.0
+min_changed_blocks = 1
+idle_heartbeat_ms = 600
+
+[inference]
+max_new = 64
+effort = "off"
+compact_every = 30
+token_watermark = 20000
+compact_max_chars = 800
+temperature = 0.15
+top_p = 0.9
+penalty_repeat = 1.06
+penalty_present = 0.10
+penalty_last_n = 192
+
+[keymap]
+# Default Hollow Knight PC keyboard bindings (edit to match your in-game bindings!)
+left = "left"
+right = "right"
+up = "up"
+down = "down"
+jump = "z"
+attack = "x"
+dash = "c"
+focus = "a"
+cast = "f"
+map = "tab"
+pause = "esc"
+interact = "up"

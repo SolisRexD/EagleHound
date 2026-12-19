@@ -52,6 +52,7 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
 
     std::string section;
     std::string manual_file = "manual.md";
+    std::string schema_file;
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -68,12 +69,17 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
 
         if (section.empty()) {
             if (key == "name") out.name = unquote(val);
+            else if (key == "mode") out.mode = unquote(val);
             else if (key == "description") out.description = unquote(val);
             else if (key == "manual_file") manual_file = unquote(val);
+            else if (key == "schema_file") schema_file = unquote(val);
+            else if (key == "focus_guard") out.focus_guard = unquote(val);
         } else if (section == "capture") {
             if (key == "window_title") out.capture.window_title = unquote(val);
             else if (key == "monitor_index") out.capture.monitor_index = std::atoi(val.c_str());
             else if (key == "max_side") out.capture.max_side = std::max(64, std::atoi(val.c_str()));
+            else if (key == "fast_max_side") out.capture.fast_max_side = std::max(64, std::atoi(val.c_str()));
+            else if (key == "detail_max_side") out.capture.detail_max_side = std::max(64, std::atoi(val.c_str()));
             else if (key == "jpeg_quality") out.capture.jpeg_quality = std::clamp(std::atoi(val.c_str()), 30, 100);
             else if (key == "capture_fps") out.capture.capture_fps = std::clamp(std::atoi(val.c_str()), 5, 120);
             else if (key == "ring_buffer_frames") out.capture.ring_buffer_frames = std::clamp(std::atoi(val.c_str()), 4, 60);
@@ -83,6 +89,7 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "block_diff_threshold") out.capture.block_diff_threshold = std::strtof(val.c_str(), nullptr);
             else if (key == "min_changed_blocks") out.capture.min_changed_blocks = std::max(0, std::atoi(val.c_str()));
             else if (key == "idle_heartbeat_ms") out.capture.idle_heartbeat_ms = std::max(0, std::atoi(val.c_str()));
+            else if (key == "prefetch") out.capture.prefetch = parse_bool(val, true);
         } else if (section == "inference") {
             if (key == "max_new") out.inference.max_new = std::max(1, std::atoi(val.c_str()));
             else if (key == "effort") out.inference.effort = unquote(val);
@@ -92,7 +99,10 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "temperature") out.inference.temperature = std::max(0.0f, std::strtof(val.c_str(), nullptr));
             else if (key == "top_p") out.inference.top_p = std::clamp(std::strtof(val.c_str(), nullptr), 0.05f, 1.0f);
             else if (key == "penalty_repeat") out.inference.penalty_repeat = std::max(0.1f, std::strtof(val.c_str(), nullptr));
+            else if (key == "penalty_present") out.inference.penalty_present = std::strtof(val.c_str(), nullptr);
             else if (key == "penalty_last_n") out.inference.penalty_last_n = std::clamp(std::atoi(val.c_str()), 0, 4096);
+        } else if (section == "keymap") {
+            out.keymap[key] = unquote(val);
         }
     }
 
@@ -108,6 +118,18 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
     if (out.system_manual.empty()) {
         err = "manual file is empty: " + manual_path.string();
         return false;
+    }
+
+    if (!schema_file.empty()) {
+        const auto spath = profile_dir / schema_file;
+        std::ifstream sf(spath, std::ios::binary);
+        if (!sf) {
+            err = "cannot open schema_file: " + spath.string();
+            return false;
+        }
+        std::ostringstream sss;
+        sss << sf.rdbuf();
+        out.grammar_json = sss.str();
     }
     return true;
 }

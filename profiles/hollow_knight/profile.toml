@@ -7,15 +7,18 @@ manual_file = "manual.md"
 # Prefer exact window title substring when running windowed/borderless; empty captures primary/selected monitor
 window_title = ""
 monitor_index = 0
-max_side = 672
-jpeg_quality = 85
+fast_max_side = 480
+max_side = 896
+detail_max_side = 1024
+jpeg_quality = 78
 capture_fps = 60
 ring_buffer_frames = 20
 # Pair mode uses Qwen4 native 2-frame wpatch2 temporal encoding (0 extra visual tokens!)
 pair_mode = true
-# Target delta between frame_a and frame_b in milliseconds; peak-motion frame in [min_ms, max_ms] is preferred
-pair_min_delta_ms = 50
-pair_max_delta_ms = 140
+# Tightened 33-85ms delta preserves spatial overlap for fast small character sprites
+pair_min_delta_ms = 33
+pair_max_delta_ms = 85
+prefetch = true
 # Grid-block motion gate (16x9 blocks): skip when idle, heartbeat every idle_heartbeat_ms
 block_diff_threshold = 12.0
 min_changed_blocks = 2
@@ -24,11 +27,12 @@ idle_heartbeat_ms = 2000
 [inference]
 max_new = 144
 effort = "off"
-compact_every = 45
+compact_every = 35
 token_watermark = 22000
 compact_max_chars = 800
 # Mild anti-repetition sampling breaks greedy copy inertia without hurting JSON validity
 temperature = 0.2
 top_p = 0.9
 penalty_repeat = 1.08
+penalty_present = 0.15
 penalty_last_n = 256

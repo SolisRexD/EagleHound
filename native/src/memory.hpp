@@ -71,17 +71,27 @@ inline double text_similarity(std::string_view a, std::string_view b) {
 struct ParsedReply {
     std::string summary;
     std::string key_event;
+    std::string goal;
+    std::string step;
+    std::string view;
     std::optional<bool> changed;
 };
 
 inline ParsedReply parse_observer_reply(std::string_view raw) {
     ParsedReply r;
-    auto s = json::get_string(raw, "summary");
-    if (!s) {
+    if (auto g = json::get_string(raw, "goal")) r.goal = *g;
+    if (auto st = json::get_string(raw, "step")) r.step = *st;
+    if (auto vw = json::get_string(raw, "view")) r.view = *vw;
+    if (auto s = json::get_string(raw, "summary")) {
+        r.summary = *s;
+    } else if (auto note = json::get_string(raw, "note")) {
+        r.summary = *note;
+    } else if (!r.goal.empty() || !r.step.empty()) {
+        r.summary = r.goal + (r.step.empty() ? "" : (" -> " + r.step));
+    } else {
         r.summary = std::string(raw);
         return r;
     }
-    r.summary = *s;
     if (auto ke = json::get_string(raw, "key_event")) {
         if (*ke != "无" && *ke != "无变化" && *ke != "静止") r.key_event = *ke;
     }
@@ -105,6 +115,20 @@ public:
     }
 
     void record_turn(const ParsedReply& rep) {
+        if (!rep.goal.empty()) {
+            const std::string g = utf8_truncate_chars(rep.goal, 48);
+            if (current_goal_ != g) {
+                if (!current_goal_.empty() &&
+                    (milestones_.empty() || text_similarity(milestones_.back(), current_goal_) < 0.70)) {
+                    milestones_.push_back("完成/切换目标:" + current_goal_);
+                    if (milestones_.size() > max_milestones_) {
+                        milestones_.erase(milestones_.begin(), milestones_.begin() + (milestones_.size() - max_milestones_));
+                    }
+                }
+                current_goal_ = g;
+            }
+        }
+        if (!rep.step.empty()) current_step_ = utf8_truncate_chars(rep.step, 48);
         if (!rep.summary.empty()) last_summary_ = rep.summary;
         std::string cand;
         if (rep.changed != false && !rep.key_event.empty()) {
@@ -125,7 +149,7 @@ public:
     }
 
     std::string render(size_t max_chars = 800) const {
-        if (directives_.empty() && milestones_.empty()) {
+        if (directives_.empty() && milestones_.empty() && current_goal_.empty()) {
             return utf8_truncate_chars(last_summary_.empty() ? "stream summary" : last_summary_, max_chars);
         }
         auto build = [&](size_t skip_milestones, size_t state_cap) {
@@ -136,6 +160,11 @@ public:
                     if (i) out += "；";
                     out += directives_[i];
                 }
+                out += "\n";
+            }
+            if (!current_goal_.empty()) {
+                out += "当前执行目标：" + current_goal_;
+                if (!current_step_.empty()) out += "（微步骤：" + current_step_ + "）";
                 out += "\n";
             }
             if (skip_milestones < milestones_.size()) {
@@ -149,7 +178,7 @@ public:
             if (!last_summary_.empty()) {
                 out += "当前状态：" + utf8_truncate_chars(last_summary_, state_cap) + "\n";
             }
-            out += "请严格遵循上述用户长期要求并延续时间线观察新画面。";
+            out += "请严格遵循上述用户长期要求与当前目标，延续时间线观察并执行。";
             return out;
         };
 
@@ -167,6 +196,8 @@ private:
     size_t max_milestones_;
     std::vector<std::string> directives_;
     std::vector<std::string> milestones_;
+    std::string current_goal_;
+    std::string current_step_;
     std::string last_summary_;
 };
 

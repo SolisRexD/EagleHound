@@ -1,13 +1,22 @@
 #pragma once
 
+#include "input_controller.hpp"
+
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace eh {
 
-// Hardware-accelerated DXGI Desktop Duplication + D3D11 GPU bilinear downscale capturer,
-// with automatic DPI-aware GDI fallback (and window-targeted capture when window_title is set).
+enum class ViewTier : int {
+    Fast = 0,
+    Normal = 1,
+    Detail = 2,
+};
+
+// Hardware-accelerated DXGI Desktop Duplication + 3-tier D3D11 GPU bilinear downscale capturer
+// (0ms switching between Fast / Normal / Detail tiers), with automatic DPI-aware GDI fallback.
 class ScreenCapturer {
 public:
     ScreenCapturer();
@@ -15,27 +24,29 @@ public:
     ScreenCapturer(const ScreenCapturer&) = delete;
     ScreenCapturer& operator=(const ScreenCapturer&) = delete;
 
-    bool init(int monitor_index, int max_side, const std::string& window_title, std::string& err);
+    bool init(int monitor_index, int fast_side, int normal_side, int detail_side,
+              const std::string& window_title, std::string& err);
 
-    // Captures a downscaled BGRA frame. Returns:
-    //   1  = new frame written to out_bgra (with out_w, out_h)
-    //   0  = timeout / desktop unchanged since last DXGI frame (zero CPU work!)
-    //  -1  = fatal capture error (message in err)
+    // 0ms atomic resolution switch for subsequent captured frames.
+    void set_tier(ViewTier tier);
+    ViewTier tier() const;
+
+    // Captures a downscaled BGRA frame at the active resolution tier.
+    // Returns: 1 = new frame, 0 = timeout / unchanged DXGI desktop, -1 = error.
     int capture(int timeout_ms, std::vector<uint8_t>& out_bgra, int& out_w, int& out_h, std::string& err);
 
     std::string backend_name() const;
+    CaptureBounds capture_bounds() const;
     int source_width() const { return src_w_; }
     int source_height() const { return src_h_; }
-    int target_width() const { return dst_w_; }
-    int target_height() const { return dst_h_; }
+    int target_width(ViewTier t = ViewTier::Normal) const;
+    int target_height(ViewTier t = ViewTier::Normal) const;
 
 private:
     struct Impl;
     Impl* impl_ = nullptr;
     int src_w_ = 0;
     int src_h_ = 0;
-    int dst_w_ = 0;
-    int dst_h_ = 0;
 };
 
 // Native Windows WIC JPEG encoder (in-memory, zero disk I/O, ~1-2ms for 672x378).

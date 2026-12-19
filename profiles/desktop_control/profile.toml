@@ -1,0 +1,36 @@
+# Control Mode Profile: General Desktop & Application Automation (Full Keyboard + Mouse + Text)
+name = "desktop_control"
+mode = "control"
+description = "General-purpose desktop GUI agent with full keyboard, shortcut chords, Unicode text typing, normalized mouse click/drag/scroll, and dynamic resolution"
+manual_file = "manual.md"
+schema_file = "schema.json"
+focus_guard = ""
+
+[capture]
+window_title = ""
+monitor_index = 0
+fast_max_side = 480
+max_side = 896
+detail_max_side = 1280
+jpeg_quality = 80
+capture_fps = 30
+ring_buffer_frames = 12
+pair_mode = true
+pair_min_delta_ms = 60
+pair_max_delta_ms = 160
+prefetch = true
+block_diff_threshold = 8.0
+min_changed_blocks = 1
+idle_heartbeat_ms = 1500
+
+[inference]
+max_new = 96
+effort = "off"
+compact_every = 30
+token_watermark = 22000
+compact_max_chars = 800
+temperature = 0.15
+top_p = 0.9
+penalty_repeat = 1.06
+penalty_present = 0.10
+penalty_last_n = 256

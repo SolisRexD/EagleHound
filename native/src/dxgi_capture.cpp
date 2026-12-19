@@ -10,6 +10,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -50,17 +51,17 @@ float4 PSMain(VSOut i) : SV_Target {
 }
 )";
 
+// Align dimensions to multiples of 32 (Qwen4 patch=16 * merge=2) so Basalt server skips CPU bicubic resize!
 void compute_target_size(int sw, int sh, int max_side, int& dw, int& dh) {
     dw = sw;
     dh = sh;
     if (max_side > 0 && std::max(sw, sh) > max_side) {
         const double scale = (double)max_side / (double)std::max(sw, sh);
-        dw = std::max(2, (int)std::lround(sw * scale));
-        dh = std::max(2, (int)std::lround(sh * scale));
+        dw = std::max(32, (int)std::lround(sw * scale));
+        dh = std::max(32, (int)std::lround(sh * scale));
     }
-    // Keep even dimensions for clean encoder alignment.
-    dw = (dw + 1) & ~1;
-    dh = (dh + 1) & ~1;
+    dw = std::max(32, ((dw + 16) / 32) * 32);
+    dh = std::max(32, ((dh + 16) / 32) * 32);
 }
 
 struct FindWindowCtx {
@@ -105,15 +106,24 @@ HWND find_window_by_title(const std::string& title) {
     return ctx.found;
 }
 
+struct GpuTierTarget {
+    int w = 0;
+    int h = 0;
+    ComPtr<ID3D11Texture2D> rt_tex;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11Texture2D> staging_tex;
+};
+
 }  // namespace
 
 struct ScreenCapturer::Impl {
     bool use_dxgi = false;
     int monitor_index = 0;
-    int max_side = 672;
+    std::array<int, 3> tier_max_sides{480, 672, 1024};
+    std::atomic<int> active_tier{1};
     std::string window_title;
+    CaptureBounds bounds{};
 
-    // DXGI + D3D11 GPU pipeline
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGIOutput1> output1;
@@ -121,12 +131,9 @@ struct ScreenCapturer::Impl {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11SamplerState> sampler;
-    ComPtr<ID3D11Texture2D> rt_tex;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11Texture2D> staging_tex;
-    bool has_last_dxgi_frame = false;
+    std::array<GpuTierTarget, 3> tiers;
 
-    bool init_dxgi(int mon_idx, int& sw, int& sh, int& dw, int& dh, std::string& err) {
+    bool init_dxgi(int mon_idx, int& sw, int& sh, std::string& err) {
         ComPtr<IDXGIFactory1> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
             err = "CreateDXGIFactory1 failed";
@@ -157,13 +164,16 @@ struct ScreenCapturer::Impl {
 
         DXGI_OUTPUT_DESC odesc{};
         chosen_output->GetDesc(&odesc);
+        bounds.left = odesc.DesktopCoordinates.left;
+        bounds.top = odesc.DesktopCoordinates.top;
         sw = odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left;
         sh = odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top;
+        bounds.width = sw;
+        bounds.height = sh;
         if (sw <= 0 || sh <= 0) {
             err = "invalid DXGI output dimensions";
             return false;
         }
-        compute_target_size(sw, sh, max_side, dw, dh);
 
         D3D_FEATURE_LEVEL fl{};
         const D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
@@ -183,13 +193,10 @@ struct ScreenCapturer::Impl {
 
         ComPtr<ID3DBlob> vs_blob, ps_blob, err_blob;
         if (FAILED(D3DCompile(kDownscaleHLSL, std::strlen(kDownscaleHLSL), nullptr, nullptr, nullptr,
-                              "VSMain", "vs_4_0", 0, 0, &vs_blob, &err_blob))) {
-            err = "VS compile failed";
-            return false;
-        }
-        if (FAILED(D3DCompile(kDownscaleHLSL, std::strlen(kDownscaleHLSL), nullptr, nullptr, nullptr,
+                              "VSMain", "vs_4_0", 0, 0, &vs_blob, &err_blob)) ||
+            FAILED(D3DCompile(kDownscaleHLSL, std::strlen(kDownscaleHLSL), nullptr, nullptr, nullptr,
                               "PSMain", "ps_4_0", 0, 0, &ps_blob, &err_blob))) {
-            err = "PS compile failed";
+            err = "HLSL compile failed";
             return false;
         }
         if (FAILED(dev->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs)) ||
@@ -206,27 +213,31 @@ struct ScreenCapturer::Impl {
             return false;
         }
 
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = (UINT)dw;
-        td.Height = (UINT)dh;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &rt_tex)) ||
-            FAILED(dev->CreateRenderTargetView(rt_tex.Get(), nullptr, &rtv))) {
-            err = "CreateRenderTargetView failed";
-            return false;
-        }
-
-        td.Usage = D3D11_USAGE_STAGING;
-        td.BindFlags = 0;
-        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &staging_tex))) {
-            err = "CreateTexture2D staging failed";
-            return false;
+        // Pre-allocate all 3 resolution tiers (Fast / Normal / Detail) for 0ms dynamic switching!
+        for (int ti = 0; ti < 3; ++ti) {
+            auto& t = tiers[(size_t)ti];
+            compute_target_size(sw, sh, tier_max_sides[(size_t)ti], t.w, t.h);
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = (UINT)t.w;
+            td.Height = (UINT)t.h;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &t.rt_tex)) ||
+                FAILED(dev->CreateRenderTargetView(t.rt_tex.Get(), nullptr, &t.rtv))) {
+                err = "CreateRenderTargetView failed";
+                return false;
+            }
+            td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &t.staging_tex))) {
+                err = "CreateTexture2D staging failed";
+                return false;
+            }
         }
 
         use_dxgi = true;
@@ -243,7 +254,7 @@ struct ScreenCapturer::Impl {
         return true;
     }
 
-    int capture_dxgi(int timeout_ms, int dw, int dh, std::vector<uint8_t>& out_bgra, std::string& err) {
+    int capture_dxgi(int timeout_ms, std::vector<uint8_t>& out_bgra, int& out_w, int& out_h, std::string& err) {
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> res;
         HRESULT hr = dup->AcquireNextFrame((UINT)std::max(0, timeout_ms), &info, &res);
@@ -256,6 +267,9 @@ struct ScreenCapturer::Impl {
             err = "AcquireNextFrame failed";
             return -1;
         }
+
+        const int ti = std::clamp(active_tier.load(), 0, 2);
+        auto& t = tiers[(size_t)ti];
 
         ComPtr<ID3D11Texture2D> src_tex;
         hr = res.As(&src_tex);
@@ -273,8 +287,8 @@ struct ScreenCapturer::Impl {
             return -1;
         }
 
-        D3D11_VIEWPORT vp{0.0f, 0.0f, (float)dw, (float)dh, 0.0f, 1.0f};
-        ID3D11RenderTargetView* rtvs[] = {rtv.Get()};
+        D3D11_VIEWPORT vp{0.0f, 0.0f, (float)t.w, (float)t.h, 0.0f, 1.0f};
+        ID3D11RenderTargetView* rtvs[] = {t.rtv.Get()};
         ID3D11ShaderResourceView* srvs[] = {srv.Get()};
         ID3D11SamplerState* samps[] = {sampler.Get()};
         ctx->OMSetRenderTargets(1, rtvs, nullptr);
@@ -289,28 +303,29 @@ struct ScreenCapturer::Impl {
 
         ID3D11ShaderResourceView* null_srv[] = {nullptr};
         ctx->PSSetShaderResources(0, 1, null_srv);
-        ctx->CopyResource(staging_tex.Get(), rt_tex.Get());
+        ctx->CopyResource(t.staging_tex.Get(), t.rt_tex.Get());
         dup->ReleaseFrame();
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        hr = ctx->Map(staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        hr = ctx->Map(t.staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
         if (FAILED(hr)) {
             err = "Map staging texture failed";
             return -1;
         }
 
-        const size_t row_bytes = (size_t)dw * 4;
-        out_bgra.resize(row_bytes * (size_t)dh);
+        const size_t row_bytes = (size_t)t.w * 4;
+        out_bgra.resize(row_bytes * (size_t)t.h);
         const uint8_t* src_ptr = static_cast<const uint8_t*>(mapped.pData);
-        for (int y = 0; y < dh; ++y) {
+        for (int y = 0; y < t.h; ++y) {
             std::memcpy(out_bgra.data() + (size_t)y * row_bytes, src_ptr + (size_t)y * mapped.RowPitch, row_bytes);
         }
-        ctx->Unmap(staging_tex.Get(), 0);
-        has_last_dxgi_frame = true;
+        ctx->Unmap(t.staging_tex.Get(), 0);
+        out_w = t.w;
+        out_h = t.h;
         return 1;
     }
 
-    int capture_gdi(int& sw, int& sh, int& dw, int& dh, std::vector<uint8_t>& out_bgra, std::string& err) {
+    int capture_gdi(int& sw, int& sh, std::vector<uint8_t>& out_bgra, int& out_w, int& out_h, std::string& err) {
         int left = 0, top = 0, right = 0, bottom = 0;
         if (!window_title.empty()) {
             HWND hwnd = find_window_by_title(window_title);
@@ -330,11 +345,14 @@ struct ScreenCapturer::Impl {
         }
         sw = right - left;
         sh = bottom - top;
+        bounds = {left, top, sw, sh};
         if (sw <= 0 || sh <= 0) {
             err = "invalid capture rect";
             return -1;
         }
-        compute_target_size(sw, sh, max_side, dw, dh);
+        const int ti = std::clamp(active_tier.load(), 0, 2);
+        int dw = 0, dh = 0;
+        compute_target_size(sw, sh, tier_max_sides[(size_t)ti], dw, dh);
 
         HWND desktop = GetDesktopWindow();
         HDC src_dc = GetWindowDC(desktop);
@@ -363,6 +381,8 @@ struct ScreenCapturer::Impl {
             err = "GDI StretchBlt/GetDIBits failed";
             return -1;
         }
+        out_w = dw;
+        out_h = dh;
         return 1;
     }
 };
@@ -370,46 +390,60 @@ struct ScreenCapturer::Impl {
 ScreenCapturer::ScreenCapturer() : impl_(new Impl()) {}
 ScreenCapturer::~ScreenCapturer() { delete impl_; }
 
-bool ScreenCapturer::init(int monitor_index, int max_side, const std::string& window_title, std::string& err) {
+bool ScreenCapturer::init(int monitor_index, int fast_side, int normal_side, int detail_side,
+                          const std::string& window_title, std::string& err) {
     enable_per_monitor_dpi_awareness();
     impl_->monitor_index = monitor_index;
-    impl_->max_side = max_side;
+    impl_->tier_max_sides = {fast_side, normal_side, detail_side};
     impl_->window_title = window_title;
 
     if (window_title.empty()) {
         std::string dxgi_err;
-        if (impl_->init_dxgi(monitor_index, src_w_, src_h_, dst_w_, dst_h_, dxgi_err)) {
+        if (impl_->init_dxgi(monitor_index, src_w_, src_h_, dxgi_err)) {
             return true;
         }
-        // Fallback silently to DPI-aware GDI if DXGI duplication is unavailable.
     }
     impl_->use_dxgi = false;
     src_w_ = GetSystemMetrics(SM_CXSCREEN);
     src_h_ = GetSystemMetrics(SM_CYSCREEN);
-    compute_target_size(std::max(1, src_w_), std::max(1, src_h_), max_side, dst_w_, dst_h_);
+    impl_->bounds = {0, 0, std::max(1, src_w_), std::max(1, src_h_)};
+    for (int ti = 0; ti < 3; ++ti) {
+        compute_target_size(impl_->bounds.width, impl_->bounds.height, impl_->tier_max_sides[(size_t)ti],
+                            impl_->tiers[(size_t)ti].w, impl_->tiers[(size_t)ti].h);
+    }
     (void)err;
     return true;
 }
 
+void ScreenCapturer::set_tier(ViewTier tier) {
+    impl_->active_tier.store(std::clamp((int)tier, 0, 2));
+}
+
+ViewTier ScreenCapturer::tier() const {
+    return (ViewTier)std::clamp(impl_->active_tier.load(), 0, 2);
+}
+
 int ScreenCapturer::capture(int timeout_ms, std::vector<uint8_t>& out_bgra, int& out_w, int& out_h, std::string& err) {
     if (impl_->use_dxgi) {
-        int rc = impl_->capture_dxgi(timeout_ms, dst_w_, dst_h_, out_bgra, err);
-        if (rc == 1) {
-            out_w = dst_w_;
-            out_h = dst_h_;
-        }
-        return rc;
+        return impl_->capture_dxgi(timeout_ms, out_bgra, out_w, out_h, err);
     }
-    int rc = impl_->capture_gdi(src_w_, src_h_, dst_w_, dst_h_, out_bgra, err);
-    if (rc == 1) {
-        out_w = dst_w_;
-        out_h = dst_h_;
-    }
-    return rc;
+    return impl_->capture_gdi(src_w_, src_h_, out_bgra, out_w, out_h, err);
 }
 
 std::string ScreenCapturer::backend_name() const {
-    return impl_->use_dxgi ? "DXGI+D3D11-GPU" : "GDI-DPIAware";
+    return impl_->use_dxgi ? "DXGI+D3D11-GPU(3-tier)" : "GDI-DPIAware(3-tier)";
+}
+
+CaptureBounds ScreenCapturer::capture_bounds() const {
+    return impl_->bounds;
+}
+
+int ScreenCapturer::target_width(ViewTier t) const {
+    return impl_->tiers[(size_t)std::clamp((int)t, 0, 2)].w;
+}
+
+int ScreenCapturer::target_height(ViewTier t) const {
+    return impl_->tiers[(size_t)std::clamp((int)t, 0, 2)].h;
 }
 
 // ---- WIC in-memory JPEG encoder
@@ -482,7 +516,6 @@ bool WicJpegEncoder::encode_bgra(const uint8_t* bgra, int width, int height, int
     WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
     frame->SetPixelFormat(&fmt);
 
-    // Pack BGRA -> 24bpp BGR row-by-row into WIC (fast, zero-branch tight loop).
     const UINT stride = (UINT)width * 3;
     std::vector<uint8_t> bgr((size_t)stride * (size_t)height);
     const size_t n = (size_t)width * (size_t)height;

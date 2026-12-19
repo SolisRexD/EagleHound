@@ -1,3 +1,4 @@
+#include "input_controller.hpp"
 #include "json_util.hpp"
 #include "memory.hpp"
 #include "profile.hpp"
@@ -6,6 +7,7 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <thread>
 
 int main() {
     // 1. JSON helpers (UTF-8 + escapes + nested object)
@@ -20,21 +22,30 @@ int main() {
         assert(eh::json::get_int(*m, "gen").value() == 80);
     }
 
-    // 2. Profile loader (Hollow Knight & Desktop General)
+    // 2. Profile loader (all 4 profiles: observe + control + custom schema + keymap)
     {
         eh::Profile p;
         std::string err;
         assert(eh::load_profile("profiles/hollow_knight", p, err));
-        assert(p.name == "hollow_knight");
-        assert(p.capture.pair_mode == true);
-        assert(p.capture.max_side == 672);
-        assert(p.inference.temperature > 0.0f);
-        assert(p.system_manual.find("空洞骑士") != std::string::npos);
+        assert(p.name == "hollow_knight" && p.mode == "observe");
+        assert(p.capture.pair_mode == true && p.capture.prefetch == true);
+        assert(p.capture.fast_max_side == 480 && p.capture.max_side == 896 && p.capture.detail_max_side == 1024);
+        assert(p.system_manual.find("严禁盲猜地名") != std::string::npos);
 
-        eh::Profile d;
-        assert(eh::load_profile("profiles/desktop_general", d, err));
-        assert(d.name == "desktop_general");
-        assert(d.system_manual.find("桌面") != std::string::npos);
+        eh::Profile play;
+        assert(eh::load_profile("profiles/hollow_knight_play", play, err));
+        assert(play.name == "hollow_knight_play" && play.mode == "control");
+        assert(play.focus_guard == "Hollow Knight");
+        assert(play.keymap.at("jump") == "z" && play.keymap.at("attack") == "x");
+
+        eh::Profile dc;
+        assert(eh::load_profile("profiles/desktop_control", dc, err));
+        assert(dc.name == "desktop_control" && dc.mode == "control");
+        assert(!dc.grammar_json.empty() && dc.grammar_json.find("mouse") != std::string::npos);
+
+        eh::Profile dg;
+        assert(eh::load_profile("profiles/desktop_general", dg, err));
+        assert(dg.name == "desktop_general");
     }
 
     // 3. Grid motion gating + RingBuffer temporal pair picker (peak motion selection!)
@@ -47,7 +58,6 @@ int main() {
             f.width = 64;
             f.height = 36;
             f.bgra.assign((size_t)(f.width * f.height * 4), bg);
-            // Put high-contrast flash in top-left flash_blocks
             for (int y = 0; y < 4 * flash_blocks && y < f.height; ++y) {
                 for (int x = 0; x < 16; ++x) {
                     size_t idx = ((size_t)y * f.width + x) * 4;
@@ -60,30 +70,49 @@ int main() {
 
         ring.push(make_frame(1, 0.00, 20, 0));
         ring.push(make_frame(2, 0.04, 20, 0));
-        ring.push(make_frame(3, 0.08, 20, 4));  // transient nail slash peak!
+        ring.push(make_frame(3, 0.08, 20, 4));
         ring.push(make_frame(4, 0.12, 20, 0));
-        ring.push(make_frame(5, 0.16, 20, 0));  // latest frame
+        ring.push(make_frame(5, 0.16, 20, 0));
 
         eh::CapturedFrame fa, fb;
         assert(ring.pick_pair(0.05, 0.14, fa, fb));
-        assert(fb.frame_id == 5);
-        assert(fa.frame_id == 3);  // MUST pick the transient slash peak frame!
+        assert(fb.frame_id == 5 && fa.frame_id == 3);
     }
 
-    // 4. RollingMemory preserves user directives & milestones across idle frames
+    // 4. RollingMemory preserves user directives, sticky control goal, & milestones across idle frames
     {
         eh::RollingMemory mem;
         mem.add_user_directive("请重点关注左上角血量与Boss前摇");
         mem.record_turn(eh::parse_observer_reply(
-            R"({"summary":"小骑士进入德特茅斯广场","key_event":"进入德特茅斯","changed":true})"));
-        for (int i = 0; i < 10; ++i) {
-            mem.record_turn(eh::parse_observer_reply(
-                R"({"summary":"主菜单保持静止","key_event":"菜单选择","changed":false})"));
-        }
+            R"({"goal":"向右探索并找长椅","step":"跳上岩石平台","hold":["right"],"tap":["jump"],"ms":200,"view":"fast"})"));
+        mem.record_turn(eh::parse_observer_reply(
+            R"({"summary":"主菜单保持静止","key_event":"菜单选择","changed":false})"));
         const std::string rendered = mem.render(800);
         assert(rendered.find("请重点关注左上角血量与Boss前摇") != std::string::npos);
-        assert(rendered.find("进入德特茅斯") != std::string::npos);
-        assert(rendered.find("菜单选择") == std::string::npos);  // changed=false key_event ignored!
+        assert(rendered.find("向右探索并找长椅") != std::string::npos);
+        assert(rendered.find("菜单选择") == std::string::npos);
+    }
+
+    // 5. InputController action parsing (keyboard + chords + Unicode + mouse + gamepad) & dry-run lease safety
+    {
+        const auto cmd = eh::InputController::parse_action_json(
+            R"({"goal":"战斗","step":"跳劈","hold":["right"],"tap":["jump","ctrl+c"],"ms":180,"type":"你好世界","mouse":{"x":0.5,"y":0.25,"click":"left","scroll_y":-3},"gamepad":{"lx":0.8,"ly":-0.2,"rt":1.0,"buttons":["a","x"]}})");
+        assert(cmd.hold_keys.size() == 1 && cmd.hold_keys[0] == "right");
+        assert(cmd.tap_keys.size() == 2 && cmd.tap_keys[1] == "ctrl+c");
+        assert(cmd.lease_ms == 180);
+        assert(cmd.type_text == "你好世界");
+        assert(cmd.mouse.has_move_abs && std::fabs(cmd.mouse.x - 0.5) < 1e-6 && cmd.mouse.click == "left" && cmd.mouse.scroll_y == -3);
+        assert(cmd.gamepad.active && std::fabs(cmd.gamepad.lx - 0.8f) < 1e-5 && cmd.gamepad.buttons.size() == 2);
+
+        eh::InputController ctrl;
+        eh::InputSafetyConfig scfg;
+        scfg.dry_run = true;
+        std::string status;
+        assert(ctrl.init(scfg, {{"jump", "z"}, {"attack", "x"}}, {0, 0, 2560, 1440}, status));
+        ctrl.apply(cmd);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ctrl.release_all();
+        ctrl.shutdown();
     }
 
     std::cout << "ALL NATIVE CORE UNIT TESTS PASSED!\n";

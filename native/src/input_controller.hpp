@@ -1,0 +1,139 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace eh {
+
+// Normalized screen region corresponding to the captured source (physical pixels on virtual desktop).
+struct CaptureBounds {
+    int left = 0;
+    int top = 0;
+    int width = 1920;
+    int height = 1080;
+};
+
+struct MouseAction {
+    bool has_move_abs = false;
+    double x = 0.5;   // [0.0, 1.0] normalized within CaptureBounds
+    double y = 0.5;
+    bool has_move_rel = false;
+    int dx = 0;
+    int dy = 0;
+    std::string click;         // "", "left", "right", "middle", "double_left", "x1", "x2"
+    std::string drag_button;   // optional drag from (x,y) to (drag_x, drag_y)
+    double drag_x = 0.5;
+    double drag_y = 0.5;
+    int scroll_y = 0;          // positive = scroll up, negative = scroll down (in notches)
+    int scroll_x = 0;
+};
+
+struct GamepadState {
+    bool active = false;
+    float lx = 0.0f;  // [-1.0, 1.0] left stick X
+    float ly = 0.0f;  // [-1.0, 1.0] left stick Y (positive = up)
+    float rx = 0.0f;  // [-1.0, 1.0] right stick X
+    float ry = 0.0f;  // [-1.0, 1.0] right stick Y
+    float lt = 0.0f;  // [0.0, 1.0] left trigger
+    float rt = 0.0f;  // [0.0, 1.0] right trigger
+    std::vector<std::string> buttons;  // "a","b","x","y","lb","rb","ls","rs","start","back","up","down","left","right"
+};
+
+// Unified action command parsed from model JSON (works for games, desktop automation, and virtual gamepad).
+struct ActionCommand {
+    std::vector<std::string> hold_keys;   // logical or physical keys kept held seamlessly while renewed
+    std::vector<std::string> tap_keys;    // keys/chords tapped once (e.g. "attack", "ctrl+c", "enter")
+    int tap_ms = 65;                      // tap duration in ms
+    int lease_ms = 280;                   // dead-man watchdog timeout in ms
+    std::string type_text;                // UTF-8 text typed via KEYEVENTF_UNICODE (works with Chinese & English)
+    MouseAction mouse;
+    GamepadState gamepad;
+};
+
+struct InputSafetyConfig {
+    bool dry_run = true;                  // default safe: print actions without OS injection
+    bool enable_gamepad = true;           // dynamically attach ViGEmBus Xbox 360 controller if driver present
+    std::string focus_guard;              // if non-empty, only inject when foreground window title contains this
+    int default_lease_ms = 280;
+    int max_lease_ms = 1000;
+};
+
+// Complete native Windows input controller:
+//  - Full 104-key hardware scan-code keyboard + chord combos + Unicode text typing
+//  - Full normalized-absolute & relative mouse + clicks + drags + horizontal/vertical scroll
+//  - Dynamic ViGEmBus virtual Xbox 360 gamepad (dual analog sticks, triggers, 14 buttons)
+//  - 1ms background lease/tap/watchdog thread + F12 emergency kill switch + foreground focus guard
+class InputController {
+public:
+    InputController();
+    ~InputController();
+    InputController(const InputController&) = delete;
+    InputController& operator=(const InputController&) = delete;
+
+    bool init(const InputSafetyConfig& cfg,
+              const std::map<std::string, std::string>& logical_keymap,
+              const CaptureBounds& bounds,
+              std::string& status_msg);
+    void shutdown();
+
+    void update_bounds(const CaptureBounds& bounds);
+    void apply(const ActionCommand& cmd);
+    void release_all();
+
+    bool is_dry_run() const { return cfg_.dry_run; }
+    bool is_armed() const { return armed_.load(); }
+    bool has_gamepad() const { return gamepad_ready_.load(); }
+    void set_armed(bool v);
+
+    // Parses control-mode JSON into ActionCommand + returns formatted short action summary for logs.
+    static ActionCommand parse_action_json(std::string_view raw_json);
+    static std::string describe_action(const ActionCommand& cmd);
+
+private:
+    struct TapEntry {
+        std::string key;
+        std::chrono::steady_clock::time_point release_at;
+    };
+
+    void worker_loop();
+    bool foreground_matches_guard() const;
+    std::string resolve_key_name(const std::string& name) const;
+    void apply_keyboard_state_locked(const std::set<std::string>& desired_keys);
+    void send_key_event(const std::string& phys_key, bool down);
+    void send_chord(const std::string& chord, int tap_ms);
+    void send_unicode_text(const std::string& utf8_text);
+    void send_mouse_action(const MouseAction& m);
+    void apply_gamepad_state(const GamepadState& gp);
+    void release_all_locked();
+
+    struct VigemImpl;
+    VigemImpl* vigem_ = nullptr;
+
+    InputSafetyConfig cfg_;
+    std::map<std::string, std::string> keymap_;
+    CaptureBounds bounds_;
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> armed_{true};
+    std::atomic<bool> gamepad_ready_{false};
+    std::thread worker_;
+
+    mutable std::mutex mu_;
+    std::set<std::string> held_desired_;
+    std::set<std::string> held_physical_;
+    std::vector<TapEntry> active_taps_;
+    GamepadState cur_gamepad_;
+    std::chrono::steady_clock::time_point lease_deadline_;
+    bool has_active_lease_ = false;
+    bool prev_f12_down_ = false;
+};
+
+}  // namespace eh

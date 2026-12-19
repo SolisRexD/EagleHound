@@ -1,0 +1,26 @@
+{
+  "kind": "json_schema",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "goal": { "type": "string" },
+      "step": { "type": "string" },
+      "tap": { "type": "array", "items": { "type": "string" } },
+      "type": { "type": "string" },
+      "mouse": {
+        "type": "object",
+        "properties": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "click": { "type": "string", "enum": ["", "left", "right", "middle", "double_left"] },
+          "scroll_y": { "type": "integer" }
+        },
+        "required": ["x", "y", "click", "scroll_y"],
+        "additionalProperties": false
+      },
+      "view": { "type": "string", "enum": ["fast", "normal", "detail", "detail_once"] }
+    },
+    "required": ["goal", "step", "tap", "type", "mouse", "view"],
+    "additionalProperties": false
+  }
+}
