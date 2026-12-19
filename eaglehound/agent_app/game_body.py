@@ -419,8 +419,34 @@ class WindowsInputDriver:
                 self._held.discard(key)
 
 
+_DPI_AWARENESS_INITIALIZED = False
+
+
+def enable_windows_dpi_awareness() -> None:
+    """Opt into Per-Monitor V2 DPI awareness so GetSystemMetrics matches physical pixels."""
+    global _DPI_AWARENESS_INITIALIZED
+    if _DPI_AWARENESS_INITIALIZED or os.name != "nt":
+        return
+    _DPI_AWARENESS_INITIALIZED = True
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except (AttributeError, OSError):
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        pass
+
+
 class WindowsScreenCapturer:
-    """Capture a window or the full desktop as PNG (or BMP) bytes."""
+    """Capture a window or the full desktop as PNG (or BMP/RGB) bytes."""
 
     def __init__(
         self,
@@ -431,11 +457,14 @@ class WindowsScreenCapturer:
     ):
         if os.name != "nt":
             raise OSError("WindowsScreenCapturer requires Windows")
-        if image_format not in {"png", "bmp"}:
-            raise ValueError("image_format must be 'png' or 'bmp'")
+        if image_format not in {"png", "bmp", "rgb"}:
+            raise ValueError("image_format must be 'png', 'bmp', or 'rgb'")
+        enable_windows_dpi_awareness()
         self.window_title = window_title
         self.image_format = image_format
         self.max_side = max(0, int(max_side))
+        self.width = 0
+        self.height = 0
         self._user32 = ctypes.windll.user32
         self._gdi32 = ctypes.windll.gdi32
 
@@ -468,6 +497,13 @@ class WindowsScreenCapturer:
             target_width=target_width,
             target_height=target_height,
         )
+        self.width, self.height = width, height
+        if self.image_format == "rgb":
+            rgb = bytearray(width * height * 3)
+            rgb[0::3] = pixels[2::4]
+            rgb[1::3] = pixels[1::4]
+            rgb[2::3] = pixels[0::4]
+            return bytes(rgb)
         if self.image_format == "bmp":
             return _encode_bmp(width, height, pixels)
         return _encode_png(width, height, pixels)

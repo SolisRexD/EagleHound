@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
+import queue
+import time
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk
 
 from .adapters import FakeInferenceSession
-from .basalt_flow import BasaltFlowSession
+from .basalt_flow import BasaltFlowSession, _text_similarity
 from .body import FakeBody
 from .game_body import (
     DEFAULT_DESKTOP_KEYS,
@@ -17,11 +21,35 @@ from .game_body import (
     WindowsInputDriver,
     WindowsScreenCapturer,
     _encode_png,
+    enable_windows_dpi_awareness,
 )
 from .http import HTTPInferenceSession
 from .observer import ObserverBody, VideoCapturer
 from .runtime import Agent, AgentController, AgentEvent
 from .websocket import WebSocketInferenceSession
+
+DEFAULT_TASK = "在当前身体中观察并执行用户要求"
+
+TASK_PRESETS: dict[str, str] = {
+    "hollow_knight": (
+        "当前画面是横版动作冒险游戏《空洞骑士》(Hollow Knight)。"
+        "请用游戏术语准确观察：主角为白色面具的小骑士，武器为骨钉；"
+        "左上角依次为灵魂容器（圆形液体量）、血量面具数量（白面具/空面具）和吉欧货币数；"
+        "重点关注小骑士在屏幕中的具体位置、面朝方向（左/右）与动作（站立/奔跑/跳跃/冲刺/挥砍/下劈/施法/聚集回血），"
+        "以及敌人/Boss 类型与攻击前摇、尖刺/平台/长椅/可交互物、当前区域名与菜单选项。"
+        "注意横版镜头跟随主角移动时背景会反方向滚动，请以小骑士自身朝向和相对地面的位移判断移动方向。"
+    ),
+}
+
+
+def resolve_task(task: str | None = None, preset: str | None = None) -> str:
+    if task and task.strip():
+        return task.strip()
+    if preset:
+        key = preset.strip().lower().replace("-", "_")
+        if key in TASK_PRESETS:
+            return TASK_PRESETS[key]
+    return DEFAULT_TASK
 
 
 class AgentApp:
@@ -33,12 +61,23 @@ class AgentApp:
         *,
         poll_interval_ms: int = 1000,
         commit_on_observation: bool = False,
+        task: str | None = None,
     ):
         self.root = root
         self.root.title("EagleHound Agent")
         self.root.geometry("1280x760")
         self._image = None
         self._poll_interval_ms = max(50, int(poll_interval_ms))
+        self._turn_buffers: dict[int, str] = {}
+        self._event_queue: queue.SimpleQueue[AgentEvent] = queue.SimpleQueue()
+        self._seen_any_summary = False
+        self._expect_user_reply = False
+        self._last_displayed_summary = ""
+        self._last_frame_id = 0
+        self._log_dir = Path("runs") / f"live_{time.strftime('%Y%m%d_%H%M%S')}"
+        self._jsonl_file = None
+        self._md_file = None
+        self._open_transcript()
         self._build_layout()
         self._controller = AgentController(
             Agent(
@@ -48,9 +87,41 @@ class AgentApp:
                 commit_on_observation=commit_on_observation,
             )
         )
-        self._controller.start("在当前身体中观察并执行用户要求")
+        self._controller.start(task or DEFAULT_TASK)
+        self.root.after(20, self._drain_events)
         self.root.after(self._poll_interval_ms, self._poll_observation)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _open_transcript(self) -> None:
+        try:
+            self._log_dir.mkdir(parents=True, exist_ok=True)
+            self._jsonl_file = (self._log_dir / "transcript.jsonl").open("a", encoding="utf-8")
+            self._md_file = (self._log_dir / "transcript.md").open("a", encoding="utf-8")
+            self._md_file.write(f"# EagleHound Live Transcript ({time.strftime('%Y-%m-%d %H:%M:%S')})\n\n")
+            self._md_file.flush()
+        except OSError:
+            self._jsonl_file = None
+            self._md_file = None
+
+    def _record(self, record: dict, md_line: str) -> None:
+        if self._jsonl_file is not None:
+            try:
+                self._jsonl_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+                self._jsonl_file.flush()
+            except OSError:
+                pass
+        if self._md_file is not None:
+            try:
+                self._md_file.write(md_line + "\n")
+                self._md_file.flush()
+            except OSError:
+                pass
+
+    def _append_chat(self, line: str) -> None:
+        self.chat.configure(state="normal")
+        self.chat.insert(tk.END, line + "\n")
+        self.chat.see(tk.END)
+        self.chat.configure(state="disabled")
 
     def _build_layout(self) -> None:
         self.root.columnconfigure(0, weight=1)
@@ -83,6 +154,7 @@ class AgentApp:
 
         self.events = tk.Listbox(state)
         self.events.grid(row=0, column=0, sticky="nsew")
+        self.events.insert(tk.END, f"log: {self._log_dir / 'transcript.md'}")
 
         self.canvas = tk.Canvas(view, background="#111827", highlightthickness=0)
         self.canvas.grid(row=0, column=0, sticky="nsew")
@@ -103,19 +175,84 @@ class AgentApp:
         self.root.after(self._poll_interval_ms, self._poll_observation)
 
     def _on_agent_event(self, event: AgentEvent) -> None:
-        self.root.after(0, lambda: self._render_event(event))
+        self._event_queue.put(event)
+
+    def _drain_events(self) -> None:
+        try:
+            while True:
+                event = self._event_queue.get_nowait()
+                self._render_event(event)
+        except queue.Empty:
+            pass
+        self.root.after(20, self._drain_events)
+
+    def _append_event_list(self, text: str) -> None:
+        self.events.insert(tk.END, text)
+        if self.events.size() > 500:
+            self.events.delete(0, self.events.size() - 500)
+        self.events.see(tk.END)
 
     def _render_event(self, event: AgentEvent) -> None:
-        if event.kind in {"text", "user", "tool_finished", "error", "cancelled"}:
-            self.chat.configure(state="normal")
-            prefix = "Agent" if event.kind == "text" else event.kind
-            self.chat.insert(tk.END, f"{prefix}: {event.message}\n")
-            self.chat.see(tk.END)
-            self.chat.configure(state="disabled")
-        self.events.insert(tk.END, f"{event.kind}: {event.message}")
-        self.events.see(tk.END)
+        ts = time.strftime("%H:%M:%S")
+        if event.kind == "text":
+            tid = event.turn_id if event.turn_id is not None else -1
+            self._turn_buffers[tid] = self._turn_buffers.get(tid, "") + event.message
+            if len(self._turn_buffers) > 16:
+                for old_tid in sorted(self._turn_buffers)[:-8]:
+                    self._turn_buffers.pop(old_tid, None)
+            return
+        if event.kind == "turn_finished":
+            tid = event.turn_id if event.turn_id is not None else -1
+            raw = self._turn_buffers.pop(tid, "").strip()
+            summary, key_event, changed = _parse_observer_reply(raw)
+            tag = "关键" if key_event else ("变化" if changed else ("静止" if changed is False else "回复"))
+            event_prefix = f"[{key_event}] " if key_event else ""
+            body_text = summary or raw
+            line = f"[{ts} | T{tid} | {tag}] {event_prefix}{body_text}"
+            self._record(
+                {
+                    "ts": ts,
+                    "kind": "turn",
+                    "turn_id": tid,
+                    "frame_id": self._last_frame_id,
+                    "changed": changed,
+                    "key_event": key_event,
+                    "summary": summary,
+                    "raw": raw,
+                    "reason": event.message,
+                },
+                f"- **{line}**",
+            )
+            is_duplicate = (
+                bool(summary)
+                and bool(self._last_displayed_summary)
+                and _text_similarity(summary, self._last_displayed_summary) >= 0.90
+            )
+            should_display = (
+                self._expect_user_reply
+                or not self._seen_any_summary
+                or (bool(key_event) and changed is True and not is_duplicate)
+                or (changed is True and not is_duplicate)
+                or (changed is None and not is_duplicate and bool(body_text))
+            )
+            if should_display:
+                self._seen_any_summary = True
+                self._expect_user_reply = False
+                if summary:
+                    self._last_displayed_summary = summary
+                self._append_chat(line)
+            self._append_event_list(line)
+            return
+        if event.kind in {"user", "tool_finished", "error", "cancelled"}:
+            if event.kind == "user":
+                self._expect_user_reply = True
+            line = f"[{ts} | {event.kind}] {event.message}"
+            self._append_chat(line)
+            self._record({"ts": ts, "kind": event.kind, "message": event.message}, f"- `{event.kind}` [{ts}]: {event.message}")
+        self._append_event_list(f"{event.kind}: {event.message}")
         observation = event.data.get("observation")
         if observation is not None:
+            self._last_frame_id = observation.frame_id
             self.view_status.configure(text=observation.description or f"frame {observation.frame_id}")
             image = observation.image
             if image is None and observation.rgb and observation.width and observation.height:
@@ -136,7 +273,48 @@ class AgentApp:
 
     def close(self) -> None:
         self._controller.close()
+        for handle in (self._jsonl_file, self._md_file):
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+        self._jsonl_file = self._md_file = None
         self.root.destroy()
+
+
+def _parse_observer_reply(raw: str) -> tuple[str, str, bool | None]:
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("summary"), str):
+            ch = obj.get("changed")
+            key_event = str(obj.get("key_event") or "").strip()
+            if key_event in {"无", "无变化", "静止"}:
+                key_event = ""
+            return obj["summary"].strip(), key_event, (bool(ch) if isinstance(ch, bool) else None)
+    except (ValueError, TypeError):
+        pass
+    return raw, "", None
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
 
 
 def run_gui(
@@ -153,7 +331,14 @@ def run_gui(
     window_title: str | None = None,
     keymap_path: str | None = None,
     poll_interval_ms: int | None = None,
+    max_side: int | None = None,
+    max_new: int | None = None,
+    diff_threshold: float | None = None,
+    idle_heartbeat_s: float | None = None,
+    task: str | None = None,
+    preset: str | None = None,
 ) -> int:
+    enable_windows_dpi_awareness()
     root = tk.Tk()
     session = None
     body = None
@@ -162,9 +347,17 @@ def run_gui(
         session = BasaltFlowSession(
             basalt_url,
             api_key,
-            **({"compact_every": compact_every} if compact_every else {}),
+            max_new=max_new if max_new is not None else 160,
+            compact_every=compact_every if compact_every is not None else 60,
+            min_frame_diff=diff_threshold if diff_threshold is not None else 1.0,
+            idle_heartbeat_s=idle_heartbeat_s if idle_heartbeat_s is not None else 2.0,
         )
-        capturer = VideoCapturer(video_path) if video_path else WindowsScreenCapturer(window_title)
+        capture_side = max_side if max_side is not None else 672
+        capturer = (
+            VideoCapturer(video_path)
+            if video_path
+            else WindowsScreenCapturer(window_title, image_format="rgb", max_side=capture_side)
+        )
         body = ObserverBody(capturer)
         commit_on_observation = True
         if poll_interval_ms is None:
@@ -189,6 +382,7 @@ def run_gui(
         body=body,
         poll_interval_ms=poll_interval_ms or 1000,
         commit_on_observation=commit_on_observation,
+        task=resolve_task(task, preset),
     )
     root.mainloop()
     return 0
@@ -211,7 +405,14 @@ def main() -> None:
         ws_url=os.getenv("EAGLEHOUND_WS_URL"),
         basalt_url=os.getenv("EAGLEHOUND_BASALT_URL"),
         video_path=os.getenv("EAGLEHOUND_VIDEO_PATH"),
-        compact_every=int(os.getenv("EAGLEHOUND_COMPACT_EVERY") or 0) or None,
+        compact_every=_env_int("EAGLEHOUND_COMPACT_EVERY", 0) or None,
         window_title=os.getenv("EAGLEHOUND_WINDOW_TITLE"),
         keymap_path=os.getenv("EAGLEHOUND_KEYMAP"),
+        poll_interval_ms=_env_int("EAGLEHOUND_POLL_MS", 0) or None,
+        max_side=_env_int("EAGLEHOUND_MAX_SIDE", 0) or None,
+        max_new=_env_int("EAGLEHOUND_MAX_NEW", 0) or None,
+        diff_threshold=_env_float("EAGLEHOUND_DIFF_THRESHOLD", 1.0),
+        idle_heartbeat_s=_env_float("EAGLEHOUND_IDLE_HEARTBEAT", 2.0),
+        task=os.getenv("EAGLEHOUND_TASK"),
+        preset=os.getenv("EAGLEHOUND_PRESET"),
     )

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import struct
+import time
 import zlib
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import suppress
@@ -18,22 +19,177 @@ from .inference import InferenceEvent, SessionError, TextDelta, ToolCallRequest,
 FRAME_CLOSE_TEXT = "\n<|im_end|>\n<|im_start|>assistant\n"
 
 DEFAULT_OBSERVER_GRAMMAR: Mapping[str, Any] = {
-    "type": "object",
-    "properties": {
-        "summary": {"type": "string"},
-        "changed": {"type": "boolean"},
+    "kind": "json_schema",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "key_event": {"type": "string"},
+            "changed": {"type": "boolean"},
+        },
+        "required": ["summary", "key_event", "changed"],
+        "additionalProperties": False,
     },
-    "required": ["summary", "changed"],
 }
 
+
+def _normalize_grammar(grammar: Mapping[str, Any] | None) -> dict[str, Any]:
+    if grammar is None:
+        return json.loads(json.dumps(DEFAULT_OBSERVER_GRAMMAR))
+    spec = dict(grammar)
+    if "kind" not in spec:
+        return {"kind": "json_schema", "schema": spec}
+    return spec
+
+
+def _ws_connect_kwargs(url: str, headers: Mapping[str, str] | None, timeout: float) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"additional_headers": headers, "open_timeout": timeout}
+    host = (urlsplit(url).hostname or "").lower()
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        kwargs["proxy"] = None
+    return kwargs
+
+
 OBSERVER_INSTRUCTIONS = (
-    "You are a real-time visual observer watching one continuous video stream from an embodied "
-    "agent's body. Each new frame continues the same timeline. For every step reply with exactly "
-    'one JSON object {"summary": "<one short sentence about what is visible>", '
-    '"changed": <true if the scene changed since the last frame>}. '
-    "Only state facts supported by the current or recent frames; never invent unseen objects, "
-    "rooms, or progress. Keep summaries short and concrete."
+    "你是一个具身智能体的实时视觉观察员，正在持续观看连续的游戏或第一人称画面流。"
+    "每一帧新画面都延续同一条时间线，画面为完整屏幕视角（未镜像，左即画面左侧，右即画面右侧）。"
+    "每次必须严格输出一个 JSON 对象："
+    '{"summary": "<用2到3句具体、高信息密度的中文（约45~85字）描述当前画面：'
+    "说明主角具体位置、朝向与动作，周围敌人/NPC/交互物与地形障碍，以及左上角血量/灵魂/资源或菜单文字变化>\", "
+    '"key_event": "<仅当出现场景切换、进入新区域、遇敌交战、释放技能、受击/回血、NPC对话或菜单选择等关键进展时，'
+    '用15字以内概括；普通移动或静止则留空字符串>", '
+    '"changed": <相比上一帧画面主体状态有明显变化则为 true，仅背景微动或静止则为 false>}。'
+    "严禁使用英文回复，严禁编造画面中不存在的物体或数值；若主角静止或持续同一动作，如实观察当前细节，不要机械复读上一帧原句。"
 )
+
+
+def _text_similarity(left: str, right: str) -> float:
+    a = left.strip()
+    b = right.strip()
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if len(a) < 2 or len(b) < 2:
+        return 1.0 if a == b else 0.0
+    set_a = {a[i : i + 2] for i in range(len(a) - 1)}
+    set_b = {b[i : i + 2] for i in range(len(b) - 1)}
+    union = len(set_a | set_b)
+    return len(set_a & set_b) / union if union else 0.0
+
+
+def _rgb_frame_diff(prev: bytes, cur: bytes, *, pixel_delta: int = 18) -> tuple[float, float]:
+    """Fast stride-sampled mean absolute channel difference and changed-pixel ratio."""
+    total = len(cur)
+    if total == 0 or len(prev) != total:
+        return 255.0, 1.0
+    pixels = total // 3
+    if pixels == 0:
+        return 255.0, 1.0
+    step_pixels = max(1, pixels // 2048)
+    step_bytes = step_pixels * 3
+    diff_sum = 0
+    changed = 0
+    samples = 0
+    for offset in range(0, total - 2, step_bytes):
+        d0 = abs(cur[offset] - prev[offset])
+        d1 = abs(cur[offset + 1] - prev[offset + 1])
+        d2 = abs(cur[offset + 2] - prev[offset + 2])
+        diff_sum += d0 + d1 + d2
+        if d0 > pixel_delta or d1 > pixel_delta or d2 > pixel_delta:
+            changed += 1
+        samples += 1
+    if samples == 0:
+        return 0.0, 0.0
+    return diff_sum / (samples * 3), changed / samples
+
+
+class _RollingMemory:
+    """Preserves pinned user directives and deduplicated milestones across compactions."""
+
+    def __init__(self, *, max_directives: int = 6, max_milestones: int = 10):
+        self.max_directives = max(1, int(max_directives))
+        self.max_milestones = max(1, int(max_milestones))
+        self.user_directives: list[str] = []
+        self.milestones: list[str] = []
+        self.last_summary: str = ""
+        self._last_plain_text: str = ""
+
+    def add_user_directive(self, text: str) -> None:
+        cleaned = " ".join(text.strip().split())
+        if not cleaned or cleaned.startswith("[tool "):
+            return
+        if self.user_directives and self.user_directives[-1] == cleaned:
+            return
+        self.user_directives.append(cleaned[:160])
+        if len(self.user_directives) > self.max_directives:
+            self.user_directives = self.user_directives[-self.max_directives :]
+
+    def record_turn(self, raw_text: str) -> None:
+        cleaned = raw_text.strip()
+        if not cleaned:
+            return
+        self._last_plain_text = cleaned
+        parsed = None
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict) and isinstance(obj.get("summary"), str):
+                parsed = obj
+        except (ValueError, TypeError):
+            parsed = None
+        if parsed is None:
+            self.last_summary = cleaned
+            return
+        summary = " ".join(parsed["summary"].strip().split())
+        if summary:
+            self.last_summary = summary
+        key_event = " ".join(str(parsed.get("key_event") or "").strip().split())
+        changed = parsed.get("changed")
+        candidate = ""
+        if changed is not False and key_event and key_event not in {"无", "无变化", "静止"}:
+            candidate = key_event[:48]
+        elif changed is True and summary:
+            # Capture major scene shifts even if the model left key_event empty.
+            if not self.milestones or _text_similarity(self.milestones[-1], summary) < 0.45:
+                candidate = summary[:48]
+        if candidate:
+            if not self.milestones or _text_similarity(self.milestones[-1], candidate) < 0.7:
+                self.milestones.append(candidate)
+                if len(self.milestones) > self.max_milestones:
+                    self.milestones = self.milestones[-self.max_milestones :]
+
+    def render(self, max_chars: int = 800) -> str:
+        budget = max(80, int(max_chars))
+        if not self.user_directives and not self.milestones:
+            text = self.last_summary or self._last_plain_text or "stream summary"
+            return text[:budget]
+        sections: list[str] = ["[历史记忆压缩]"]
+        if self.user_directives:
+            directives = "；".join(self.user_directives)
+            sections.append(f"用户长期要求：{directives}")
+        if self.milestones:
+            events = " -> ".join(self.milestones)
+            sections.append(f"关键进展：{events}")
+        if self.last_summary:
+            sections.append(f"当前状态：{self.last_summary}")
+        sections.append("请严格遵循上述用户长期要求并延续时间线观察新画面。")
+        rendered = "\n".join(sections)
+        if len(rendered) <= budget:
+            return rendered
+        # Trim milestones from the oldest first while keeping user directives intact.
+        kept_milestones = list(self.milestones)
+        while kept_milestones and len(rendered) > budget:
+            kept_milestones.pop(0)
+            parts = ["[历史记忆压缩]"]
+            if self.user_directives:
+                parts.append(f"用户长期要求：{'；'.join(self.user_directives)}")
+            if kept_milestones:
+                parts.append(f"关键进展：{' -> '.join(kept_milestones)}")
+            if self.last_summary:
+                parts.append(f"当前状态：{self.last_summary[:140]}")
+            parts.append("请严格遵循上述用户长期要求并延续时间线观察新画面。")
+            rendered = "\n".join(parts)
+        return rendered[:budget]
 
 
 class BasaltFlowSession:
@@ -45,11 +201,15 @@ class BasaltFlowSession:
         api_key: str = "",
         *,
         connect_timeout: float = 10.0,
-        max_new: int = 48,
+        max_new: int = 160,
         step_effort: str = "off",
-        compact_every: int = 80,
+        compact_every: int = 60,
         token_watermark: int = 24000,
+        compact_max_chars: int = 800,
         dedup: bool = True,
+        min_frame_diff: float = 0.0,
+        min_changed_ratio: float = 0.004,
+        idle_heartbeat_s: float = 2.0,
         grammar: Mapping[str, Any] | None = None,
         websocket: Any | None = None,
     ):
@@ -60,13 +220,20 @@ class BasaltFlowSession:
         self.step_effort = step_effort if step_effort in {"off", "low"} else "off"
         self.compact_every = max(0, int(compact_every))
         self.token_watermark = max(0, int(token_watermark))
+        self.compact_max_chars = max(200, int(compact_max_chars))
         self.dedup = dedup
-        self.grammar = dict(grammar) if grammar is not None else dict(DEFAULT_OBSERVER_GRAMMAR)
+        self.min_frame_diff = max(0.0, float(min_frame_diff))
+        self.min_changed_ratio = max(0.0, float(min_changed_ratio))
+        self.idle_heartbeat_s = max(0.0, float(idle_heartbeat_s))
+        self.grammar = _normalize_grammar(grammar)
         self._websocket = websocket
         self._reader_task: asyncio.Task[None] | None = None
         self._send_lock = asyncio.Lock()
+        self._state_lock = asyncio.Lock()
         self._events: asyncio.Queue[InferenceEvent | None] = asyncio.Queue()
         self._ready = asyncio.Event()
+        self._start_error: str | None = None
+        self._has_started_once = False
         self._closed = False
         self._started = False
         self._turn_id = 0
@@ -75,8 +242,12 @@ class BasaltFlowSession:
         self._aborted_finishes = 0
         self._pending_obs: Observation | None = None
         self._frame_count = 0
+        self._current_turn_text = ""
         self._recent_text = ""
+        self._memory = _RollingMemory()
         self._last_frame_sha = ""
+        self._last_frame_rgb: bytes | None = None
+        self._last_frame_sent_at = 0.0
         self._tool_call_count = 0
         self._system_text = OBSERVER_INSTRUCTIONS
         self._tools_payload: list = []
@@ -93,9 +264,11 @@ class BasaltFlowSession:
                 ) from exc
             headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
             self._websocket = await websockets.connect(
-                self.url, additional_headers=headers, open_timeout=self.connect_timeout
+                self.url, **_ws_connect_kwargs(self.url, headers, self.connect_timeout)
             )
         self._started = True
+        self._ready.clear()
+        self._start_error = None
         system = OBSERVER_INSTRUCTIONS
         if task.strip():
             system += f"\nCurrent task: {task.strip()}"
@@ -112,13 +285,16 @@ class BasaltFlowSession:
                 "tools": self._tools_payload,
                 "grammar": self.grammar,
                 "effort": "off",
-                "max_new": self.max_new,
+                "max_new": 1,
             }
         )
         try:
             await asyncio.wait_for(self._ready.wait(), self.connect_timeout)
         except TimeoutError as exc:
             raise RuntimeError("Basalt flow session did not become ready") from exc
+        if self._start_error is not None:
+            raise RuntimeError(f"Basalt flow session failed to start: {self._start_error}")
+        self._has_started_once = True
 
     async def push_observation(self, observation: Observation) -> None:
         self._ensure_started()
@@ -126,8 +302,6 @@ class BasaltFlowSession:
 
     async def commit_observation(self) -> None:
         self._ensure_started()
-        if self._turn_in_flight:
-            return
         await self._flush_pending()
 
     async def push_tool_result(self, result: ToolResult) -> None:
@@ -135,21 +309,28 @@ class BasaltFlowSession:
 
     async def push_user_message(self, message: str) -> None:
         self._ensure_started()
-        if self._turn_in_flight:
-            await self._interrupt()
-        await self._send({"type": "user", "text": message})
-        await self._start_step()
+        async with self._state_lock:
+            self._memory.add_user_directive(message)
+            if self._turn_in_flight:
+                await self._interrupt_locked()
+            await self._send({"type": "user", "text": message})
+            await self._start_step_locked()
 
     async def cancel_turn(self) -> None:
         if not self._started or self._closed:
             return
-        if self._turn_in_flight:
-            await self._interrupt()
-        self._turn_id += 1
+        async with self._state_lock:
+            if self._turn_in_flight:
+                await self._interrupt_locked()
+            self._turn_id += 1
 
     async def compact(self, summary: str) -> None:
         self._ensure_started()
-        await self._send({"type": "compact", "summary": summary[:200]})
+        async with self._state_lock:
+            await self._compact_locked(summary)
+
+    async def _compact_locked(self, summary: str) -> None:
+        await self._send({"type": "compact", "summary": summary[: self.compact_max_chars]})
         self._frame_count = 0
         self._recent_text = ""
 
@@ -177,19 +358,30 @@ class BasaltFlowSession:
             await asyncio.gather(self._reader_task, return_exceptions=True)
         await self._events.put(None)
 
-    async def _interrupt(self) -> None:
+    async def _interrupt_locked(self) -> None:
         self._aborted_finishes += 1
         self._turn_in_flight = False
         self._active_turn_id = None
+        self._current_turn_text = ""
         await self._send({"type": "interrupt"})
 
-    async def _start_step(self) -> None:
+    async def _start_step_locked(self) -> None:
         self._turn_id += 1
         self._active_turn_id = self._turn_id
         self._turn_in_flight = True
-        await self._send({"type": "step", "max_new": self.max_new, "effort": self.step_effort})
+        self._current_turn_text = ""
+        try:
+            await self._send({"type": "step", "max_new": self.max_new, "effort": self.step_effort})
+        except Exception:
+            self._turn_in_flight = False
+            self._active_turn_id = None
+            raise
 
     async def _flush_pending(self) -> None:
+        async with self._state_lock:
+            await self._flush_pending_locked()
+
+    async def _flush_pending_locked(self) -> None:
         observation = self._pending_obs
         if observation is None or self._turn_in_flight or self._closed:
             return
@@ -197,27 +389,56 @@ class BasaltFlowSession:
         fmt, width, height, data = _observation_payload(observation)
         if data is None:
             return
+        now = time.monotonic()
         digest = hashlib.sha256(data).hexdigest()
         if self.dedup and digest == self._last_frame_sha:
             return
+        if (
+            self.dedup
+            and self.min_frame_diff > 0.0
+            and fmt == "rgb"
+            and self._last_frame_rgb is not None
+        ):
+            mad, changed_ratio = _rgb_frame_diff(self._last_frame_rgb, data)
+            if mad < self.min_frame_diff and changed_ratio < self.min_changed_ratio:
+                if self.idle_heartbeat_s <= 0.0 or (now - self._last_frame_sent_at) < self.idle_heartbeat_s:
+                    return
         self._last_frame_sha = digest
-        async with self._send_lock:
-            await self._websocket.send(
-                json.dumps(
-                    {
-                        "type": "frame",
-                        "fmt": fmt,
-                        "w": width,
-                        "h": height,
-                        "text": FRAME_CLOSE_TEXT,
-                        "bytes": len(data),
-                    },
-                    ensure_ascii=False,
+        if fmt == "rgb":
+            self._last_frame_rgb = data
+        self._last_frame_sent_at = now
+        # Claim turn ownership BEFORE awaiting socket writes so concurrent observers cannot pipeline a second step.
+        self._turn_id += 1
+        self._active_turn_id = self._turn_id
+        self._turn_in_flight = True
+        self._current_turn_text = ""
+        try:
+            async with self._send_lock:
+                await self._websocket.send(
+                    json.dumps(
+                        {
+                            "type": "frame",
+                            "fmt": fmt,
+                            "w": width,
+                            "h": height,
+                            "text": FRAME_CLOSE_TEXT,
+                            "bytes": len(data),
+                        },
+                        ensure_ascii=False,
+                    )
                 )
-            )
-            await self._websocket.send(data)
+                await self._websocket.send(data)
+                await self._websocket.send(
+                    json.dumps(
+                        {"type": "step", "max_new": self.max_new, "effort": self.step_effort},
+                        ensure_ascii=False,
+                    )
+                )
+        except Exception:
+            self._turn_in_flight = False
+            self._active_turn_id = None
+            raise
         self._frame_count += 1
-        await self._start_step()
 
     async def _send(self, payload: Mapping[str, Any]) -> None:
         if self._websocket is None:
@@ -230,14 +451,23 @@ class BasaltFlowSession:
             assert self._websocket is not None
             async for raw in self._websocket:
                 await self._handle_message(raw)
+            if not self._closed and not self._ready.is_set():
+                self._start_error = self._start_error or "connection closed before ready"
+                self._ready.set()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - any reader failure must surface and reconnect, never die silently
             if self._closed:
                 return
+            if not self._ready.is_set():
+                self._start_error = self._start_error or str(exc)
+                self._ready.set()
+                if not self._has_started_once:
+                    return
             await self._events.put(SessionError(f"basalt flow connection lost: {exc}", self._active_turn_id))
             self._turn_in_flight = False
             self._active_turn_id = None
+            self._current_turn_text = ""
             await self._reconnect()
 
     async def _reconnect(self) -> None:
@@ -252,8 +482,10 @@ class BasaltFlowSession:
             try:
                 headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
                 self._websocket = await websockets.connect(
-                    self.url, additional_headers=headers, open_timeout=self.connect_timeout
+                    self.url, **_ws_connect_kwargs(self.url, headers, self.connect_timeout)
                 )
+                self._ready.clear()
+                self._start_error = None
                 self._reader_task = asyncio.create_task(self._read_loop(), name="eaglehound-basalt-reader")
                 await self._send({
                     "type": "start",
@@ -261,11 +493,14 @@ class BasaltFlowSession:
                     "tools": self._tools_payload,
                     "grammar": self.grammar,
                     "effort": "off",
-                    "max_new": self.max_new,
+                    "max_new": 1,
                 })
                 await asyncio.wait_for(self._ready.wait(), self.connect_timeout)
-                self._ready.clear()
+                if self._start_error is not None:
+                    raise RuntimeError(self._start_error)
                 self._turn_in_flight = False
+                self._active_turn_id = None
+                self._current_turn_text = ""
                 self._aborted_finishes = 0
                 self._pending_obs = None
                 await self._events.put(SessionError("basalt flow reconnected", None))
@@ -296,6 +531,7 @@ class BasaltFlowSession:
             if not text:
                 return
             if event_type == "text_delta":
+                self._current_turn_text += text
                 self._recent_text = (self._recent_text + text)[-200:]
             await self._events.put(TextDelta(text, self._active_turn_id))
             return
@@ -320,32 +556,42 @@ class BasaltFlowSession:
             )
             return
         if event_type == "turn_finished":
-            if self._aborted_finishes > 0:
-                self._aborted_finishes -= 1
-                return
-            turn_id = self._active_turn_id
-            if turn_id is None:
-                return
-            self._turn_in_flight = False
-            self._active_turn_id = None
-            metrics = payload.get("metrics")
-            reason = "completed"
-            prompt_tokens = 0
-            if isinstance(metrics, Mapping):
-                reason = str(metrics.get("finish") or "completed")
-                prompt_tokens = int(metrics.get("prompt_tokens") or 0)
-            if (self.compact_every and self._frame_count >= self.compact_every) or (
-                self.token_watermark and prompt_tokens >= self.token_watermark
-            ):
-                await self.compact(self._recent_text or "stream summary")
-            await self._flush_pending()
-            await self._events.put(TurnFinished(turn_id, reason))
+            async with self._state_lock:
+                if self._aborted_finishes > 0:
+                    self._aborted_finishes -= 1
+                    return
+                turn_id = self._active_turn_id
+                if turn_id is None:
+                    return
+                raw_turn = self._current_turn_text
+                self._current_turn_text = ""
+                self._turn_in_flight = False
+                self._active_turn_id = None
+                self._memory.record_turn(raw_turn)
+                metrics = payload.get("metrics")
+                reason = "completed"
+                prompt_tokens = 0
+                if isinstance(metrics, Mapping):
+                    reason = str(metrics.get("finish") or "completed")
+                    prompt_tokens = int(metrics.get("prompt_tokens") or 0)
+                if (self.compact_every and self._frame_count >= self.compact_every) or (
+                    self.token_watermark and prompt_tokens >= self.token_watermark
+                ):
+                    await self._compact_locked(self._memory.render(self.compact_max_chars))
+                await self._events.put(TurnFinished(turn_id, reason))
+                await self._flush_pending_locked()
             return
         if event_type == "error":
-            message = payload.get("message", "basalt flow inference error")
-            self._turn_in_flight = False
-            self._active_turn_id = None
-            await self._events.put(SessionError(str(message), self._active_turn_id))
+            async with self._state_lock:
+                message = str(payload.get("message", "basalt flow inference error"))
+                turn_id = self._active_turn_id
+                self._turn_in_flight = False
+                self._active_turn_id = None
+                self._current_turn_text = ""
+                if not self._ready.is_set():
+                    self._start_error = message
+                    self._ready.set()
+                await self._events.put(SessionError(message, turn_id))
 
     def _ensure_started(self) -> None:
         if not self._started or self._closed or self._websocket is None:
