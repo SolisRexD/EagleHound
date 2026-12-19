@@ -345,6 +345,7 @@ int main(int argc, char** argv) {
     double last_jpeg_ms = 0.0;
     size_t last_payload_bytes = 0;
     int last_vis_tokens = 0;
+    int64_t last_prompt_tokens = 0;
     SteadyClock::time_point step_sent_at = SteadyClock::now();
     SteadyClock::time_point last_turn_finished_at = SteadyClock::now();
     std::atomic<int> completed_turns{0};
@@ -464,6 +465,13 @@ int main(int argc, char** argv) {
                 current_turn_reasoning += eh::json::get_string(msg, "text").value_or("");
                 continue;
             }
+            auto compact_due_locked = [&]() -> bool {
+                const bool by_frames = profile.inference.compact_every > 0 &&
+                                       frames_since_compact >= profile.inference.compact_every;
+                const bool by_tokens = profile.inference.token_watermark > 0 &&
+                                       last_prompt_tokens >= (int64_t)std::max(1024, profile.inference.token_watermark - 1500);
+                return by_frames || by_tokens;
+            };
             if (kind == "tool_start") {
                 bool wake_prefetch = false;
                 {
@@ -473,7 +481,7 @@ int main(int argc, char** argv) {
                                               ((turn_counter + 1) % profile.planner.plan_every == 0);
                     if (profile.capture.prefetch && profile.capture.pair_mode &&
                         !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
-                        !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
+                        !compact_due_locked()) {
                         prefetch_requested = true;
                         wake_prefetch = true;
                     }
@@ -503,7 +511,7 @@ int main(int argc, char** argv) {
                                               ((turn_counter + 1) % profile.planner.plan_every == 0);
                     if (first_tool && profile.capture.prefetch && profile.capture.pair_mode &&
                         !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
-                        !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
+                        !compact_due_locked()) {
                         prefetch_requested = true;
                         wake_prefetch = true;
                     }
@@ -522,7 +530,7 @@ int main(int argc, char** argv) {
                                               ((turn_counter + 1) % profile.planner.plan_every == 0);
                     if (first_delta && !use_native_tools && profile.capture.prefetch && profile.capture.pair_mode &&
                         !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
-                        !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
+                        !compact_due_locked()) {
                         prefetch_requested = true;
                         wake_prefetch = true;
                     }
@@ -584,6 +592,7 @@ int main(int argc, char** argv) {
                     prompt_tokens = eh::json::get_int(*metrics_raw, "prompt_tokens").value_or(0);
                     gen_tokens = eh::json::get_int(*metrics_raw, "gen").value_or(0);
                 }
+                if (prompt_tokens > 0) last_prompt_tokens = prompt_tokens;
 
                 const eh::ParsedReply rep = eh::parse_observer_reply(raw);
                 memory.record_turn(rep);
@@ -694,6 +703,7 @@ int main(int argc, char** argv) {
                     std::string cerr;
                     ws.send_text("{\"type\":\"compact\",\"summary\":" + eh::json::quote(csum) + "}", cerr);
                     frames_since_compact = 0;
+                    last_prompt_tokens = 0;
                     user_turn_open = true;
                     std::printf("[%s | COMPACT] memory compressed (%zu bytes, prompt_tokens=%lld)\n",
                                 ts.c_str(), csum.size(), (long long)prompt_tokens);
