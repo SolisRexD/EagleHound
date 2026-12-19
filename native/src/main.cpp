@@ -63,6 +63,7 @@ constexpr const char* kControlGrammarJson =
     R"({"kind":"json_schema","schema":{"type":"object","properties":{"goal":{"type":"string"},"step":{"type":"string"},"hold":{"type":"array","items":{"type":"string"}},"tap":{"type":"array","items":{"type":"string"}},"ms":{"type":"integer"},"view":{"type":"string","enum":["fast","normal","detail","detail_once"]}},"required":["goal","step","hold","tap","ms","view"],"additionalProperties":false}})";
 
 constexpr const char* kFrameCloseText = "\n<|im_end|>\n<|im_start|>assistant\n";
+constexpr const char* kToolFrameCloseText = "\n<|im_end|>\n";
 
 struct CliArgs {
     std::string url = "ws://127.0.0.1:18093/v1/stream/session";
@@ -165,10 +166,14 @@ std::vector<uint8_t> make_synthetic_bgra(int w, int h, int box_x, int box_y, uin
     return buf;
 }
 
-std::string build_step_json(const eh::InferenceConfig& cfg) {
+std::string build_step_json(const eh::InferenceConfig& cfg,
+                            const std::string& effort_override = "",
+                            int max_new_override = 0) {
+    const std::string eff = effort_override.empty() ? cfg.effort : effort_override;
+    const int mn = max_new_override > 0 ? max_new_override : cfg.max_new;
     std::ostringstream ss;
-    ss << "{\"type\":\"step\",\"max_new\":" << cfg.max_new
-       << ",\"effort\":" << eh::json::quote(cfg.effort);
+    ss << "{\"type\":\"step\",\"max_new\":" << mn
+       << ",\"effort\":" << eh::json::quote(eff);
     if (cfg.temperature > 0.0f) {
         ss << ",\"temperature\":" << cfg.temperature
            << ",\"top_p\":" << cfg.top_p;
@@ -182,6 +187,19 @@ std::string build_step_json(const eh::InferenceConfig& cfg) {
     }
     ss << "}";
     return ss.str();
+}
+
+std::string trim_single_line(std::string_view s, size_t max_chars) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\r' || c == '\n' || c == '\t') {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        } else {
+            out.push_back(c);
+        }
+    }
+    return eh::utf8_truncate_chars(out, max_chars);
 }
 
 const char* tier_name(eh::ViewTier t) {
@@ -219,6 +237,7 @@ int main(int argc, char** argv) {
     if (!args.focus_guard_override.empty()) profile.focus_guard = args.focus_guard_override;
 
     const bool is_control_mode = (profile.mode == "control");
+    const bool use_native_tools = !profile.tools_json.empty();
     const std::string grammar_json = !profile.grammar_json.empty()
                                          ? profile.grammar_json
                                          : (is_control_mode ? kControlGrammarJson : kObserverGrammarJson);
@@ -244,13 +263,15 @@ int main(int argc, char** argv) {
         scfg.enable_gamepad = !args.no_gamepad;
         scfg.focus_guard = profile.focus_guard;
         std::string istatus;
-        input_ctrl.init(scfg, profile.keymap, {0, 0, 1920, 1080}, istatus);
+        input_ctrl.init(scfg, profile.keymap, {0, 0, 1920, 1080}, istatus, profile.macros);
         std::cout << "[INPUT] " << istatus << " | F12=Emergency Kill Switch\n";
     }
 
     eh::WsClient ws;
     std::cout << "[INIT] Profile=" << profile.name
               << " | mode=" << profile.mode
+              << " | proto=" << (use_native_tools ? "qwen4_tool_call" : "json_schema")
+              << " | planner=" << (profile.planner.enabled ? ("ON(" + profile.planner.plan_effort + "/every " + std::to_string(profile.planner.plan_every) + ")") : "OFF")
               << " | pair=" << (profile.capture.pair_mode ? "ON(wpatch2)" : "OFF")
               << " | prefetch=" << (profile.capture.prefetch ? "ON" : "OFF")
               << " | tiers=" << profile.capture.fast_max_side << "/" << profile.capture.max_side << "/" << profile.capture.detail_max_side
@@ -264,8 +285,11 @@ int main(int argc, char** argv) {
 
     std::ostringstream start_ss;
     start_ss << "{\"type\":\"start\",\"system\":" << eh::json::quote(profile.system_manual)
-             << ",\"tools\":[],\"grammar\":" << grammar_json
-             << ",\"effort\":\"off\",\"max_new\":1}";
+             << ",\"tools\":" << (use_native_tools ? profile.tools_json : "[]");
+    if (!use_native_tools) {
+        start_ss << ",\"grammar\":" << grammar_json;
+    }
+    start_ss << ",\"effort\":\"off\",\"max_new\":1}";
     if (!ws.send_text(start_ss.str(), err)) {
         std::cerr << "[ERROR] send start failed: " << err << "\n";
         return 1;
@@ -304,12 +328,15 @@ int main(int argc, char** argv) {
     std::condition_variable state_cv;
     bool turn_in_flight = false;
     bool prefetched_in_pipe = false;     // true when next frame_pair was already sent during current decode!
-    bool prefetch_requested = false;     // set on first text_delta to wake scheduler for 1-step prefetch
+    bool prefetch_requested = false;     // set on first text_delta/tool_call to wake scheduler for 1-step prefetch
     int aborted_finishes = 0;
     int frames_since_compact = 0;
     int turn_counter = 0;
     bool user_turn_open = true;
     std::string current_turn_text;
+    std::string current_turn_reasoning;
+    std::string current_tool_name;
+    std::string current_tool_args;
     std::string last_displayed_summary;
     eh::RollingMemory memory;
     std::queue<std::string> pending_user_msgs;
@@ -431,6 +458,59 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (kind == "user_ok" || kind == "compact_ok") continue;
+            if (kind == "reasoning_delta") {
+                std::lock_guard<std::mutex> lk(state_mu);
+                if (aborted_finishes > 0 || !turn_in_flight) continue;
+                current_turn_reasoning += eh::json::get_string(msg, "text").value_or("");
+                continue;
+            }
+            if (kind == "tool_start") {
+                bool wake_prefetch = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    if (aborted_finishes > 0 || !turn_in_flight) continue;
+                    const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
+                                              ((turn_counter + 1) % profile.planner.plan_every == 0);
+                    if (profile.capture.prefetch && profile.capture.pair_mode &&
+                        !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
+                        !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
+                        prefetch_requested = true;
+                        wake_prefetch = true;
+                    }
+                }
+                if (wake_prefetch) state_cv.notify_one();
+                continue;
+            }
+            if (kind == "tool_call") {
+                bool wake_prefetch = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    if (aborted_finishes > 0 || !turn_in_flight) continue;
+                    const bool first_tool = current_tool_args.empty();
+                    current_tool_name = eh::json::get_string(msg, "name").value_or("act");
+                    if (auto araw = eh::json::find_field_raw(msg, "arguments")) {
+                        std::string_view sv = *araw;
+                        size_t p = 0;
+                        while (p < sv.size() && std::isspace((unsigned char)sv[p])) ++p;
+                        if (p < sv.size() && sv[p] == '"') {
+                            std::string unq;
+                            if (eh::json::parse_json_string(sv, p, unq)) current_tool_args = std::move(unq);
+                        } else {
+                            current_tool_args = std::string(sv);
+                        }
+                    }
+                    const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
+                                              ((turn_counter + 1) % profile.planner.plan_every == 0);
+                    if (first_tool && profile.capture.prefetch && profile.capture.pair_mode &&
+                        !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
+                        !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
+                        prefetch_requested = true;
+                        wake_prefetch = true;
+                    }
+                }
+                if (wake_prefetch) state_cv.notify_one();
+                continue;
+            }
             if (kind == "text_delta") {
                 bool wake_prefetch = false;
                 {
@@ -438,8 +518,10 @@ int main(int argc, char** argv) {
                     if (aborted_finishes > 0 || !turn_in_flight) continue;
                     const bool first_delta = current_turn_text.empty();
                     current_turn_text += eh::json::get_string(msg, "text").value_or("");
-                    if (first_delta && profile.capture.prefetch && profile.capture.pair_mode &&
-                        !prefetched_in_pipe && pending_user_msgs.empty() &&
+                    const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
+                                              ((turn_counter + 1) % profile.planner.plan_every == 0);
+                    if (first_delta && !use_native_tools && profile.capture.prefetch && profile.capture.pair_mode &&
+                        !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
                         !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
                         prefetch_requested = true;
                         wake_prefetch = true;
@@ -455,6 +537,9 @@ int main(int argc, char** argv) {
                 prefetched_in_pipe = false;
                 prefetch_requested = false;
                 current_turn_text.clear();
+                current_turn_reasoning.clear();
+                current_tool_name.clear();
+                current_tool_args.clear();
                 state_cv.notify_all();
                 continue;
             }
@@ -465,14 +550,24 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(state_mu);
                 if (aborted_finishes > 0) {
                     --aborted_finishes;
+                    current_turn_text.clear();
+                    current_turn_reasoning.clear();
+                    current_tool_name.clear();
+                    current_tool_args.clear();
                     state_cv.notify_all();
                     continue;
                 }
                 const double e2e_ms = std::chrono::duration<double, std::milli>(finished_at - step_sent_at).count();
                 const double wall_delta_ms = std::chrono::duration<double, std::milli>(finished_at - last_turn_finished_at).count();
                 last_turn_finished_at = finished_at;
-                const std::string raw = current_turn_text;
+                const std::string raw_text = current_turn_text;
+                const std::string raw_reasoning = current_turn_reasoning;
+                const std::string raw_tool = current_tool_args;
+                const std::string raw = !raw_tool.empty() ? raw_tool : raw_text;
                 current_turn_text.clear();
+                current_turn_reasoning.clear();
+                current_tool_name.clear();
+                current_tool_args.clear();
                 turn_in_flight = false;
                 prefetch_requested = false;
                 user_turn_open = false;
@@ -512,11 +607,16 @@ int main(int argc, char** argv) {
 
                 std::string act_desc;
                 if (is_control_mode) {
-                    pending_action = eh::InputController::parse_action_json(raw);
-                    act_desc = eh::InputController::describe_action(pending_action);
-                    run_action = true;
+                    if (!raw_tool.empty() || (!raw.empty() && raw.find('{') != std::string::npos)) {
+                        pending_action = eh::InputController::parse_action_json(raw);
+                        act_desc = eh::InputController::describe_action(pending_action);
+                        run_action = true;
+                    } else {
+                        act_desc = "noop(text)";
+                    }
                 }
 
+                const std::string think_short = raw_reasoning.empty() ? "" : trim_single_line(raw_reasoning, 90);
                 const std::string ts = now_hms();
                 const char* tag = is_control_mode
                                       ? (input_ctrl.is_dry_run() ? "SHADOW" : (input_ctrl.is_armed() ? "CTRL" : "SAFE"))
@@ -532,6 +632,7 @@ int main(int argc, char** argv) {
                           << ",\"view\":" << eh::json::quote(rep.view)
                           << ",\"action\":" << eh::json::quote(act_desc)
                           << ",\"summary\":" << eh::json::quote(rep.summary)
+                          << ",\"think\":" << eh::json::quote(think_short)
                           << ",\"reason\":" << eh::json::quote(finish)
                           << ",\"e2e_ms\":" << e2e_ms
                           << ",\"wall_ms\":" << wall_delta_ms
@@ -550,6 +651,7 @@ int main(int argc, char** argv) {
                 md_out << "- **[" << ts << " | T" << tid << " | " << tag << "]** ";
                 if (is_control_mode) {
                     md_out << "`" << act_desc << "` | " << rep.summary;
+                    if (!think_short.empty()) md_out << " *(think: " << think_short << ")*";
                 } else {
                     md_out << (!rep.key_event.empty() ? ("[" + rep.key_event + "] ") : "") << rep.summary;
                 }
@@ -567,6 +669,9 @@ int main(int argc, char** argv) {
                     expect_user_reply = false;
                     if (!rep.summary.empty()) last_displayed_summary = rep.summary;
                     if (is_control_mode) {
+                        if (!think_short.empty()) {
+                            std::printf("[%s | T%d | THINK] %s\n", ts.c_str(), tid, think_short.c_str());
+                        }
                         std::printf("[%s | T%d | %s | %s | wall=%.0fms (enc=%.1f[%dvt] pp=%.1f dec=%.1f, %lldt@%.0ft/s)] %s | %s\n",
                                     ts.c_str(), tid, tag, tier_name((eh::ViewTier)desired_tier.load()),
                                     wall_delta_ms, last_encode_ms, last_vis_tokens, pp_ms, dec_ms,
@@ -603,13 +708,24 @@ int main(int argc, char** argv) {
     });
 
     const std::string step_json = build_step_json(profile.inference);
+    const std::string plan_step_json = profile.planner.enabled
+                                           ? build_step_json(profile.inference, profile.planner.plan_effort, profile.planner.plan_max_new)
+                                           : step_json;
+    const char* frame_close_text = use_native_tools ? kToolFrameCloseText : kFrameCloseText;
+
     bool has_last_sent = false;
     eh::GridSummary last_sent_grid{};
     uint64_t last_sent_frame_id = 0;
     auto last_sent_time = SteadyClock::now() - std::chrono::seconds(10);
 
+    // 0ms visual Stuck Detector state (control + planner mode)
+    bool stuck_tracking = false;
+    SteadyClock::time_point stuck_since = SteadyClock::now();
+    SteadyClock::time_point last_stuck_alert = SteadyClock::now() - std::chrono::seconds(10);
+
     auto pack_and_send_pair = [&](const eh::CapturedFrame& fa, const eh::CapturedFrame& fb,
-                                  bool open_user, bool is_prefetch) -> bool {
+                                  bool open_user, bool is_prefetch,
+                                  const std::string& extra_note = "") -> bool {
         const auto tj0 = SteadyClock::now();
         std::vector<uint8_t> jpg_a, jpg_b;
         if (profile.capture.pair_mode) {
@@ -641,18 +757,24 @@ int main(int argc, char** argv) {
             last_payload_bytes = bin.size();
         }
 
-        std::ostringstream fmeta;
-        if (profile.capture.pair_mode) {
+        std::string pre_text;
+        {
             char tbuf[64];
             std::snprintf(tbuf, sizeof(tbuf), "%s<%.1f seconds>", open_user ? "\n<|im_start|>user\n" : "", fb.t_sec);
+            pre_text = tbuf;
+            if (!extra_note.empty()) pre_text += " " + extra_note;
+        }
+
+        std::ostringstream fmeta;
+        if (profile.capture.pair_mode) {
             fmeta << "{\"type\":\"frame_pair\",\"fmt\":\"jpeg\",\"w\":" << fb.width << ",\"h\":" << fb.height
-                  << ",\"pre_text\":" << eh::json::quote(tbuf)
-                  << ",\"text\":" << eh::json::quote(kFrameCloseText)
+                  << ",\"pre_text\":" << eh::json::quote(pre_text)
+                  << ",\"text\":" << eh::json::quote(frame_close_text)
                   << (is_prefetch ? ",\"prefetch\":true" : "") << "}";
         } else {
             fmeta << "{\"type\":\"frame\",\"fmt\":\"jpeg\",\"w\":" << fb.width << ",\"h\":" << fb.height
                   << ",\"bytes\":" << bin.size()
-                  << ",\"text\":" << eh::json::quote(kFrameCloseText) << "}";
+                  << ",\"text\":" << eh::json::quote(frame_close_text) << "}";
         }
         if (!ws.send_text(fmeta.str(), err) || !ws.send_binary(bin.data(), bin.size(), err)) return false;
 
@@ -663,9 +785,9 @@ int main(int argc, char** argv) {
     };
 
     if (args.synthetic_turns > 0) {
-        // Automated multi-tier dynamic resolution + prefetch + compact benchmark!
-        const int tier_w[] = {480, 672, 896, 1024, 672, 480};
-        const int tier_h[] = {288, 384, 512, 576, 384, 288};
+        // Automated multi-tier dynamic resolution + prefetch + compact + System-2 effort_end benchmark!
+        const int tier_w[] = {672, 896, 1024, 896, 672, 896};
+        const int tier_h[] = {384, 512, 576, 512, 384, 512};
         for (int i = 0; i < args.synthetic_turns && !g_stop.load(); ++i) {
             const int ti = i % 6;
             const int sw = tier_w[ti], sh = tier_h[ti];
@@ -679,20 +801,25 @@ int main(int argc, char** argv) {
             fa.bgra = make_synthetic_bgra(sw, sh, x0, sh / 2 - 24, 255, 255, 255, false);
             fb.bgra = make_synthetic_bgra(sw, sh, x1, sh / 2 - 24, 255, 255, 255, (i % 2 == 1));
 
+            const bool is_plan_turn = profile.planner.enabled &&
+                                      ((i == 0 && profile.planner.plan_on_start) ||
+                                       (profile.planner.plan_every > 0 && i > 0 && (i % profile.planner.plan_every == 0)));
+
             bool open_user = false;
             bool need_send_frame = true;
+            std::string plan_hint;
             {
                 std::unique_lock<std::mutex> lk(state_mu);
-                // If prefetch is enabled and previous turn is mid-decode (after first text_delta), overlap send!
-                if (profile.capture.prefetch && turn_in_flight && !prefetched_in_pipe &&
+                if (!is_plan_turn && profile.capture.prefetch && turn_in_flight && !prefetched_in_pipe &&
                     !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
                     state_cv.wait(lk, [&]() { return g_stop.load() || prefetch_requested || !turn_in_flight; });
                     if (g_stop.load()) break;
                     if (turn_in_flight && prefetch_requested) {
                         prefetch_requested = false;
                         prefetched_in_pipe = true;
+                        plan_hint = memory.render_plan_hint();
                         lk.unlock();
-                        if (!pack_and_send_pair(fa, fb, true, true)) break;
+                        if (!pack_and_send_pair(fa, fb, true, true, plan_hint)) break;
                         need_send_frame = false;
                         lk.lock();
                     }
@@ -706,16 +833,24 @@ int main(int argc, char** argv) {
                 ++turn_counter;
                 ++frames_since_compact;
                 current_turn_text.clear();
+                current_turn_reasoning.clear();
+                current_tool_args.clear();
+                plan_hint = memory.render_plan_hint();
                 step_sent_at = SteadyClock::now();
             }
 
             if (need_send_frame) {
-                if (!pack_and_send_pair(fa, fb, open_user, false)) {
+                std::string note = plan_hint;
+                if (is_plan_turn) {
+                    if (!note.empty()) note += " ";
+                    note += "[PLAN_PULSE: 请先简短<think>分析当前地形与威胁，再调用act更新未来2-5秒plan与动作队列seq]";
+                }
+                if (!pack_and_send_pair(fa, fb, open_user, false, note)) {
                     std::cerr << "[ERROR] synthetic send pair failed: " << err << "\n";
                     break;
                 }
             }
-            if (!ws.send_text(step_json, err)) {
+            if (!ws.send_text(is_plan_turn ? plan_step_json : step_json, err)) {
                 std::cerr << "[ERROR] send step failed: " << err << "\n";
                 break;
             }
@@ -724,7 +859,7 @@ int main(int argc, char** argv) {
         state_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return g_stop.load() || !turn_in_flight; });
         g_stop.store(true);
     } else {
-        // Live event-driven loop with 1-step eager prefetch overlap!
+        // Live event-driven loop with 1-step eager prefetch + 0ms Stuck Detector + System-2 planning pulse!
         while (!g_stop.load()) {
             std::string user_msg;
             bool do_prefetch = false;
@@ -751,6 +886,8 @@ int main(int argc, char** argv) {
                     ++turn_counter;
                     ++frames_since_compact;
                     current_turn_text.clear();
+                    current_turn_reasoning.clear();
+                    current_tool_args.clear();
                     step_sent_at = SteadyClock::now();
                     start_prefetched_step = true;
                 } else if (!pending_user_msgs.empty()) {
@@ -761,6 +898,8 @@ int main(int argc, char** argv) {
                     expect_user_reply = true;
                     ++turn_counter;
                     current_turn_text.clear();
+                    current_turn_reasoning.clear();
+                    current_tool_args.clear();
                     step_sent_at = SteadyClock::now();
                 }
             }
@@ -776,8 +915,9 @@ int main(int argc, char** argv) {
             if (!user_msg.empty()) {
                 std::printf("[%s | USER] %s\n", now_hms().c_str(), user_msg.c_str());
                 std::fflush(stdout);
+                const std::string& ustep = profile.planner.enabled ? plan_step_json : step_json;
                 if (!ws.send_text("{\"type\":\"user\",\"text\":" + eh::json::quote(user_msg) + "}", err) ||
-                    !ws.send_text(step_json, err)) {
+                    !ws.send_text(ustep, err)) {
                     std::cerr << "[ERROR] send user failed: " << err << "\n";
                     break;
                 }
@@ -806,8 +946,48 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // 0ms visual Stuck Detector (control + planner mode)
+            std::string sensor_alert;
+            bool trigger_plan_pulse = false;
+            if (is_control_mode && profile.planner.enabled && has_last_sent) {
+                const auto sm = eh::compare_grids(last_sent_grid, fb.grid, profile.planner.stuck_diff_threshold);
+                if (input_ctrl.is_active_move_intent() && sm.changed_blocks <= 1) {
+                    if (!stuck_tracking) {
+                        stuck_tracking = true;
+                        stuck_since = now_tp;
+                    } else {
+                        const double stuck_s = std::chrono::duration<double>(now_tp - stuck_since).count();
+                        const double since_alert = std::chrono::duration<double>(now_tp - last_stuck_alert).count();
+                        if (stuck_s >= (double)profile.planner.stuck_sec && since_alert >= 2.5) {
+                            char abuf[256];
+                            std::snprintf(abuf, sizeof(abuf),
+                                          "[SENSOR: 已持续移动但画面停滞 %.1fs，前方被高墙或障碍阻挡！严禁继续顶墙！请立刻<think>观察低矮悬浮台阶或反方向绕路并更新plan与seq]",
+                                          stuck_s);
+                            sensor_alert = abuf;
+                            trigger_plan_pulse = true;
+                            last_stuck_alert = now_tp;
+                            stuck_tracking = false;
+                            // Escalate next frame to 1024p detail once for crisp platform/obstacle visibility
+                            revert_after_detail.store(desired_tier.load());
+                            desired_tier.store((int)eh::ViewTier::Detail);
+                            std::printf("[%s | STUCK] %.1fs low motion while moving -> System-2 planning pulse + 1024p\n",
+                                        now_hms().c_str(), stuck_s);
+                            std::fflush(stdout);
+                        }
+                    }
+                } else {
+                    stuck_tracking = false;
+                }
+            }
+
             if (do_prefetch) {
-                if (pack_and_send_pair(fa, fb, true, true)) {
+                if (trigger_plan_pulse) continue;  // let the main turn run synchronously with stuck alert + plan_step_json
+                std::string plan_hint;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    plan_hint = memory.render_plan_hint();
+                }
+                if (pack_and_send_pair(fa, fb, true, true, plan_hint)) {
                     std::lock_guard<std::mutex> lk(state_mu);
                     prefetched_in_pipe = true;
                     last_sent_grid = fb.grid;
@@ -819,6 +999,8 @@ int main(int argc, char** argv) {
             }
 
             bool open_user = false;
+            std::string plan_hint;
+            int next_tid = 0;
             {
                 std::lock_guard<std::mutex> lk(state_mu);
                 if (turn_in_flight || !pending_user_msgs.empty()) continue;
@@ -826,9 +1008,29 @@ int main(int argc, char** argv) {
                 open_user = !user_turn_open;
                 user_turn_open = false;
                 ++turn_counter;
+                next_tid = turn_counter;
                 ++frames_since_compact;
                 current_turn_text.clear();
+                current_turn_reasoning.clear();
+                current_tool_args.clear();
+                plan_hint = memory.render_plan_hint();
                 step_sent_at = SteadyClock::now();
+            }
+
+            if (profile.planner.enabled) {
+                if ((next_tid == 1 && profile.planner.plan_on_start) ||
+                    (profile.planner.plan_every > 0 && next_tid > 1 && (next_tid % profile.planner.plan_every == 0))) {
+                    trigger_plan_pulse = true;
+                }
+            }
+
+            std::string extra_note = plan_hint;
+            if (!sensor_alert.empty()) {
+                if (!extra_note.empty()) extra_note += " ";
+                extra_note += sensor_alert;
+            } else if (trigger_plan_pulse) {
+                if (!extra_note.empty()) extra_note += " ";
+                extra_note += "[PLAN_PULSE: 请先简短<think>审视当前全图地形、血量与敌人，再调用act更新未来2-5秒plan与动作序列seq]";
             }
 
             last_sent_grid = fb.grid;
@@ -836,7 +1038,8 @@ int main(int argc, char** argv) {
             last_sent_time = now_tp;
             has_last_sent = true;
 
-            if (!pack_and_send_pair(fa, fb, open_user, false) || !ws.send_text(step_json, err)) {
+            if (!pack_and_send_pair(fa, fb, open_user, false, extra_note) ||
+                !ws.send_text(trigger_plan_pulse ? plan_step_json : step_json, err)) {
                 std::cerr << "[ERROR] WS send failed: " << err << "\n";
                 break;
             }

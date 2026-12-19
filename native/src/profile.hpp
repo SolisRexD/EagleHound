@@ -1,5 +1,7 @@
 #pragma once
 
+#include "input_controller.hpp"
+
 #include <filesystem>
 #include <map>
 #include <string>
@@ -37,16 +39,29 @@ struct InferenceConfig {
     int penalty_last_n = 256;
 };
 
+struct PlannerConfig {
+    bool enabled = false;         // enables System-2 planning pulse + Stuck Detector
+    bool plan_on_start = true;    // run a planning pulse on Turn 1 to establish initial multi-second route
+    int plan_every = 24;          // periodic System-2 planning pulse interval in turns (0 = disabled)
+    std::string plan_effort = "low";
+    int plan_max_new = 320;
+    float stuck_sec = 1.2f;       // seconds of low visual motion while holding move keys -> stuck alert
+    float stuck_diff_threshold = 6.5f;
+};
+
 struct Profile {
     std::string name = "desktop_general";
     std::string mode = "observe";  // "observe" or "control"
     std::string description;
     std::string system_manual;
     std::string grammar_json;      // optional custom grammar override from schema.json
+    std::string tools_json;        // optional Qwen4 native OpenAI-format tools array from tools.json
     std::string focus_guard;
     CaptureConfig capture;
     InferenceConfig inference;
+    PlannerConfig planner;
     std::map<std::string, std::string> keymap;
+    std::map<std::string, MacroDef> macros;
 };
 
 bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::string& err);

@@ -115,6 +115,51 @@ int main() {
         ctrl.shutdown();
     }
 
+    // 6. MPC receding-horizon seq parsing + keep + macro execution + preemption in dry-run
+    {
+        const auto mpc = eh::InputController::parse_action_json(
+            R"({"plan":["先向左到左悬台下方","大跳上左悬台","右大跳上高台"],"seq":[{"hold":["left"],"ms":200},{"hold":["left"],"tap":["jump_high"],"ms":280},{"hold":["right"],"tap":["jump_high"],"ms":300}],"keep":false,"view":"normal"})");
+        assert(mpc.seq.size() == 3);
+        assert(mpc.seq[0].hold_keys.size() == 1 && mpc.seq[0].hold_keys[0] == "left" && mpc.seq[0].duration_ms == 200);
+        assert(mpc.seq[1].tap_keys.size() == 1 && mpc.seq[1].tap_keys[0] == "jump_high" && mpc.seq[1].duration_ms == 280);
+        assert(mpc.seq[2].hold_keys[0] == "right");
+
+        eh::RollingMemory mem;
+        mem.record_turn(eh::parse_observer_reply(
+            R"({"plan":["先向左到左悬台下方","大跳上左悬台","右大跳上高台"],"step":"向左助跑","view":"normal"})"));
+        const std::string hint = mem.render_plan_hint();
+        assert(hint.find("1.先向左到左悬台下方") != std::string::npos);
+        assert(hint.find("2.大跳上左悬台") != std::string::npos);
+        const std::string comp = mem.render(800);
+        assert(comp.find("当前多步路线计划") != std::string::npos);
+
+        eh::InputController ctrl;
+        eh::InputSafetyConfig scfg;
+        scfg.dry_run = true;
+        std::string status;
+        std::map<std::string, eh::MacroDef> macros;
+        macros["jump_high"] = {{"jump"}, 280};
+        macros["pogo"] = {{"down", "attack"}, 110};
+        assert(ctrl.init(scfg, {{"left", "left"}, {"right", "right"}, {"down", "down"}, {"jump", "z"}, {"attack", "x"}},
+                         {0, 0, 1920, 1080}, status, macros));
+        ctrl.apply(mpc);
+        assert(ctrl.is_active_move_intent());
+        assert(ctrl.queued_steps() == 3);
+
+        // Keep does not preempt running queue
+        const auto keep_cmd = eh::InputController::parse_action_json(R"({"keep":true})");
+        assert(keep_cmd.keep_queue);
+        ctrl.apply(keep_cmd);
+        assert(ctrl.queued_steps() == 3);
+
+        // New urgent action preempts immediately (<1ms)
+        const auto urgent = eh::InputController::parse_action_json(R"({"seq":[{"hold":["left"],"tap":["pogo"],"ms":180}]})");
+        ctrl.apply(urgent);
+        assert(ctrl.queued_steps() == 1);
+        ctrl.release_all();
+        ctrl.shutdown();
+    }
+
     std::cout << "ALL NATIVE CORE UNIT TESTS PASSED!\n";
     return 0;
 }

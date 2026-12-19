@@ -40,6 +40,25 @@ bool parse_bool(const std::string& s, bool fallback) {
     return fallback;
 }
 
+MacroDef parse_macro_spec(const std::string& spec) {
+    MacroDef m;
+    std::string keys_part = spec;
+    const size_t colon = spec.rfind(':');
+    if (colon != std::string::npos) {
+        keys_part = trim(spec.substr(0, colon));
+        m.hold_ms = std::clamp(std::atoi(trim(spec.substr(colon + 1)).c_str()), 20, 2500);
+    }
+    size_t start = 0;
+    while (start < keys_part.size()) {
+        const size_t plus = keys_part.find('+', start);
+        const std::string tok = trim(plus == std::string::npos ? keys_part.substr(start) : keys_part.substr(start, plus - start));
+        if (!tok.empty()) m.keys.push_back(tok);
+        if (plus == std::string::npos) break;
+        start = plus + 1;
+    }
+    return m;
+}
+
 }  // namespace
 
 bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::string& err) {
@@ -53,6 +72,7 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
     std::string section;
     std::string manual_file = "manual.md";
     std::string schema_file;
+    std::string tools_file;
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -73,6 +93,7 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "description") out.description = unquote(val);
             else if (key == "manual_file") manual_file = unquote(val);
             else if (key == "schema_file") schema_file = unquote(val);
+            else if (key == "tools_file") tools_file = unquote(val);
             else if (key == "focus_guard") out.focus_guard = unquote(val);
         } else if (section == "capture") {
             if (key == "window_title") out.capture.window_title = unquote(val);
@@ -101,8 +122,21 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "penalty_repeat") out.inference.penalty_repeat = std::max(0.1f, std::strtof(val.c_str(), nullptr));
             else if (key == "penalty_present") out.inference.penalty_present = std::strtof(val.c_str(), nullptr);
             else if (key == "penalty_last_n") out.inference.penalty_last_n = std::clamp(std::atoi(val.c_str()), 0, 4096);
+        } else if (section == "planner") {
+            if (key == "enabled") out.planner.enabled = parse_bool(val, false);
+            else if (key == "plan_on_start") out.planner.plan_on_start = parse_bool(val, true);
+            else if (key == "plan_every") out.planner.plan_every = std::max(0, std::atoi(val.c_str()));
+            else if (key == "plan_effort") out.planner.plan_effort = unquote(val);
+            else if (key == "plan_max_new") out.planner.plan_max_new = std::clamp(std::atoi(val.c_str()), 64, 1024);
+            else if (key == "stuck_sec") out.planner.stuck_sec = std::clamp(std::strtof(val.c_str(), nullptr), 0.4f, 10.0f);
+            else if (key == "stuck_diff_threshold") out.planner.stuck_diff_threshold = std::clamp(std::strtof(val.c_str(), nullptr), 1.0f, 30.0f);
         } else if (section == "keymap") {
             out.keymap[key] = unquote(val);
+        } else if (section == "macros") {
+            std::string low = key;
+            std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+            MacroDef m = parse_macro_spec(unquote(val));
+            if (!m.keys.empty()) out.macros[low] = std::move(m);
         }
     }
 
@@ -130,6 +164,18 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
         std::ostringstream sss;
         sss << sf.rdbuf();
         out.grammar_json = sss.str();
+    }
+
+    if (!tools_file.empty()) {
+        const auto tpath = profile_dir / tools_file;
+        std::ifstream tf(tpath, std::ios::binary);
+        if (!tf) {
+            err = "cannot open tools_file: " + tpath.string();
+            return false;
+        }
+        std::ostringstream tss;
+        tss << tf.rdbuf();
+        out.tools_json = tss.str();
     }
     return true;
 }

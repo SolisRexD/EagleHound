@@ -246,10 +246,12 @@ InputController::~InputController() {
 bool InputController::init(const InputSafetyConfig& cfg,
                            const std::map<std::string, std::string>& logical_keymap,
                            const CaptureBounds& bounds,
-                           std::string& status_msg) {
+                           std::string& status_msg,
+                           const std::map<std::string, MacroDef>& macros) {
     shutdown();
     cfg_ = cfg;
     keymap_ = logical_keymap;
+    macros_ = macros;
     bounds_ = bounds;
     armed_.store(true);
 
@@ -262,7 +264,7 @@ bool InputController::init(const InputSafetyConfig& cfg,
 
     running_.store(true);
     worker_ = std::thread(&InputController::worker_loop, this);
-    status_msg = "keyboard(scancode+unicode)+mouse(abs/rel) | " + gp_note +
+    status_msg = "keyboard(scancode+unicode)+mouse(abs/rel)+macros(" + std::to_string(macros_.size()) + ") | " + gp_note +
                  (cfg_.focus_guard.empty() ? "" : (" | focus_guard=" + cfg_.focus_guard));
     return true;
 }
@@ -485,6 +487,8 @@ void InputController::release_all_locked() {
     held_physical_.clear();
     held_desired_.clear();
     active_taps_.clear();
+    step_queue_.clear();
+    step_queue_idx_ = 0;
     if (cur_gamepad_.active) {
         cur_gamepad_ = GamepadState{};
         apply_gamepad_state(cur_gamepad_);
@@ -497,6 +501,99 @@ void InputController::release_all() {
     release_all_locked();
 }
 
+bool InputController::is_active_move_intent() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& k : held_desired_) {
+        if (k == "left" || k == "right" || k == "up" || k == "down" ||
+            k == "a" || k == "d" || k == "w" || k == "s") {
+            return true;
+        }
+    }
+    if (cur_gamepad_.active && (std::abs(cur_gamepad_.lx) > 0.25f || std::abs(cur_gamepad_.ly) > 0.25f)) {
+        return true;
+    }
+    return false;
+}
+
+size_t InputController::queued_steps() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (step_queue_idx_ >= step_queue_.size()) return 0;
+    return step_queue_.size() - step_queue_idx_;
+}
+
+void InputController::start_step_locked(const ActionStep& step,
+                                        std::chrono::steady_clock::time_point now,
+                                        std::vector<std::string>& out_chords,
+                                        std::string& out_type_text,
+                                        MouseAction& out_mouse,
+                                        bool& out_has_mouse) {
+    const int step_tap_ms = std::clamp(step.tap_ms, 20, 1500);
+    held_desired_.clear();
+    for (const auto& k : step.hold_keys) {
+        if (!k.empty()) held_desired_.insert(resolve_key_name(k));
+    }
+
+    // Track keys that must force a crisp rising edge (released briefly for 14ms then re-pressed).
+    std::set<std::string> force_retrigger;
+
+    auto schedule_tap_key = [&](const std::string& phys, int dur_ms) {
+        if (phys.empty()) return;
+        const int clamped_dur = std::clamp(dur_ms, 20, 2000);
+        active_taps_.erase(
+            std::remove_if(active_taps_.begin(), active_taps_.end(),
+                           [&](const TapEntry& te) { return te.key == phys; }),
+            active_taps_.end());
+        if (held_physical_.count(phys) && !held_desired_.count(phys)) {
+            force_retrigger.insert(phys);
+            const auto st = now + std::chrono::milliseconds(14);
+            active_taps_.push_back({phys, st, st + std::chrono::milliseconds(clamped_dur)});
+        } else {
+            active_taps_.push_back({phys, now, now + std::chrono::milliseconds(clamped_dur)});
+        }
+    };
+
+    for (const auto& raw_t : step.tap_keys) {
+        if (raw_t.empty()) continue;
+        const std::string low = to_lower_ascii(raw_t);
+        auto mit = macros_.find(low);
+        if (mit != macros_.end()) {
+            for (const auto& mk : mit->second.keys) {
+                schedule_tap_key(resolve_key_name(mk), mit->second.hold_ms);
+            }
+        } else if (raw_t.find('+') != std::string::npos) {
+            out_chords.push_back(raw_t);
+        } else {
+            schedule_tap_key(resolve_key_name(raw_t), step_tap_ms);
+        }
+    }
+
+    std::set<std::string> union_keys = held_desired_;
+    for (const auto& te : active_taps_) {
+        if (te.start_at <= now && te.release_at > now && !force_retrigger.count(te.key)) {
+            union_keys.insert(te.key);
+        }
+    }
+    apply_keyboard_state_locked(union_keys);
+
+    if (step.gamepad.active || cur_gamepad_.active) {
+        cur_gamepad_ = step.gamepad;
+        apply_gamepad_state(cur_gamepad_);
+    }
+
+    out_type_text = step.type_text;
+    out_mouse = step.mouse;
+    out_has_mouse = (step.mouse.has_move_abs || step.mouse.has_move_rel || !step.mouse.click.empty() ||
+                     !step.mouse.drag_button.empty() || step.mouse.scroll_y != 0 || step.mouse.scroll_x != 0);
+}
+
+void InputController::execute_immediate_actions(const std::vector<std::string>& chords, int tap_ms,
+                                                const std::string& type_text,
+                                                const MouseAction& mouse, bool has_mouse) {
+    for (const auto& ch : chords) send_chord(ch, tap_ms);
+    if (!type_text.empty()) send_unicode_text(type_text);
+    if (has_mouse) send_mouse_action(mouse);
+}
+
 void InputController::apply(const ActionCommand& cmd) {
     if (!armed_.load()) return;
     if (!cfg_.dry_run && !foreground_matches_guard()) {
@@ -505,48 +602,61 @@ void InputController::apply(const ActionCommand& cmd) {
     }
 
     const auto now = std::chrono::steady_clock::now();
-    const int lease = std::clamp(cmd.lease_ms > 0 ? cmd.lease_ms : cfg_.default_lease_ms, 40, cfg_.max_lease_ms);
-    const int tap_ms = std::clamp(cmd.tap_ms, 20, 400);
+
+    // Receding-horizon keep: allow currently running seq to finish smoothly without preemption.
+    if (cmd.keep_queue && cmd.seq.empty() && cmd.hold_keys.empty() && cmd.tap_keys.empty()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (has_active_lease_ && step_queue_idx_ < step_queue_.size()) {
+            const int ext = std::clamp(cmd.lease_ms > 0 ? cmd.lease_ms : cfg_.default_lease_ms, 80, cfg_.max_lease_ms);
+            const auto candidate = now + std::chrono::milliseconds(ext);
+            if (candidate > lease_deadline_) lease_deadline_ = candidate;
+            return;
+        }
+    }
+
+    // Build normalized step list (either multi-step MPC seq or 1-step legacy command).
+    std::vector<ActionStep> steps;
+    if (!cmd.seq.empty()) {
+        steps = cmd.seq;
+    } else {
+        ActionStep s;
+        s.hold_keys = cmd.hold_keys;
+        s.tap_keys = cmd.tap_keys;
+        s.tap_ms = cmd.tap_ms;
+        s.duration_ms = cmd.lease_ms > 0 ? cmd.lease_ms : cfg_.default_lease_ms;
+        s.type_text = cmd.type_text;
+        s.mouse = cmd.mouse;
+        s.gamepad = cmd.gamepad;
+        steps.push_back(std::move(s));
+    }
+
+    // Compute total bounded horizon (clamped to max_lease_ms for dead-man safety).
+    int total_ms = 0;
+    for (auto& s : steps) {
+        s.duration_ms = std::clamp(s.duration_ms > 0 ? s.duration_ms : cfg_.default_lease_ms, 40, cfg_.max_lease_ms);
+        total_ms += s.duration_ms;
+    }
+    total_ms = std::clamp(total_ms, 40, cfg_.max_lease_ms);
 
     std::vector<std::string> chords;
+    std::string type_text;
+    MouseAction mouse;
+    bool has_mouse = false;
+    int step0_tap_ms = steps[0].tap_ms;
+
     {
         std::lock_guard<std::mutex> lk(mu_);
-        held_desired_.clear();
-        for (const auto& k : cmd.hold_keys) {
-            if (!k.empty()) held_desired_.insert(resolve_key_name(k));
-        }
-
-        // Schedule single-key taps into active_taps_ (non-blocking!), run '+' chords directly.
-        for (const auto& raw_t : cmd.tap_keys) {
-            if (raw_t.empty()) continue;
-            if (raw_t.find('+') != std::string::npos) {
-                chords.push_back(raw_t);
-            } else {
-                const std::string phys = resolve_key_name(raw_t);
-                active_taps_.push_back({phys, now + std::chrono::milliseconds(tap_ms)});
-            }
-        }
-
-        std::set<std::string> union_keys = held_desired_;
-        for (const auto& te : active_taps_) union_keys.insert(te.key);
-        apply_keyboard_state_locked(union_keys);
-
-        if (cmd.gamepad.active || cur_gamepad_.active) {
-            cur_gamepad_ = cmd.gamepad;
-            apply_gamepad_state(cur_gamepad_);
-        }
-
-        lease_deadline_ = now + std::chrono::milliseconds(lease);
-        has_active_lease_ = !union_keys.empty() || cur_gamepad_.active;
+        // Instant <1ms preemption of any previous queued sequence!
+        step_queue_ = std::move(steps);
+        step_queue_idx_ = 0;
+        start_step_locked(step_queue_[0], now, chords, type_text, mouse, has_mouse);
+        step_deadline_ = now + std::chrono::milliseconds(step_queue_[0].duration_ms);
+        lease_deadline_ = now + std::chrono::milliseconds(total_ms);
+        has_active_lease_ = !held_desired_.empty() || !active_taps_.empty() || cur_gamepad_.active ||
+                            (step_queue_.size() > 1);
     }
 
-    // Immediate non-held actions (chords, Unicode typing, mouse clicks/moves/scroll)
-    for (const auto& ch : chords) send_chord(ch, tap_ms);
-    if (!cmd.type_text.empty()) send_unicode_text(cmd.type_text);
-    if (cmd.mouse.has_move_abs || cmd.mouse.has_move_rel || !cmd.mouse.click.empty() ||
-        !cmd.mouse.drag_button.empty() || cmd.mouse.scroll_y != 0 || cmd.mouse.scroll_x != 0) {
-        send_mouse_action(cmd.mouse);
-    }
+    execute_immediate_actions(chords, std::clamp(step0_tap_ms, 20, 400), type_text, mouse, has_mouse);
 }
 
 void InputController::worker_loop() {
@@ -567,67 +677,90 @@ void InputController::worker_loop() {
         }
         prev_f12_down_ = f12;
 
-        // 2. Focus guard + lease watchdog + tap expiry
+        // 2. Focus guard + lease watchdog + MPC step advancement + tap start/expiry
         const auto now = std::chrono::steady_clock::now();
+        std::vector<std::string> next_chords;
+        std::string next_type;
+        MouseAction next_mouse;
+        bool next_has_mouse = false;
+        int next_tap_ms = 65;
+
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (has_active_lease_) {
                 if (!armed_.load() || (!cfg_.dry_run && !foreground_matches_guard()) || now >= lease_deadline_) {
                     release_all_locked();
-                } else if (!active_taps_.empty()) {
-                    bool changed = false;
-                    active_taps_.erase(
-                        std::remove_if(active_taps_.begin(), active_taps_.end(),
-                                       [&](const TapEntry& te) {
-                                           if (now >= te.release_at) { changed = true; return true; }
-                                           return false;
-                                       }),
-                        active_taps_.end());
-                    if (changed) {
-                        std::set<std::string> union_keys = held_desired_;
-                        for (const auto& te : active_taps_) union_keys.insert(te.key);
-                        apply_keyboard_state_locked(union_keys);
-                        has_active_lease_ = !union_keys.empty() || cur_gamepad_.active;
+                } else {
+                    if (step_queue_idx_ + 1 < step_queue_.size() && now >= step_deadline_) {
+                        ++step_queue_idx_;
+                        next_tap_ms = step_queue_[step_queue_idx_].tap_ms;
+                        start_step_locked(step_queue_[step_queue_idx_], now, next_chords, next_type, next_mouse, next_has_mouse);
+                        step_deadline_ = now + std::chrono::milliseconds(step_queue_[step_queue_idx_].duration_ms);
                     }
+
+                    if (!active_taps_.empty()) {
+                        active_taps_.erase(
+                            std::remove_if(active_taps_.begin(), active_taps_.end(),
+                                           [&](const TapEntry& te) { return now >= te.release_at; }),
+                            active_taps_.end());
+                    }
+
+                    std::set<std::string> union_keys = held_desired_;
+                    for (const auto& te : active_taps_) {
+                        if (te.start_at <= now && te.release_at > now) {
+                            union_keys.insert(te.key);
+                        }
+                    }
+                    if (union_keys != held_physical_) {
+                        apply_keyboard_state_locked(union_keys);
+                    }
+                    has_active_lease_ = !held_desired_.empty() || !active_taps_.empty() || cur_gamepad_.active ||
+                                        (step_queue_idx_ + 1 < step_queue_.size());
                 }
             }
+        }
+
+        if (!next_chords.empty() || !next_type.empty() || next_has_mouse) {
+            execute_immediate_actions(next_chords, std::clamp(next_tap_ms, 20, 400), next_type, next_mouse, next_has_mouse);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 }
 
-ActionCommand InputController::parse_action_json(std::string_view raw) {
-    ActionCommand cmd;
-    if (auto h = json::find_field_raw(raw, "hold")) cmd.hold_keys = parse_json_string_array(*h);
-    if (auto t = json::find_field_raw(raw, "tap")) cmd.tap_keys = parse_json_string_array(*t);
-    if (auto ms = json::get_int(raw, "tap_ms")) cmd.tap_ms = (int)*ms;
-    if (auto lm = json::get_int(raw, "ms")) cmd.lease_ms = (int)*lm;
-    if (auto lm2 = json::get_int(raw, "lease_ms")) cmd.lease_ms = (int)*lm2;
-    if (auto txt = json::get_string(raw, "type")) cmd.type_text = *txt;
+namespace {
+
+ActionStep parse_step_object(std::string_view raw) {
+    ActionStep s;
+    if (auto h = json::find_field_raw(raw, "hold")) s.hold_keys = parse_json_string_array(*h);
+    if (auto t = json::find_field_raw(raw, "tap")) s.tap_keys = parse_json_string_array(*t);
+    if (auto ms = json::get_int(raw, "tap_ms")) s.tap_ms = (int)*ms;
+    if (auto dm = json::get_int(raw, "ms")) s.duration_ms = (int)*dm;
+    if (auto dm2 = json::get_int(raw, "lease_ms")) s.duration_ms = (int)*dm2;
+    if (auto txt = json::get_string(raw, "type")) s.type_text = *txt;
 
     if (auto mraw = json::find_field_raw(raw, "mouse")) {
         auto mx = json::get_double(*mraw, "x");
         auto my = json::get_double(*mraw, "y");
         if (mx && my) {
-            cmd.mouse.has_move_abs = true;
-            cmd.mouse.x = *mx;
-            cmd.mouse.y = *my;
+            s.mouse.has_move_abs = true;
+            s.mouse.x = *mx;
+            s.mouse.y = *my;
         }
         auto dx = json::get_int(*mraw, "dx");
         auto dy = json::get_int(*mraw, "dy");
         if (dx || dy) {
-            cmd.mouse.has_move_rel = true;
-            cmd.mouse.dx = (int)dx.value_or(0);
-            cmd.mouse.dy = (int)dy.value_or(0);
+            s.mouse.has_move_rel = true;
+            s.mouse.dx = (int)dx.value_or(0);
+            s.mouse.dy = (int)dy.value_or(0);
         }
-        if (auto clk = json::get_string(*mraw, "click")) cmd.mouse.click = *clk;
+        if (auto clk = json::get_string(*mraw, "click")) s.mouse.click = *clk;
         if (auto db = json::get_string(*mraw, "drag_button")) {
-            cmd.mouse.drag_button = *db;
-            cmd.mouse.drag_x = json::get_double(*mraw, "drag_x").value_or(cmd.mouse.x);
-            cmd.mouse.drag_y = json::get_double(*mraw, "drag_y").value_or(cmd.mouse.y);
+            s.mouse.drag_button = *db;
+            s.mouse.drag_x = json::get_double(*mraw, "drag_x").value_or(s.mouse.x);
+            s.mouse.drag_y = json::get_double(*mraw, "drag_y").value_or(s.mouse.y);
         }
-        cmd.mouse.scroll_y = (int)json::get_int(*mraw, "scroll_y").value_or(0);
-        cmd.mouse.scroll_x = (int)json::get_int(*mraw, "scroll_x").value_or(0);
+        s.mouse.scroll_y = (int)json::get_int(*mraw, "scroll_y").value_or(0);
+        s.mouse.scroll_x = (int)json::get_int(*mraw, "scroll_x").value_or(0);
     }
 
     if (auto graw = json::find_field_raw(raw, "gamepad")) {
@@ -639,20 +772,104 @@ ActionCommand InputController::parse_action_json(std::string_view raw) {
         auto rt = json::get_double(*graw, "rt");
         auto btns = json::find_field_raw(*graw, "buttons");
         if (lx || ly || rx || ry || lt || rt || btns) {
-            cmd.gamepad.active = true;
-            cmd.gamepad.lx = (float)lx.value_or(0.0);
-            cmd.gamepad.ly = (float)ly.value_or(0.0);
-            cmd.gamepad.rx = (float)rx.value_or(0.0);
-            cmd.gamepad.ry = (float)ry.value_or(0.0);
-            cmd.gamepad.lt = (float)lt.value_or(0.0);
-            cmd.gamepad.rt = (float)rt.value_or(0.0);
-            if (btns) cmd.gamepad.buttons = parse_json_string_array(*btns);
+            s.gamepad.active = true;
+            s.gamepad.lx = (float)lx.value_or(0.0);
+            s.gamepad.ly = (float)ly.value_or(0.0);
+            s.gamepad.rx = (float)rx.value_or(0.0);
+            s.gamepad.ry = (float)ry.value_or(0.0);
+            s.gamepad.lt = (float)lt.value_or(0.0);
+            s.gamepad.rt = (float)rt.value_or(0.0);
+            if (btns) s.gamepad.buttons = parse_json_string_array(*btns);
+        }
+    }
+    return s;
+}
+
+std::vector<ActionStep> parse_seq_array(std::string_view raw_arr) {
+    std::vector<ActionStep> out;
+    size_t pos = 0;
+    while (pos < raw_arr.size() && std::isspace((unsigned char)raw_arr[pos])) ++pos;
+    if (pos >= raw_arr.size() || raw_arr[pos] != '[') return out;
+    ++pos;
+    while (pos < raw_arr.size()) {
+        while (pos < raw_arr.size() && (std::isspace((unsigned char)raw_arr[pos]) || raw_arr[pos] == ',')) ++pos;
+        if (pos >= raw_arr.size() || raw_arr[pos] == ']') break;
+        const size_t start = pos;
+        if (!json::skip_value(raw_arr, pos)) break;
+        const std::string_view elem = raw_arr.substr(start, pos - start);
+        if (!elem.empty() && elem.front() == '{') {
+            out.push_back(parse_step_object(elem));
+        }
+    }
+    return out;
+}
+
+std::string describe_step(const ActionStep& s) {
+    std::ostringstream ss;
+    if (!s.hold_keys.empty()) {
+        ss << "H[";
+        for (size_t i = 0; i < s.hold_keys.size(); ++i) ss << (i ? "," : "") << s.hold_keys[i];
+        ss << "]";
+    }
+    if (!s.tap_keys.empty()) {
+        if (ss.tellp() > 0) ss << "+";
+        ss << "T[";
+        for (size_t i = 0; i < s.tap_keys.size(); ++i) ss << (i ? "," : "") << s.tap_keys[i];
+        ss << "]";
+    }
+    if (!s.type_text.empty()) ss << " type=\"" << s.type_text << "\"";
+    if (s.mouse.has_move_abs) ss << " mouse=(" << s.mouse.x << "," << s.mouse.y << ")";
+    if (s.mouse.has_move_rel) ss << " mrel=(" << s.mouse.dx << "," << s.mouse.dy << ")";
+    if (!s.mouse.click.empty()) ss << " click=" << s.mouse.click;
+    if (s.mouse.scroll_y != 0) ss << " scroll=" << s.mouse.scroll_y;
+    if (s.gamepad.active) ss << " gp";
+    if (ss.tellp() == 0) ss << "wait";
+    ss << "(" << s.duration_ms << "ms)";
+    return ss.str();
+}
+
+}  // namespace
+
+ActionCommand InputController::parse_action_json(std::string_view raw) {
+    ActionCommand cmd;
+    const ActionStep top = parse_step_object(raw);
+    cmd.hold_keys = top.hold_keys;
+    cmd.tap_keys = top.tap_keys;
+    cmd.tap_ms = top.tap_ms;
+    cmd.lease_ms = top.duration_ms;
+    cmd.type_text = top.type_text;
+    cmd.mouse = top.mouse;
+    cmd.gamepad = top.gamepad;
+    if (auto k = json::get_bool(raw, "keep")) cmd.keep_queue = *k;
+    if (auto sraw = json::find_field_raw(raw, "seq")) {
+        std::string_view sv = *sraw;
+        size_t p = 0;
+        while (p < sv.size() && std::isspace((unsigned char)sv[p])) ++p;
+        if (p < sv.size() && sv[p] == '"') {
+            std::string unq;
+            if (json::parse_json_string(sv, p, unq)) {
+                cmd.seq = parse_seq_array(unq);
+            }
+        } else {
+            cmd.seq = parse_seq_array(sv);
         }
     }
     return cmd;
 }
 
 std::string InputController::describe_action(const ActionCommand& cmd) {
+    if (cmd.keep_queue && cmd.seq.empty() && cmd.hold_keys.empty() && cmd.tap_keys.empty()) {
+        return "KEEP_SEQ";
+    }
+    if (!cmd.seq.empty()) {
+        std::ostringstream ss;
+        ss << "SEQ(" << cmd.seq.size() << "): ";
+        for (size_t i = 0; i < cmd.seq.size(); ++i) {
+            if (i) ss << " -> ";
+            ss << describe_step(cmd.seq[i]);
+        }
+        return ss.str();
+    }
     std::ostringstream ss;
     if (!cmd.hold_keys.empty()) {
         ss << "hold=[";

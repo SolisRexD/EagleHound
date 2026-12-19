@@ -1,42 +1,54 @@
-# Control Mode Profile: Hollow Knight Real-Time Gameplay Agent
+# Control Mode Profile: Hollow Knight Real-Time Gameplay Agent (Qwen4 Native Tool-Call + MPC)
 name = "hollow_knight_play"
 mode = "control"
-description = "High-frequency real-time Hollow Knight control with working memory, dynamic 3-tier resolution, and keyboard/gamepad output"
+description = "High-frequency Hollow Knight agent with full novice encyclopedia, Qwen4 native <tool_call> + System-2 <think> planning pulse, and receding-horizon MPC action chunking"
 manual_file = "manual.md"
+tools_file = "tools.json"
 focus_guard = "Hollow Knight"
 
 [capture]
 window_title = ""
 monitor_index = 0
-fast_max_side = 480
-max_side = 672
+# Upgraded tiers: 672p fast (~140ms), 896p normal (~160ms, crisp enemies), 1024p detail (~190ms)
+fast_max_side = 672
+max_side = 896
 detail_max_side = 1024
-jpeg_quality = 75
+jpeg_quality = 78
 capture_fps = 60
 ring_buffer_frames = 20
 pair_mode = true
 pair_min_delta_ms = 33
 pair_max_delta_ms = 80
 prefetch = true
-# Control mode should stay responsive even on subtle enemy telegraphs
+# CRITICAL: NEVER skip static frames in control mode (prevents 600ms blind stalls against approaching enemies)
 block_diff_threshold = 8.0
-min_changed_blocks = 1
-idle_heartbeat_ms = 600
+min_changed_blocks = 0
+idle_heartbeat_ms = 0
 
 [inference]
-max_new = 64
+max_new = 144
 effort = "off"
-compact_every = 30
-token_watermark = 20000
-compact_max_chars = 800
+compact_every = 40
+token_watermark = 22000
+compact_max_chars = 900
 temperature = 0.15
 top_p = 0.9
 penalty_repeat = 1.06
 penalty_present = 0.10
-penalty_last_n = 192
+penalty_last_n = 256
+
+[planner]
+# Dual-speed System-1 (effort=off) + System-2 (effort=low) planning pulse + 0ms Stuck Detector
+enabled = true
+plan_on_start = true
+plan_every = 24
+plan_effort = "low"
+plan_max_new = 320
+stuck_sec = 1.2
+stuck_diff_threshold = 6.5
 
 [keymap]
-# Default Hollow Knight PC keyboard bindings (edit to match your in-game bindings!)
+# Default Hollow Knight PC keyboard bindings (verified untouched default)
 left = "left"
 right = "right"
 up = "up"
@@ -46,6 +58,20 @@ attack = "x"
 dash = "c"
 focus = "a"
 cast = "f"
+super_dash = "s"
+dream_nail = "d"
 map = "tab"
+inventory = "i"
 pause = "esc"
 interact = "up"
+
+[macros]
+# Duration-aware physical primitives (handled with 1ms precision + crisp rising-edge retrigger)
+jump_high = "jump:280"
+jump_low = "jump:85"
+pogo = "down+attack:110"
+up_slash = "up+attack:90"
+down_cast = "down+cast:100"
+up_cast = "up+cast:100"
+heal = "focus:1250"
+quick_map = "map:450"

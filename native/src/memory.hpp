@@ -74,20 +74,53 @@ struct ParsedReply {
     std::string goal;
     std::string step;
     std::string view;
+    std::vector<std::string> plan;
     std::optional<bool> changed;
 };
+
+inline std::vector<std::string> parse_string_array_field(std::string_view raw_arr) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < raw_arr.size() && std::isspace((unsigned char)raw_arr[pos])) ++pos;
+    // Handle stringified JSON array (e.g. from XML tool_call parameter)
+    std::string unq_storage;
+    if (pos < raw_arr.size() && raw_arr[pos] == '"') {
+        if (json::parse_json_string(raw_arr, pos, unq_storage)) {
+            raw_arr = unq_storage;
+            pos = 0;
+            while (pos < raw_arr.size() && std::isspace((unsigned char)raw_arr[pos])) ++pos;
+        }
+    }
+    if (pos >= raw_arr.size() || raw_arr[pos] != '[') return out;
+    ++pos;
+    while (pos < raw_arr.size()) {
+        while (pos < raw_arr.size() && (std::isspace((unsigned char)raw_arr[pos]) || raw_arr[pos] == ',')) ++pos;
+        if (pos >= raw_arr.size() || raw_arr[pos] == ']') break;
+        std::string item;
+        if (json::parse_json_string(raw_arr, pos, item)) {
+            if (!item.empty()) out.push_back(std::move(item));
+        } else {
+            if (!json::skip_value(raw_arr, pos)) break;
+        }
+    }
+    return out;
+}
 
 inline ParsedReply parse_observer_reply(std::string_view raw) {
     ParsedReply r;
     if (auto g = json::get_string(raw, "goal")) r.goal = *g;
     if (auto st = json::get_string(raw, "step")) r.step = *st;
     if (auto vw = json::get_string(raw, "view")) r.view = *vw;
+    if (auto pl = json::find_field_raw(raw, "plan")) r.plan = parse_string_array_field(*pl);
+    if (r.goal.empty() && !r.plan.empty()) r.goal = r.plan.front();
     if (auto s = json::get_string(raw, "summary")) {
         r.summary = *s;
     } else if (auto note = json::get_string(raw, "note")) {
         r.summary = *note;
     } else if (!r.goal.empty() || !r.step.empty()) {
         r.summary = r.goal + (r.step.empty() ? "" : (" -> " + r.step));
+    } else if (!r.plan.empty()) {
+        r.summary = r.plan.front();
     } else {
         r.summary = std::string(raw);
         return r;
@@ -115,6 +148,12 @@ public:
     }
 
     void record_turn(const ParsedReply& rep) {
+        if (!rep.plan.empty()) {
+            plan_steps_.clear();
+            for (size_t i = 0; i < rep.plan.size() && i < 4; ++i) {
+                plan_steps_.push_back(utf8_truncate_chars(rep.plan[i], 40));
+            }
+        }
         if (!rep.goal.empty()) {
             const std::string g = utf8_truncate_chars(rep.goal, 48);
             if (current_goal_ != g) {
@@ -148,8 +187,19 @@ public:
         }
     }
 
+    std::string render_plan_hint() const {
+        if (plan_steps_.empty()) return "";
+        std::string out = "[当前路线:";
+        for (size_t i = 0; i < plan_steps_.size(); ++i) {
+            if (i) out += " -> ";
+            out += std::to_string(i + 1) + "." + plan_steps_[i];
+        }
+        out += "]";
+        return out;
+    }
+
     std::string render(size_t max_chars = 800) const {
-        if (directives_.empty() && milestones_.empty() && current_goal_.empty()) {
+        if (directives_.empty() && milestones_.empty() && current_goal_.empty() && plan_steps_.empty()) {
             return utf8_truncate_chars(last_summary_.empty() ? "stream summary" : last_summary_, max_chars);
         }
         auto build = [&](size_t skip_milestones, size_t state_cap) {
@@ -162,7 +212,14 @@ public:
                 }
                 out += "\n";
             }
-            if (!current_goal_.empty()) {
+            if (!plan_steps_.empty()) {
+                out += "当前多步路线计划：";
+                for (size_t i = 0; i < plan_steps_.size(); ++i) {
+                    if (i) out += " -> ";
+                    out += std::to_string(i + 1) + "." + plan_steps_[i];
+                }
+                out += "\n";
+            } else if (!current_goal_.empty()) {
                 out += "当前执行目标：" + current_goal_;
                 if (!current_step_.empty()) out += "（微步骤：" + current_step_ + "）";
                 out += "\n";
@@ -178,7 +235,7 @@ public:
             if (!last_summary_.empty()) {
                 out += "当前状态：" + utf8_truncate_chars(last_summary_, state_cap) + "\n";
             }
-            out += "请严格遵循上述用户长期要求与当前目标，延续时间线观察并执行。";
+            out += "请严格遵循上述用户长期要求与多步路线计划，延续时间线观察并执行。";
             return out;
         };
 
@@ -196,6 +253,7 @@ private:
     size_t max_milestones_;
     std::vector<std::string> directives_;
     std::vector<std::string> milestones_;
+    std::vector<std::string> plan_steps_;
     std::string current_goal_;
     std::string current_step_;
     std::string last_summary_;

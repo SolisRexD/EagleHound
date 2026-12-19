@@ -47,15 +47,35 @@ struct GamepadState {
     std::vector<std::string> buttons;  // "a","b","x","y","lb","rb","ls","rs","start","back","up","down","left","right"
 };
 
+// Configurable duration-aware action macro (e.g. jump_high = "jump:280", pogo = "down+attack:110")
+struct MacroDef {
+    std::vector<std::string> keys;  // logical or physical keys pressed simultaneously
+    int hold_ms = 65;               // hold duration in ms
+};
+
+// One timed segment inside a receding-horizon MPC action sequence ("seq").
+struct ActionStep {
+    std::vector<std::string> hold_keys;
+    std::vector<std::string> tap_keys;
+    int tap_ms = 65;
+    int duration_ms = 240;
+    std::string type_text;
+    MouseAction mouse;
+    GamepadState gamepad;
+};
+
 // Unified action command parsed from model JSON (works for games, desktop automation, and virtual gamepad).
 struct ActionCommand {
     std::vector<std::string> hold_keys;   // logical or physical keys kept held seamlessly while renewed
-    std::vector<std::string> tap_keys;    // keys/chords tapped once (e.g. "attack", "ctrl+c", "enter")
-    int tap_ms = 65;                      // tap duration in ms
-    int lease_ms = 280;                   // dead-man watchdog timeout in ms
+    std::vector<std::string> tap_keys;    // keys/macros/chords tapped once (e.g. "jump_high", "pogo", "ctrl+c")
+    int tap_ms = 65;                      // default tap duration in ms
+    int lease_ms = 280;                   // dead-man watchdog timeout in ms (single-step mode)
     std::string type_text;                // UTF-8 text typed via KEYEVENTF_UNICODE (works with Chinese & English)
     MouseAction mouse;
     GamepadState gamepad;
+    // Receding-horizon MPC action chunking:
+    bool keep_queue = false;              // true = keep executing remaining queued seq steps without preemption
+    std::vector<ActionStep> seq;          // optional multi-step timed sequence (preempts prior queue in <1ms)
 };
 
 struct InputSafetyConfig {
@@ -63,14 +83,16 @@ struct InputSafetyConfig {
     bool enable_gamepad = true;           // dynamically attach ViGEmBus Xbox 360 controller if driver present
     std::string focus_guard;              // if non-empty, only inject when foreground window title contains this
     int default_lease_ms = 280;
-    int max_lease_ms = 1000;
+    int max_lease_ms = 2500;
 };
 
 // Complete native Windows input controller:
 //  - Full 104-key hardware scan-code keyboard + chord combos + Unicode text typing
+//  - Configurable duration-aware macros (jump_high, jump_low, pogo, etc.) with crisp rising-edge retrigger
+//  - Receding-horizon MPC timed action sequence ("seq") with <1ms visual-loop preemption
 //  - Full normalized-absolute & relative mouse + clicks + drags + horizontal/vertical scroll
 //  - Dynamic ViGEmBus virtual Xbox 360 gamepad (dual analog sticks, triggers, 14 buttons)
-//  - 1ms background lease/tap/watchdog thread + F12 emergency kill switch + foreground focus guard
+//  - 1-2ms background lease/tap/queue watchdog thread + F12 emergency kill switch + foreground focus guard
 class InputController {
 public:
     InputController();
@@ -81,7 +103,8 @@ public:
     bool init(const InputSafetyConfig& cfg,
               const std::map<std::string, std::string>& logical_keymap,
               const CaptureBounds& bounds,
-              std::string& status_msg);
+              std::string& status_msg,
+              const std::map<std::string, MacroDef>& macros = {});
     void shutdown();
 
     void update_bounds(const CaptureBounds& bounds);
@@ -91,6 +114,8 @@ public:
     bool is_dry_run() const { return cfg_.dry_run; }
     bool is_armed() const { return armed_.load(); }
     bool has_gamepad() const { return gamepad_ready_.load(); }
+    bool is_active_move_intent() const;
+    size_t queued_steps() const;
     void set_armed(bool v);
 
     // Parses control-mode JSON into ActionCommand + returns formatted short action summary for logs.
@@ -100,12 +125,21 @@ public:
 private:
     struct TapEntry {
         std::string key;
+        std::chrono::steady_clock::time_point start_at;
         std::chrono::steady_clock::time_point release_at;
     };
 
     void worker_loop();
     bool foreground_matches_guard() const;
     std::string resolve_key_name(const std::string& name) const;
+    void start_step_locked(const ActionStep& step, std::chrono::steady_clock::time_point now,
+                           std::vector<std::string>& out_chords,
+                           std::string& out_type_text,
+                           MouseAction& out_mouse,
+                           bool& out_has_mouse);
+    void execute_immediate_actions(const std::vector<std::string>& chords, int tap_ms,
+                                   const std::string& type_text,
+                                   const MouseAction& mouse, bool has_mouse);
     void apply_keyboard_state_locked(const std::set<std::string>& desired_keys);
     void send_key_event(const std::string& phys_key, bool down);
     void send_chord(const std::string& chord, int tap_ms);
@@ -119,6 +153,7 @@ private:
 
     InputSafetyConfig cfg_;
     std::map<std::string, std::string> keymap_;
+    std::map<std::string, MacroDef> macros_;
     CaptureBounds bounds_;
 
     std::atomic<bool> running_{false};
@@ -130,6 +165,9 @@ private:
     std::set<std::string> held_desired_;
     std::set<std::string> held_physical_;
     std::vector<TapEntry> active_taps_;
+    std::vector<ActionStep> step_queue_;
+    size_t step_queue_idx_ = 0;
+    std::chrono::steady_clock::time_point step_deadline_;
     GamepadState cur_gamepad_;
     std::chrono::steady_clock::time_point lease_deadline_;
     bool has_active_lease_ = false;
