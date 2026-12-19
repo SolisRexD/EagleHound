@@ -58,10 +58,12 @@ struct Profile {
     std::string grammar_json;      // optional custom grammar override from schema.json
     std::string tools_json;        // optional Qwen4 native OpenAI-format tools array from tools.json
     std::string focus_guard;
+    int default_lease_ms = 280;
     CaptureConfig capture;
     InferenceConfig inference;
     PlannerConfig planner;
     BrainConfig brain;
+    MouseCalib mouse;
     std::map<std::string, std::string> keymap;
     std::map<std::string, MacroDef> macros;
 };

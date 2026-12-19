@@ -194,6 +194,58 @@ int main() {
         assert(eh::AsyncBrain::extract_chat_content(resp) == "向右走(m=R)到井口正上方立刻停步(m=S)下落");
     }
 
+    // 8. Mouse hold latch, calibrated rx/ry micro-step aim, yaw/pitch continuous scan & 4 new profiles
+    {
+        // Load all 4 new profiles and verify [mouse] calibration & lease parsing
+        eh::Profile p_bili, p_mc, p_cs, p_go;
+        std::string err;
+        assert(eh::load_profile("profiles/bilibili_watch", p_bili, err));
+        assert(p_bili.mode == "control" && p_bili.mouse.drag_step_ms == 160 && p_bili.default_lease_ms == 400);
+
+        assert(eh::load_profile("profiles/minecraft_nav", p_mc, err));
+        assert(p_mc.mode == "control" && p_mc.mouse.counts_per_screen_x == 1200.0 &&
+               p_mc.mouse.yaw_counts_per_sec == 750.0 && p_mc.default_lease_ms == 600);
+
+        assert(eh::load_profile("profiles/cs_range", p_cs, err));
+        assert(p_cs.mode == "control" && p_cs.mouse.counts_per_screen_x == 1400.0 &&
+               p_cs.mouse.smooth_step_ms == 22 && p_cs.capture.min_changed_blocks == 0);
+
+        assert(eh::load_profile("profiles/go_board", p_go, err));
+        assert(p_go.mode == "control" && p_go.capture.max_side == 1280 && !p_go.capture.pair_mode);
+
+        // Parse top-level MC/CS compact mouse JSON (rx/ry, yaw/pitch, mb latch)
+        const auto mc_cmd = eh::InputController::parse_action_json(
+            R"({"step":"挖橡木","hold":["w"],"tap":[],"rx":0.25,"ry":-0.1,"yaw":0.5,"pitch":0.0,"mb":"L","click":"","view":"normal"})");
+        assert(mc_cmd.mouse.has_aim_norm && std::abs(mc_cmd.mouse.rx - 0.25) < 1e-6 && std::abs(mc_cmd.mouse.ry + 0.1) < 1e-6);
+        assert(mc_cmd.mouse.has_look_rate && std::abs(mc_cmd.mouse.yaw_rate - 0.5f) < 1e-5f);
+        assert(mc_cmd.mouse.has_hold_buttons && mc_cmd.mouse.hold_buttons.size() == 1 && mc_cmd.mouse.hold_buttons[0] == "left");
+
+        // Parse nested mouse hold + smooth drag
+        const auto bili_cmd = eh::InputController::parse_action_json(
+            R"({"summary":"拖进度条","tap":[],"mouse":{"x":0.2,"y":0.92,"click":"","drag_button":"left","drag_x":0.55,"drag_y":0.92,"scroll_y":0},"view":"normal"})");
+        assert(bili_cmd.mouse.has_move_abs && bili_cmd.mouse.drag_button == "left" && std::abs(bili_cmd.mouse.drag_x - 0.55) < 1e-6);
+
+        // Verify InputController dry-run latch + yaw_rate + release + calibrate_sweep
+        eh::InputController ctrl;
+        eh::InputSafetyConfig scfg;
+        scfg.dry_run = true;
+        scfg.default_lease_ms = p_mc.default_lease_ms;
+        std::string status;
+        assert(ctrl.init(scfg, p_mc.keymap, {0, 0, 1920, 1080}, status, p_mc.macros, p_mc.mouse));
+        ctrl.apply(mc_cmd);
+        assert(ctrl.is_active_move_intent());
+        const std::string held = ctrl.describe_held_state();
+        assert(held.find("LMB") != std::string::npos && held.find("YAW+") != std::string::npos);
+
+        const auto stop_cmd = eh::InputController::parse_action_json(
+            R"({"hold":[],"tap":[],"rx":0,"ry":0,"yaw":0,"pitch":0,"mb":"N","click":""})");
+        ctrl.apply(stop_cmd);
+        assert(!ctrl.is_active_move_intent());
+        assert(ctrl.describe_held_state() == "IDLE");
+        ctrl.calibrate_sweep(120, 0, 20);
+        ctrl.shutdown();
+    }
+
     std::cout << "ALL NATIVE CORE UNIT TESTS PASSED!\n";
     return 0;
 }

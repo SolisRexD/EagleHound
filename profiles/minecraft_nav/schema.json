@@ -1,0 +1,26 @@
+{
+  "kind": "json_schema",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "step": { "type": "string" },
+      "hold": {
+        "type": "array",
+        "items": { "type": "string", "enum": ["w", "s", "a", "d", "space", "lshift", "lctrl"] }
+      },
+      "tap": {
+        "type": "array",
+        "items": { "type": "string", "enum": ["space", "e", "1", "2", "3", "4", "5", "6", "7", "8", "9", "q", "esc"] }
+      },
+      "rx": { "type": "number" },
+      "ry": { "type": "number" },
+      "yaw": { "type": "number" },
+      "pitch": { "type": "number" },
+      "mb": { "type": "string", "enum": ["N", "L", "R"] },
+      "click": { "type": "string", "enum": ["", "left", "right"] },
+      "view": { "type": "string", "enum": ["fast", "normal", "detail_once"] }
+    },
+    "required": ["step", "hold", "tap", "rx", "ry", "yaw", "pitch", "mb", "click", "view"],
+    "additionalProperties": false
+  }
+}

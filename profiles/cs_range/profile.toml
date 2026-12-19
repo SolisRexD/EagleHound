@@ -1,0 +1,52 @@
+# ==============================================================================
+# WARNING: OFFLINE PRACTICE / WORKSHOP AIM RANGE ONLY!
+# ALWAYS launch Counter-Strike 2 with `-insecure` launch option and ONLY test
+# in local offline practice / Aim Botz workshop maps.
+# NEVER run automated OS input injection on VAC-secured online servers!
+# ==============================================================================
+name = "cs_range"
+mode = "control"
+description = "CS2 offline -insecure aim range: high-Hz calibrated micro-step relative aiming, continuous yaw scan, and tap/burst firing"
+manual_file = "manual.md"
+schema_file = "schema.json"
+focus_guard = "Counter-Strike"
+default_lease_ms = 260
+
+[capture]
+window_title = ""
+monitor_index = 0
+fast_max_side = 480
+max_side = 672
+detail_max_side = 896
+jpeg_quality = 75
+capture_fps = 60
+ring_buffer_frames = 12
+pair_mode = true
+pair_min_delta_ms = 33
+pair_max_delta_ms = 75
+prefetch = true
+block_diff_threshold = 4.0
+min_changed_blocks = 0
+idle_heartbeat_ms = 500
+
+[inference]
+max_new = 36
+effort = "off"
+compact_every = 12
+token_watermark = 16000
+compact_max_chars = 400
+temperature = 0.05
+top_p = 0.9
+penalty_repeat = 1.02
+penalty_present = 0.0
+penalty_last_n = 128
+
+[mouse]
+# Calibrate in CS2 offline (-insecure) via: eaglehound_flow.exe --calibrate-mouse 700
+# If dx=700 moves crosshair across fraction f of screen width, set counts_per_screen_x = 700 / f
+counts_per_screen_x = 1400
+counts_per_screen_y = 788
+yaw_counts_per_sec = 900
+pitch_counts_per_sec = 450
+smooth_step_ms = 22
+drag_step_ms = 120

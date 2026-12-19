@@ -1,0 +1,57 @@
+# Control Profile: Minecraft 3D First-Person Navigation & Interaction (1:1 OVON Rehearsal)
+name = "minecraft_nav"
+mode = "control"
+description = "Single-model local Qwen4-35B 3D first-person open-vocabulary navigation, smooth look scanning, calibrated aiming, and continuous hold mining/interacting"
+manual_file = "manual.md"
+schema_file = "schema.json"
+focus_guard = "Minecraft"
+default_lease_ms = 600
+
+[capture]
+window_title = ""
+monitor_index = 0
+fast_max_side = 480
+max_side = 672
+detail_max_side = 1024
+jpeg_quality = 78
+capture_fps = 60
+ring_buffer_frames = 16
+pair_mode = true
+pair_min_delta_ms = 40
+pair_max_delta_ms = 100
+prefetch = true
+block_diff_threshold = 6.0
+min_changed_blocks = 1
+idle_heartbeat_ms = 1200
+
+[inference]
+max_new = 56
+effort = "off"
+compact_every = 20
+token_watermark = 20000
+compact_max_chars = 600
+temperature = 0.15
+top_p = 0.9
+penalty_repeat = 1.05
+penalty_present = 0.05
+penalty_last_n = 256
+
+[mouse]
+# Calibrate in-game via: eaglehound_flow.exe --calibrate-mouse 600
+# If dx=600 moves crosshair across fraction f of screen width, set counts_per_screen_x = 600 / f
+counts_per_screen_x = 1200
+counts_per_screen_y = 675
+yaw_counts_per_sec = 750
+pitch_counts_per_sec = 450
+smooth_step_ms = 28
+drag_step_ms = 120
+
+[keymap]
+fwd = "w"
+back = "s"
+left = "a"
+right = "d"
+jump = "space"
+sneak = "lshift"
+sprint = "lctrl"
+inv = "e"

@@ -96,6 +96,7 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "schema_file") schema_file = unquote(val);
             else if (key == "tools_file") tools_file = unquote(val);
             else if (key == "focus_guard") out.focus_guard = unquote(val);
+            else if (key == "default_lease_ms") out.default_lease_ms = std::clamp(std::atoi(val.c_str()), 80, 2500);
         } else if (section == "capture") {
             if (key == "window_title") out.capture.window_title = unquote(val);
             else if (key == "monitor_index") out.capture.monitor_index = std::atoi(val.c_str());
@@ -144,6 +145,13 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "temperature") out.brain.temperature = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.5f);
             else if (key == "reasoning_effort") out.brain.reasoning_effort = unquote(val);
             else if (key == "disable_thinking") out.brain.disable_thinking = parse_bool(val, false);
+        } else if (section == "mouse") {
+            if (key == "counts_per_screen_x") out.mouse.counts_per_screen_x = std::clamp(std::strtod(val.c_str(), nullptr), 50.0, 20000.0);
+            else if (key == "counts_per_screen_y") out.mouse.counts_per_screen_y = std::clamp(std::strtod(val.c_str(), nullptr), 50.0, 20000.0);
+            else if (key == "yaw_counts_per_sec") out.mouse.yaw_counts_per_sec = std::clamp(std::strtod(val.c_str(), nullptr), 50.0, 10000.0);
+            else if (key == "pitch_counts_per_sec") out.mouse.pitch_counts_per_sec = std::clamp(std::strtod(val.c_str(), nullptr), 50.0, 10000.0);
+            else if (key == "smooth_step_ms") out.mouse.smooth_step_ms = std::clamp(std::atoi(val.c_str()), 8, 500);
+            else if (key == "drag_step_ms") out.mouse.drag_step_ms = std::clamp(std::atoi(val.c_str()), 24, 800);
         } else if (section == "keymap") {
             out.keymap[key] = unquote(val);
         } else if (section == "macros") {

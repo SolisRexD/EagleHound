@@ -247,13 +247,16 @@ bool InputController::init(const InputSafetyConfig& cfg,
                            const std::map<std::string, std::string>& logical_keymap,
                            const CaptureBounds& bounds,
                            std::string& status_msg,
-                           const std::map<std::string, MacroDef>& macros) {
+                           const std::map<std::string, MacroDef>& macros,
+                           const MouseCalib& mouse_calib) {
     shutdown();
     cfg_ = cfg;
     keymap_ = logical_keymap;
     macros_ = macros;
+    mouse_calib_ = mouse_calib;
     bounds_ = bounds;
     armed_.store(true);
+    last_worker_tick_ = std::chrono::steady_clock::now();
 
     std::string gp_note = "gamepad disabled";
     if (cfg_.enable_gamepad && !cfg_.dry_run) {
@@ -264,7 +267,7 @@ bool InputController::init(const InputSafetyConfig& cfg,
 
     running_.store(true);
     worker_ = std::thread(&InputController::worker_loop, this);
-    status_msg = "keyboard(scancode+unicode)+mouse(abs/rel)+macros(" + std::to_string(macros_.size()) + ") | " + gp_note +
+    status_msg = "keyboard(scancode+unicode)+mouse(abs/rel-smooth/latch/yaw)+macros(" + std::to_string(macros_.size()) + ") | " + gp_note +
                  (cfg_.focus_guard.empty() ? "" : (" | focus_guard=" + cfg_.focus_guard));
     return true;
 }
@@ -360,6 +363,80 @@ void InputController::send_unicode_text(const std::string& utf8_text) {
     }
 }
 
+void InputController::send_mouse_button_event(const std::string& btn, bool down) {
+    if (cfg_.dry_run) return;
+    const std::string b = to_lower_ascii(btn);
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    if (b == "left" || b == "l") in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    else if (b == "right" || b == "r") in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+    else if (b == "middle" || b == "m") in.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+    else if (b == "x1") { in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; in.mi.mouseData = XBUTTON1; }
+    else if (b == "x2") { in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; in.mi.mouseData = XBUTTON2; }
+    else return;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+void InputController::send_mouse_rel_raw(int dx, int dy) {
+    if (cfg_.dry_run || (dx == 0 && dy == 0)) return;
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dx = dx;
+    in.mi.dy = dy;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+void InputController::apply_mouse_buttons_locked(const std::set<std::string>& desired) {
+    for (auto it = held_mouse_physical_.begin(); it != held_mouse_physical_.end();) {
+        if (!desired.count(*it)) {
+            send_mouse_button_event(*it, false);
+            it = held_mouse_physical_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& b : desired) {
+        if (!held_mouse_physical_.count(b)) {
+            send_mouse_button_event(b, true);
+            held_mouse_physical_.insert(b);
+        }
+    }
+}
+
+void InputController::calibrate_sweep(int total_dx, int total_dy, int duration_ms) {
+    const int dur = std::clamp(duration_ms, 20, 1500);
+    const int steps = std::clamp(dur / 2, 10, 500);
+    const double step_x = (double)total_dx / (double)steps;
+    const double step_y = (double)total_dy / (double)steps;
+    double acc_x = 0.0;
+    double acc_y = 0.0;
+    int sent_x = 0;
+    int sent_y = 0;
+    for (int i = 0; i < steps; ++i) {
+        if (!armed_.load()) break;
+        acc_x += step_x;
+        acc_y += step_y;
+        const int ix = (int)std::trunc(acc_x);
+        const int iy = (int)std::trunc(acc_y);
+        acc_x -= ix;
+        acc_y -= iy;
+        if (ix != 0 || iy != 0) {
+            send_mouse_rel_raw(ix, iy);
+            sent_x += ix;
+            sent_y += iy;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (armed_.load()) {
+        const int rem_x = total_dx - sent_x;
+        const int rem_y = total_dy - sent_y;
+        if (rem_x != 0 || rem_y != 0) {
+            send_mouse_rel_raw(rem_x, rem_y);
+        }
+    }
+}
+
 void InputController::send_mouse_action(const MouseAction& m) {
     if (cfg_.dry_run) return;
     auto to_abs_virtual = [&](double nx, double ny, LONG& out_x, LONG& out_y) {
@@ -383,45 +460,32 @@ void InputController::send_mouse_action(const MouseAction& m) {
         SendInput(1, &in, sizeof(INPUT));
     };
 
-    auto button_event = [&](const std::string& btn, bool down) {
-        INPUT in{};
-        in.type = INPUT_MOUSE;
-        if (btn == "left") in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-        else if (btn == "right") in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-        else if (btn == "middle") in.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
-        else if (btn == "x1") { in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; in.mi.mouseData = XBUTTON1; }
-        else if (btn == "x2") { in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; in.mi.mouseData = XBUTTON2; }
-        else return;
-        SendInput(1, &in, sizeof(INPUT));
-    };
-
     if (m.has_move_abs) move_abs(m.x, m.y);
-    if (m.has_move_rel && (m.dx != 0 || m.dy != 0)) {
-        INPUT in{};
-        in.type = INPUT_MOUSE;
-        in.mi.dx = m.dx;
-        in.mi.dy = m.dy;
-        in.mi.dwFlags = MOUSEEVENTF_MOVE;
-        SendInput(1, &in, sizeof(INPUT));
-    }
     if (!m.drag_button.empty()) {
         if (!m.has_move_abs) move_abs(m.x, m.y);
-        button_event(m.drag_button, true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        move_abs(m.drag_x, m.drag_y);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        button_event(m.drag_button, false);
+        send_mouse_button_event(m.drag_button, true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        const int dur_ms = std::clamp(m.smooth_ms > 0 ? m.smooth_ms : mouse_calib_.drag_step_ms, 24, 800);
+        const int steps = std::clamp(dur_ms / 4, 6, 120);
+        for (int i = 1; i <= steps; ++i) {
+            if (!armed_.load()) break;
+            const double t = (double)i / (double)steps;
+            move_abs(m.x + (m.drag_x - m.x) * t, m.y + (m.drag_y - m.y) * t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        send_mouse_button_event(m.drag_button, false);
     } else if (!m.click.empty()) {
         if (m.click == "double_left") {
             for (int i = 0; i < 2; ++i) {
-                button_event("left", true);
-                button_event("left", false);
+                send_mouse_button_event("left", true);
+                send_mouse_button_event("left", false);
                 if (i == 0) std::this_thread::sleep_for(std::chrono::milliseconds(30));
             }
         } else {
-            button_event(m.click, true);
+            send_mouse_button_event(m.click, true);
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
-            button_event(m.click, false);
+            send_mouse_button_event(m.click, false);
         }
     }
     if (m.scroll_y != 0) {
@@ -486,6 +550,17 @@ void InputController::release_all_locked() {
     for (const auto& k : held_physical_) send_key_event(k, false);
     held_physical_.clear();
     held_desired_.clear();
+    for (const auto& b : held_mouse_physical_) send_mouse_button_event(b, false);
+    held_mouse_physical_.clear();
+    held_mouse_desired_.clear();
+    rel_rem_x_ = 0.0;
+    rel_rem_y_ = 0.0;
+    rel_frac_x_ = 0.0;
+    rel_frac_y_ = 0.0;
+    cur_yaw_rate_ = 0.0f;
+    cur_pitch_rate_ = 0.0f;
+    rate_accum_x_ = 0.0;
+    rate_accum_y_ = 0.0;
     active_taps_.clear();
     step_queue_.clear();
     step_queue_idx_ = 0;
@@ -509,6 +584,10 @@ bool InputController::is_active_move_intent() const {
             return true;
         }
     }
+    if (std::abs(cur_yaw_rate_) > 0.05f || std::abs(cur_pitch_rate_) > 0.05f ||
+        std::abs(rel_rem_x_) > 1.0 || std::abs(rel_rem_y_) > 1.0) {
+        return true;
+    }
     if (cur_gamepad_.active && (std::abs(cur_gamepad_.lx) > 0.25f || std::abs(cur_gamepad_.ly) > 0.25f)) {
         return true;
     }
@@ -523,18 +602,30 @@ size_t InputController::queued_steps() const {
 
 std::string InputController::describe_held_state() const {
     std::lock_guard<std::mutex> lk(mu_);
-    if (held_desired_.empty()) return "IDLE";
     std::string out;
-    for (const auto& k : held_desired_) {
+    auto add_tok = [&](const std::string& tok) {
         if (!out.empty()) out += "+";
-        if (k == "left") out += "L";
-        else if (k == "right") out += "R";
-        else if (k == "up") out += "U";
-        else if (k == "down") out += "DN";
-        else if (k == "z") out += "JUMP";
-        else out += k;
+        out += tok;
+    };
+    for (const auto& k : held_desired_) {
+        if (k == "left") add_tok("L");
+        else if (k == "right") add_tok("R");
+        else if (k == "up") add_tok("U");
+        else if (k == "down") add_tok("DN");
+        else if (k == "z") add_tok("JUMP");
+        else add_tok(k);
     }
-    return out;
+    for (const auto& b : held_mouse_desired_) {
+        if (b == "left") add_tok("LMB");
+        else if (b == "right") add_tok("RMB");
+        else if (b == "middle") add_tok("MMB");
+        else add_tok("MB:" + b);
+    }
+    if (cur_yaw_rate_ > 0.05f) add_tok("YAW+");
+    else if (cur_yaw_rate_ < -0.05f) add_tok("YAW-");
+    if (cur_pitch_rate_ > 0.05f) add_tok("PITCH+");
+    else if (cur_pitch_rate_ < -0.05f) add_tok("PITCH-");
+    return out.empty() ? "IDLE" : out;
 }
 
 void InputController::start_step_locked(const ActionStep& step,
@@ -591,6 +682,60 @@ void InputController::start_step_locked(const ActionStep& step,
     }
     apply_keyboard_state_locked(union_keys);
 
+    // 1. Continuous mouse button latch (left/right/middle)
+    held_mouse_desired_.clear();
+    if (step.mouse.has_hold_buttons) {
+        for (const auto& raw_b : step.mouse.hold_buttons) {
+            const std::string b = to_lower_ascii(raw_b);
+            if (b == "left" || b == "l") held_mouse_desired_.insert("left");
+            else if (b == "right" || b == "r") held_mouse_desired_.insert("right");
+            else if (b == "middle" || b == "m") held_mouse_desired_.insert("middle");
+            else if (b == "x1" || b == "x2") held_mouse_desired_.insert(b);
+        }
+    }
+    if (held_mouse_desired_ != held_mouse_physical_) {
+        apply_mouse_buttons_locked(held_mouse_desired_);
+    }
+
+    // 2. Smooth micro-stepped relative aim ramp (raw dx/dy and/or calibrated normalized rx/ry)
+    double target_dx = 0.0;
+    double target_dy = 0.0;
+    if (step.mouse.has_move_rel) {
+        target_dx += (double)step.mouse.dx;
+        target_dy += (double)step.mouse.dy;
+    }
+    if (step.mouse.has_aim_norm) {
+        target_dx += std::clamp(step.mouse.rx, -1.0, 1.0) * mouse_calib_.counts_per_screen_x;
+        target_dy += std::clamp(step.mouse.ry, -1.0, 1.0) * mouse_calib_.counts_per_screen_y;
+    }
+    if (std::abs(target_dx) >= 0.5 || std::abs(target_dy) >= 0.5) {
+        rel_rem_x_ = target_dx;
+        rel_rem_y_ = target_dy;
+        rel_frac_x_ = 0.0;
+        rel_frac_y_ = 0.0;
+        const int smooth_ms = std::clamp(
+            step.mouse.smooth_ms > 0 ? step.mouse.smooth_ms : mouse_calib_.smooth_step_ms, 8, 500);
+        rel_deadline_ = now + std::chrono::milliseconds(smooth_ms);
+    } else {
+        rel_rem_x_ = 0.0;
+        rel_rem_y_ = 0.0;
+        rel_frac_x_ = 0.0;
+        rel_frac_y_ = 0.0;
+    }
+
+    // 3. Continuous angular-velocity look latch (OVON / MC / CS scanning)
+    if (step.mouse.has_look_rate) {
+        cur_yaw_rate_ = std::clamp(step.mouse.yaw_rate, -1.0f, 1.0f);
+        cur_pitch_rate_ = std::clamp(step.mouse.pitch_rate, -1.0f, 1.0f);
+        if (std::abs(cur_yaw_rate_) < 0.01f) { cur_yaw_rate_ = 0.0f; rate_accum_x_ = 0.0; }
+        if (std::abs(cur_pitch_rate_) < 0.01f) { cur_pitch_rate_ = 0.0f; rate_accum_y_ = 0.0; }
+    } else {
+        cur_yaw_rate_ = 0.0f;
+        cur_pitch_rate_ = 0.0f;
+        rate_accum_x_ = 0.0;
+        rate_accum_y_ = 0.0;
+    }
+
     if (step.gamepad.active || cur_gamepad_.active) {
         cur_gamepad_ = step.gamepad;
         apply_gamepad_state(cur_gamepad_);
@@ -598,7 +743,7 @@ void InputController::start_step_locked(const ActionStep& step,
 
     out_type_text = step.type_text;
     out_mouse = step.mouse;
-    out_has_mouse = (step.mouse.has_move_abs || step.mouse.has_move_rel || !step.mouse.click.empty() ||
+    out_has_mouse = (step.mouse.has_move_abs || !step.mouse.click.empty() ||
                      !step.mouse.drag_button.empty() || step.mouse.scroll_y != 0 || step.mouse.scroll_x != 0);
 }
 
@@ -694,10 +839,14 @@ void InputController::apply(const ActionCommand& cmd) {
         step_queue_ = std::move(steps);
         step_queue_idx_ = 0;
         start_step_locked(step_queue_[0], now, chords, type_text, mouse, has_mouse);
+        last_worker_tick_ = now;
         step_deadline_ = now + std::chrono::milliseconds(step_queue_[0].duration_ms);
         lease_deadline_ = now + std::chrono::milliseconds(total_ms);
+        const bool mouse_active = !held_mouse_desired_.empty() ||
+                                  std::abs(rel_rem_x_) >= 0.5 || std::abs(rel_rem_y_) >= 0.5 ||
+                                  std::abs(cur_yaw_rate_) >= 0.01f || std::abs(cur_pitch_rate_) >= 0.01f;
         has_active_lease_ = !held_desired_.empty() || !active_taps_.empty() || cur_gamepad_.active ||
-                            (step_queue_.size() > 1);
+                            mouse_active || (step_queue_.size() > 1);
     }
 
     execute_immediate_actions(chords, std::clamp(step0_tap_ms, 20, 400), type_text, mouse, has_mouse);
@@ -721,16 +870,22 @@ void InputController::worker_loop() {
         }
         prev_f12_down_ = f12;
 
-        // 2. Focus guard + lease watchdog + MPC step advancement + tap start/expiry
+        // 2. Focus guard + lease watchdog + MPC step advancement + tap expiry + smooth mouse micro-steps
         const auto now = std::chrono::steady_clock::now();
         std::vector<std::string> next_chords;
         std::string next_type;
         MouseAction next_mouse;
         bool next_has_mouse = false;
         int next_tap_ms = 65;
+        int emit_dx = 0;
+        int emit_dy = 0;
 
         {
             std::lock_guard<std::mutex> lk(mu_);
+            const double dt_sec = std::clamp(
+                std::chrono::duration<double>(now - last_worker_tick_).count(), 0.001, 0.05);
+            last_worker_tick_ = now;
+
             if (has_active_lease_) {
                 if (!armed_.load() || (!cfg_.dry_run && !foreground_matches_guard()) || now >= lease_deadline_) {
                     release_all_locked();
@@ -758,12 +913,67 @@ void InputController::worker_loop() {
                     if (union_keys != held_physical_) {
                         apply_keyboard_state_locked(union_keys);
                     }
+                    if (held_mouse_desired_ != held_mouse_physical_) {
+                        apply_mouse_buttons_locked(held_mouse_desired_);
+                    }
+
+                    // Smooth micro-stepped relative aim interpolation
+                    if (std::abs(rel_rem_x_) >= 0.5 || std::abs(rel_rem_y_) >= 0.5) {
+                        const double rem_sec = std::chrono::duration<double>(rel_deadline_ - now).count();
+                        if (rem_sec <= 0.002) {
+                            rel_frac_x_ += rel_rem_x_;
+                            rel_frac_y_ += rel_rem_y_;
+                            rel_rem_x_ = 0.0;
+                            rel_rem_y_ = 0.0;
+                        } else {
+                            const double frac = std::clamp(dt_sec / rem_sec, 0.0, 1.0);
+                            const double sx = rel_rem_x_ * frac;
+                            const double sy = rel_rem_y_ * frac;
+                            rel_rem_x_ -= sx;
+                            rel_rem_y_ -= sy;
+                            rel_frac_x_ += sx;
+                            rel_frac_y_ += sy;
+                        }
+                        int ix = (int)std::trunc(rel_frac_x_);
+                        int iy = (int)std::trunc(rel_frac_y_);
+                        rel_frac_x_ -= ix;
+                        rel_frac_y_ -= iy;
+                        if (rel_rem_x_ == 0.0 && std::abs(rel_frac_x_) >= 0.5) {
+                            ix += (int)std::lround(rel_frac_x_);
+                            rel_frac_x_ = 0.0;
+                        }
+                        if (rel_rem_y_ == 0.0 && std::abs(rel_frac_y_) >= 0.5) {
+                            iy += (int)std::lround(rel_frac_y_);
+                            rel_frac_y_ = 0.0;
+                        }
+                        emit_dx += ix;
+                        emit_dy += iy;
+                    }
+
+                    // Continuous angular-velocity scanning (yaw_rate / pitch_rate)
+                    if (std::abs(cur_yaw_rate_) >= 0.01f || std::abs(cur_pitch_rate_) >= 0.01f) {
+                        rate_accum_x_ += (double)cur_yaw_rate_ * mouse_calib_.yaw_counts_per_sec * dt_sec;
+                        rate_accum_y_ += (double)cur_pitch_rate_ * mouse_calib_.pitch_counts_per_sec * dt_sec;
+                        const int rx = (int)std::trunc(rate_accum_x_);
+                        const int ry = (int)std::trunc(rate_accum_y_);
+                        rate_accum_x_ -= rx;
+                        rate_accum_y_ -= ry;
+                        emit_dx += rx;
+                        emit_dy += ry;
+                    }
+
+                    const bool mouse_active = !held_mouse_desired_.empty() ||
+                                              std::abs(rel_rem_x_) >= 0.5 || std::abs(rel_rem_y_) >= 0.5 ||
+                                              std::abs(cur_yaw_rate_) >= 0.01f || std::abs(cur_pitch_rate_) >= 0.01f;
                     has_active_lease_ = !held_desired_.empty() || !active_taps_.empty() || cur_gamepad_.active ||
-                                        (step_queue_idx_ + 1 < step_queue_.size());
+                                        mouse_active || (step_queue_idx_ + 1 < step_queue_.size());
                 }
             }
         }
 
+        if (emit_dx != 0 || emit_dy != 0) {
+            send_mouse_rel_raw(emit_dx, emit_dy);
+        }
         if (!next_chords.empty() || !next_type.empty() || next_has_mouse) {
             execute_immediate_actions(next_chords, std::clamp(next_tap_ms, 20, 400), next_type, next_mouse, next_has_mouse);
         }
@@ -772,6 +982,20 @@ void InputController::worker_loop() {
 }
 
 namespace {
+
+void parse_mouse_hold_shorthand(const std::string& raw_mb, MouseAction& m) {
+    const std::string mb = to_lower_ascii(raw_mb);
+    m.has_hold_buttons = true;
+    m.hold_buttons.clear();
+    if (mb == "l" || mb == "left") m.hold_buttons.push_back("left");
+    else if (mb == "r" || mb == "right") m.hold_buttons.push_back("right");
+    else if (mb == "m" || mb == "middle") m.hold_buttons.push_back("middle");
+    else if (mb == "lr" || mb == "both") {
+        m.hold_buttons.push_back("left");
+        m.hold_buttons.push_back("right");
+    }
+    // "n", "none", "" -> empty hold_buttons (explicitly release held mouse buttons)
+}
 
 ActionStep parse_step_object(std::string_view raw) {
     ActionStep s;
@@ -797,6 +1021,28 @@ ActionStep parse_step_object(std::string_view raw) {
             s.mouse.dx = (int)dx.value_or(0);
             s.mouse.dy = (int)dy.value_or(0);
         }
+        auto rx = json::get_double(*mraw, "rx");
+        auto ry = json::get_double(*mraw, "ry");
+        if (rx || ry) {
+            s.mouse.has_aim_norm = true;
+            s.mouse.rx = rx.value_or(0.0);
+            s.mouse.ry = ry.value_or(0.0);
+        }
+        if (auto sm = json::get_int(*mraw, "smooth_ms")) s.mouse.smooth_ms = (int)*sm;
+        auto yaw = json::get_double(*mraw, "yaw");
+        auto pitch = json::get_double(*mraw, "pitch");
+        if (yaw || pitch) {
+            s.mouse.has_look_rate = true;
+            s.mouse.yaw_rate = (float)yaw.value_or(0.0);
+            s.mouse.pitch_rate = (float)pitch.value_or(0.0);
+        }
+        if (auto mh = json::find_field_raw(*mraw, "hold")) {
+            s.mouse.has_hold_buttons = true;
+            s.mouse.hold_buttons = parse_json_string_array(*mh);
+        }
+        if (auto mb = json::get_string(*mraw, "mb")) {
+            parse_mouse_hold_shorthand(*mb, s.mouse);
+        }
         if (auto clk = json::get_string(*mraw, "click")) s.mouse.click = *clk;
         if (auto db = json::get_string(*mraw, "drag_button")) {
             s.mouse.drag_button = *db;
@@ -806,6 +1052,51 @@ ActionStep parse_step_object(std::string_view raw) {
         s.mouse.scroll_y = (int)json::get_int(*mraw, "scroll_y").value_or(0);
         s.mouse.scroll_x = (int)json::get_int(*mraw, "scroll_x").value_or(0);
     }
+
+    // Top-level compact mouse shorthands (minimal tokens for high-Hz MC / CS / OVON schemas)
+    if (!s.mouse.has_move_rel) {
+        auto dx = json::get_int(raw, "dx");
+        auto dy = json::get_int(raw, "dy");
+        if (dx || dy) {
+            s.mouse.has_move_rel = true;
+            s.mouse.dx = (int)dx.value_or(0);
+            s.mouse.dy = (int)dy.value_or(0);
+        }
+    }
+    if (!s.mouse.has_aim_norm) {
+        auto rx = json::get_double(raw, "rx");
+        auto ry = json::get_double(raw, "ry");
+        if (rx || ry) {
+            s.mouse.has_aim_norm = true;
+            s.mouse.rx = rx.value_or(0.0);
+            s.mouse.ry = ry.value_or(0.0);
+        }
+    }
+    if (s.mouse.smooth_ms == 0) {
+        if (auto sm = json::get_int(raw, "smooth_ms")) s.mouse.smooth_ms = (int)*sm;
+    }
+    if (!s.mouse.has_look_rate) {
+        auto yaw = json::get_double(raw, "yaw");
+        auto pitch = json::get_double(raw, "pitch");
+        if (yaw || pitch) {
+            s.mouse.has_look_rate = true;
+            s.mouse.yaw_rate = (float)yaw.value_or(0.0);
+            s.mouse.pitch_rate = (float)pitch.value_or(0.0);
+        }
+    }
+    if (!s.mouse.has_hold_buttons) {
+        if (auto mh = json::find_field_raw(raw, "mouse_hold")) {
+            s.mouse.has_hold_buttons = true;
+            s.mouse.hold_buttons = parse_json_string_array(*mh);
+        } else if (auto mb = json::get_string(raw, "mb")) {
+            parse_mouse_hold_shorthand(*mb, s.mouse);
+        }
+    }
+    if (s.mouse.click.empty()) {
+        if (auto clk = json::get_string(raw, "click")) s.mouse.click = *clk;
+    }
+    if (s.mouse.scroll_y == 0) s.mouse.scroll_y = (int)json::get_int(raw, "scroll_y").value_or(0);
+    if (s.mouse.scroll_x == 0) s.mouse.scroll_x = (int)json::get_int(raw, "scroll_x").value_or(0);
 
     if (auto graw = json::find_field_raw(raw, "gamepad")) {
         auto lx = json::get_double(*graw, "lx");
@@ -925,6 +1216,16 @@ std::string describe_step(const ActionStep& s) {
     if (!s.type_text.empty()) ss << " type=\"" << s.type_text << "\"";
     if (s.mouse.has_move_abs) ss << " mouse=(" << s.mouse.x << "," << s.mouse.y << ")";
     if (s.mouse.has_move_rel) ss << " mrel=(" << s.mouse.dx << "," << s.mouse.dy << ")";
+    if (s.mouse.has_aim_norm) ss << " aim=(" << s.mouse.rx << "," << s.mouse.ry << ")";
+    if (s.mouse.has_look_rate) ss << " look=(" << s.mouse.yaw_rate << "," << s.mouse.pitch_rate << ")";
+    if (s.mouse.has_hold_buttons && !s.mouse.hold_buttons.empty()) {
+        ss << " mhold=[";
+        for (size_t i = 0; i < s.mouse.hold_buttons.size(); ++i) ss << (i ? "," : "") << s.mouse.hold_buttons[i];
+        ss << "]";
+    }
+    if (!s.mouse.drag_button.empty()) {
+        ss << " drag(" << s.mouse.drag_button << "->" << s.mouse.drag_x << "," << s.mouse.drag_y << ")";
+    }
     if (!s.mouse.click.empty()) ss << " click=" << s.mouse.click;
     if (s.mouse.scroll_y != 0) ss << " scroll=" << s.mouse.scroll_y;
     if (s.gamepad.active) ss << " gp";
@@ -1006,6 +1307,16 @@ std::string InputController::describe_action(const ActionCommand& cmd) {
     if (!cmd.type_text.empty()) ss << "type=\"" << cmd.type_text << "\" ";
     if (cmd.mouse.has_move_abs) ss << "mouse=(" << cmd.mouse.x << "," << cmd.mouse.y << ") ";
     if (cmd.mouse.has_move_rel) ss << "mrel=(" << cmd.mouse.dx << "," << cmd.mouse.dy << ") ";
+    if (cmd.mouse.has_aim_norm) ss << "aim=(" << cmd.mouse.rx << "," << cmd.mouse.ry << ") ";
+    if (cmd.mouse.has_look_rate) ss << "look=(" << cmd.mouse.yaw_rate << "," << cmd.mouse.pitch_rate << ") ";
+    if (cmd.mouse.has_hold_buttons && !cmd.mouse.hold_buttons.empty()) {
+        ss << "mhold=[";
+        for (size_t i = 0; i < cmd.mouse.hold_buttons.size(); ++i) ss << (i ? "," : "") << cmd.mouse.hold_buttons[i];
+        ss << "] ";
+    }
+    if (!cmd.mouse.drag_button.empty()) {
+        ss << "drag(" << cmd.mouse.drag_button << "->" << cmd.mouse.drag_x << "," << cmd.mouse.drag_y << ") ";
+    }
     if (!cmd.mouse.click.empty()) ss << "click=" << cmd.mouse.click << " ";
     if (cmd.mouse.scroll_y != 0) ss << "scroll=" << cmd.mouse.scroll_y << " ";
     if (cmd.gamepad.active) {

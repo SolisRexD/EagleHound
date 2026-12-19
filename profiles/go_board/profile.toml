@@ -1,0 +1,40 @@
+# Control Profile: Go (Weiqi / 围棋) Board Reading & Stone Placement
+name = "go_board"
+mode = "control"
+description = "High-resolution 1280p Go board perception and normalized absolute-coordinate stone placement with optional effort=low tactical reading"
+manual_file = "manual.md"
+schema_file = "schema.json"
+focus_guard = ""
+default_lease_ms = 300
+
+[capture]
+window_title = ""
+monitor_index = 0
+fast_max_side = 896
+max_side = 1280
+detail_max_side = 1280
+jpeg_quality = 86
+capture_fps = 15
+ring_buffer_frames = 8
+pair_mode = false
+pair_min_delta_ms = 100
+pair_max_delta_ms = 250
+prefetch = false
+block_diff_threshold = 8.0
+min_changed_blocks = 1
+idle_heartbeat_ms = 2500
+
+[inference]
+max_new = 120
+effort = "low"
+compact_every = 20
+token_watermark = 22000
+compact_max_chars = 800
+temperature = 0.15
+top_p = 0.9
+penalty_repeat = 1.05
+penalty_present = 0.05
+penalty_last_n = 256
+
+[mouse]
+drag_step_ms = 120

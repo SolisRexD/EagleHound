@@ -21,15 +21,34 @@ struct CaptureBounds {
     int height = 1080;
 };
 
+// Sensitivity & smoothing calibration for FPS / 3D first-person games (Minecraft, CS2) and timeline drags.
+struct MouseCalib {
+    double counts_per_screen_x = 1200.0;  // raw mouse counts to turn across 1 full screen width (horizontal FOV)
+    double counts_per_screen_y = 675.0;   // raw mouse counts to pitch across 1 full screen height (vertical FOV)
+    double yaw_counts_per_sec = 900.0;    // continuous horizontal scan counts/sec at yaw = 1.0
+    double pitch_counts_per_sec = 550.0;  // continuous vertical scan counts/sec at pitch = 1.0
+    int smooth_step_ms = 24;              // micro-step interpolation duration for relative aim flicks
+    int drag_step_ms = 120;               // smooth interpolation duration for absolute drags
+};
+
 struct MouseAction {
     bool has_move_abs = false;
     double x = 0.5;   // [0.0, 1.0] normalized within CaptureBounds
     double y = 0.5;
     bool has_move_rel = false;
-    int dx = 0;
+    int dx = 0;       // raw relative counts (smoothly micro-stepped in worker_loop)
     int dy = 0;
+    bool has_aim_norm = false;
+    double rx = 0.0;  // normalized screen-width offset [-0.5, 0.5] -> scaled by MouseCalib::counts_per_screen_x
+    double ry = 0.0;  // normalized screen-height offset [-0.5, 0.5] -> scaled by MouseCalib::counts_per_screen_y
+    int smooth_ms = 0;  // 0 = use MouseCalib::smooth_step_ms
+    bool has_look_rate = false;
+    float yaw_rate = 0.0f;    // [-1.0, 1.0] continuous horizontal look velocity (OVON/MC/CS scan)
+    float pitch_rate = 0.0f;  // [-1.0, 1.0] continuous vertical look velocity
+    bool has_hold_buttons = false;
+    std::vector<std::string> hold_buttons;  // "left", "right", "middle" kept held continuously via 1ms latch
     std::string click;         // "", "left", "right", "middle", "double_left", "x1", "x2"
-    std::string drag_button;   // optional drag from (x,y) to (drag_x, drag_y)
+    std::string drag_button;   // optional smooth drag from (x,y) to (drag_x, drag_y)
     double drag_x = 0.5;
     double drag_y = 0.5;
     int scroll_y = 0;          // positive = scroll up, negative = scroll down (in notches)
@@ -109,12 +128,15 @@ public:
               const std::map<std::string, std::string>& logical_keymap,
               const CaptureBounds& bounds,
               std::string& status_msg,
-              const std::map<std::string, MacroDef>& macros = {});
+              const std::map<std::string, MacroDef>& macros = {},
+              const MouseCalib& mouse_calib = {});
     void shutdown();
 
     void update_bounds(const CaptureBounds& bounds);
     void apply(const ActionCommand& cmd);
     void release_all();
+    // Utility: sends a smooth calibrated relative sweep (for quick 1-second MC/CS sensitivity calibration).
+    void calibrate_sweep(int total_dx, int total_dy, int duration_ms = 120);
 
     bool is_dry_run() const { return cfg_.dry_run; }
     bool is_armed() const { return armed_.load(); }
@@ -147,6 +169,9 @@ private:
                                    const std::string& type_text,
                                    const MouseAction& mouse, bool has_mouse);
     void apply_keyboard_state_locked(const std::set<std::string>& desired_keys);
+    void apply_mouse_buttons_locked(const std::set<std::string>& desired_buttons);
+    void send_mouse_button_event(const std::string& btn, bool down);
+    void send_mouse_rel_raw(int dx, int dy);
     void send_key_event(const std::string& phys_key, bool down);
     void send_chord(const std::string& chord, int tap_ms);
     void send_unicode_text(const std::string& utf8_text);
@@ -160,6 +185,7 @@ private:
     InputSafetyConfig cfg_;
     std::map<std::string, std::string> keymap_;
     std::map<std::string, MacroDef> macros_;
+    MouseCalib mouse_calib_;
     CaptureBounds bounds_;
 
     std::atomic<bool> running_{false};
@@ -170,6 +196,19 @@ private:
     mutable std::mutex mu_;
     std::set<std::string> held_desired_;
     std::set<std::string> held_physical_;
+    std::set<std::string> held_mouse_desired_;
+    std::set<std::string> held_mouse_physical_;
+    // Smooth micro-stepped relative aim ramp & continuous angular velocity state (driven by worker_loop)
+    double rel_rem_x_ = 0.0;
+    double rel_rem_y_ = 0.0;
+    double rel_frac_x_ = 0.0;
+    double rel_frac_y_ = 0.0;
+    std::chrono::steady_clock::time_point rel_deadline_;
+    float cur_yaw_rate_ = 0.0f;
+    float cur_pitch_rate_ = 0.0f;
+    double rate_accum_x_ = 0.0;
+    double rate_accum_y_ = 0.0;
+    std::chrono::steady_clock::time_point last_worker_tick_;
     std::vector<TapEntry> active_taps_;
     std::vector<ActionStep> step_queue_;
     size_t step_queue_idx_ = 0;

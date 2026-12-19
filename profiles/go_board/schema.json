@@ -1,0 +1,22 @@
+{
+  "kind": "json_schema",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "summary": { "type": "string" },
+      "mouse": {
+        "type": "object",
+        "properties": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "click": { "type": "string", "enum": ["", "left"] }
+        },
+        "required": ["x", "y", "click"],
+        "additionalProperties": false
+      },
+      "view": { "type": "string", "enum": ["normal", "detail"] }
+    },
+    "required": ["summary", "mouse", "view"],
+    "additionalProperties": false
+  }
+}

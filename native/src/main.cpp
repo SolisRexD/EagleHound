@@ -85,6 +85,7 @@ struct CliArgs {
     std::string brain_key_override;
     std::string brain_model_override;
     int synthetic_turns = 0;
+    int calibrate_mouse_dx = 0;
 };
 
 std::string get_env_str(const char* name) {
@@ -117,6 +118,7 @@ void print_usage() {
         << "  --brain-key <key>         External Brain API key (or env EAGLEHOUND_BRAIN_KEY)\n"
         << "  --brain-model <name>      External Brain model name (or env EAGLEHOUND_BRAIN_MODEL)\n"
         << "  --no-gamepad              Disable ViGEmBus virtual Xbox 360 gamepad attachment\n"
+        << "  --calibrate-mouse <dx>    Wait 3s then send smooth relative mouse sweep of <dx> counts to calibrate FPS/MC sensitivity\n"
         << "  --synthetic <N>           Send N synthetic motion pairs and exit (for E2E testing)\n"
         << "  --run-dir <path>          Custom transcript output directory\n";
 }
@@ -147,6 +149,7 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (arg == "--brain-key") a.brain_key_override = next();
         else if (arg == "--brain-model") a.brain_model_override = next();
         else if (arg == "--synthetic") a.synthetic_turns = std::atoi(next().c_str());
+        else if (arg == "--calibrate-mouse") a.calibrate_mouse_dx = std::atoi(next().c_str());
         else if (arg == "--run-dir") a.run_dir = next();
     }
     return true;
@@ -242,6 +245,31 @@ int main(int argc, char** argv) {
     CliArgs args;
     if (!parse_args(argc, argv, args)) return 0;
 
+    if (args.calibrate_mouse_dx != 0) {
+        eh::InputController calib_ctrl;
+        eh::InputSafetyConfig scfg;
+        scfg.dry_run = false;
+        scfg.enable_gamepad = false;
+        std::string istatus;
+        calib_ctrl.init(scfg, {}, {0, 0, 1920, 1080}, istatus);
+        std::cout << "[CALIB] Smooth 500Hz relative mouse sweep: dx=" << args.calibrate_mouse_dx
+                  << " counts over 120ms.\n"
+                  << "[CALIB] Click into your 3D game window (Minecraft / CS2 -insecure offline) now...\n";
+        for (int sec = 3; sec >= 1 && !g_stop.load(); --sec) {
+            std::cout << "[CALIB] Firing in " << sec << "...\n" << std::flush;
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        if (!g_stop.load()) {
+            calib_ctrl.calibrate_sweep(args.calibrate_mouse_dx, 0, 120);
+            std::cout << "[CALIB] Sweep sent (dx=" << args.calibrate_mouse_dx << ").\n"
+                      << "[CALIB] Formula: if crosshair moved fraction f of screen width (e.g. f=0.5 for half-screen),\n"
+                      << "[CALIB] set [mouse] counts_per_screen_x = " << args.calibrate_mouse_dx
+                      << " / f in profile.toml (and counts_per_screen_y = counts_per_screen_x * 9 / 16).\n";
+        }
+        calib_ctrl.shutdown();
+        return 0;
+    }
+
     eh::Profile profile;
     std::string err;
     if (!eh::load_profile(args.profile_path, profile, err)) {
@@ -290,9 +318,14 @@ int main(int argc, char** argv) {
         scfg.dry_run = !args.live_input;
         scfg.enable_gamepad = !args.no_gamepad;
         scfg.focus_guard = profile.focus_guard;
+        scfg.default_lease_ms = profile.default_lease_ms;
         std::string istatus;
-        input_ctrl.init(scfg, profile.keymap, {0, 0, 1920, 1080}, istatus, profile.macros);
-        std::cout << "[INPUT] " << istatus << " | F12=Emergency Kill Switch\n";
+        input_ctrl.init(scfg, profile.keymap, {0, 0, 1920, 1080}, istatus, profile.macros, profile.mouse);
+        std::cout << "[INPUT] " << istatus
+                  << " | mouse_calib=" << (int)profile.mouse.counts_per_screen_x << "x" << (int)profile.mouse.counts_per_screen_y
+                  << " scan=" << (int)profile.mouse.yaw_counts_per_sec << "/" << (int)profile.mouse.pitch_counts_per_sec
+                  << " smooth=" << profile.mouse.smooth_step_ms << "ms"
+                  << " | F12=Emergency Kill Switch\n";
     }
 
     eh::AsyncBrain brain;

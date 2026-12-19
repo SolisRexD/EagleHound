@@ -1,0 +1,45 @@
+# Control & Watch Profile: Bilibili Live Video Watching, Commentary & Timeline Scrubbing
+name = "bilibili_watch"
+mode = "control"
+description = "Real-time Bilibili video watching with live commentary, keyboard playback control, smooth progress-bar dragging, and instant user interruption"
+manual_file = "manual.md"
+schema_file = "schema.json"
+focus_guard = ""
+default_lease_ms = 400
+
+[capture]
+window_title = ""
+monitor_index = 0
+fast_max_side = 672
+max_side = 896
+detail_max_side = 1280
+jpeg_quality = 80
+capture_fps = 30
+ring_buffer_frames = 12
+pair_mode = true
+pair_min_delta_ms = 80
+pair_max_delta_ms = 220
+prefetch = true
+block_diff_threshold = 8.0
+min_changed_blocks = 2
+idle_heartbeat_ms = 1500
+
+[inference]
+max_new = 96
+effort = "off"
+compact_every = 24
+token_watermark = 22000
+compact_max_chars = 800
+temperature = 0.2
+top_p = 0.9
+penalty_repeat = 1.06
+penalty_present = 0.10
+penalty_last_n = 256
+
+[mouse]
+counts_per_screen_x = 1200
+counts_per_screen_y = 675
+yaw_counts_per_sec = 900
+pitch_counts_per_sec = 550
+smooth_step_ms = 24
+drag_step_ms = 160
