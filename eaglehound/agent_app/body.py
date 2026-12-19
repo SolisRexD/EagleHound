@@ -14,6 +14,9 @@ class Observation:
     image: bytes | None = None
     description: str = ""
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    rgb: bytes | None = None
+    width: int = 0
+    height: int = 0
 
 
 @dataclass(frozen=True, slots=True)

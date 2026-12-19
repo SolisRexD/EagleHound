@@ -1,6 +1,7 @@
 ﻿"""A small streaming-capable agent runtime and offline desktop demo."""
 
 from .adapters import APIRequest, APIResponse, StandardAPIAdapter
+from .basalt_flow import BasaltFlowSession
 from .body import Body, FakeBody, Observation, ToolDefinition, ToolResult
 from .game_body import (
     DEFAULT_DESKTOP_KEYS,
@@ -22,6 +23,7 @@ from .inference import (
     ToolCallRequest,
     TurnFinished,
 )
+from .observer import ObserverBody, PngSequenceCapturer, VideoCapturer
 from .runtime import Agent, AgentEvent
 from .websocket import WebSocketInferenceSession
 
@@ -32,6 +34,7 @@ __all__ = [
     "APIResponse",
     "Agent",
     "AgentEvent",
+    "BasaltFlowSession",
     "Body",
     "FakeBody",
     "GameBody",
@@ -42,6 +45,8 @@ __all__ = [
     "InputDriver",
     "KeyMap",
     "Observation",
+    "ObserverBody",
+    "PngSequenceCapturer",
     "ScreenCapturer",
     "SessionError",
     "StandardAPIAdapter",
@@ -50,6 +55,7 @@ __all__ = [
     "ToolDefinition",
     "ToolResult",
     "TurnFinished",
+    "VideoCapturer",
     "WebSocketInferenceSession",
     "WindowsInputDriver",
     "WindowsScreenCapturer",

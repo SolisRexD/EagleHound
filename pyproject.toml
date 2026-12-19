@@ -14,6 +14,7 @@ dev = ["pytest>=8", "ruff>=0.11"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = ["simulation: requires the mujoco extra and working OpenGL"]
 
 [tool.ruff]

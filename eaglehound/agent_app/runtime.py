@@ -38,10 +38,13 @@ class Agent:
         session: InferenceSession,
         body: Body,
         on_event: EventHandler | None = None,
+        *,
+        commit_on_observation: bool = False,
     ):
         self.session = session
         self.body = body
         self.on_event = on_event
+        self.commit_on_observation = commit_on_observation
         self._event_task: asyncio.Task[None] | None = None
         self._tool_tasks: set[asyncio.Task[None]] = set()
         self._generation = 0
@@ -60,6 +63,8 @@ class Agent:
         if observation is None:
             observation = await self.body.observe()
         await self.session.push_observation(observation)
+        if self.commit_on_observation:
+            await self.session.commit_observation()
         self._emit(
             "observation",
             observation.description or f"frame {observation.frame_id}",
