@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 from eaglehound.agent_app.basalt_flow import BasaltFlowSession, png_to_rgb
 from eaglehound.agent_app.body import Observation
 from eaglehound.agent_app.game_body import _encode_png
-from eaglehound.agent_app.inference import TextDelta, TurnFinished
+from eaglehound.agent_app.inference import SessionError, TextDelta, TurnFinished
 from eaglehound.agent_app.observer import ObserverBody
 from eaglehound.agent_app.runtime import Agent
 
@@ -559,3 +559,37 @@ def test_agent_commit_on_observation_drives_flow():
     assert [m for k, m in received if k == "binary"] == [b"\x01\x02\x03\x04\x05\x06"]
     assert any(event.kind == "text" and event.message == "watched" for event in agent_events)
     assert any(event.kind == "turn_finished" for event in agent_events)
+
+
+def test_connection_drop_surfaces_error_instead_of_dying_silently():
+    class DroppingWS:
+        def __init__(self):
+            self.sent = []
+            self._yielded = False
+
+        async def send(self, data):
+            self.sent.append(data)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._yielded:
+                self._yielded = True
+                return json.dumps({"type": "ready", "root_len": 10})
+            raise ConnectionResetError("simulated drop")
+
+        async def close(self):
+            pass
+
+    async def scenario():
+        ws = DroppingWS()
+        session = BasaltFlowSession("", websocket=ws)
+        await session.start("observe", [])
+        stream = session.events()
+        event = await asyncio.wait_for(anext(stream), 2)
+        assert isinstance(event, SessionError)
+        assert "connection lost" in event.message
+        await session.close()
+
+    asyncio.run(scenario())

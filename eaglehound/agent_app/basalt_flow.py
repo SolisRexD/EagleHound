@@ -78,6 +78,8 @@ class BasaltFlowSession:
         self._recent_text = ""
         self._last_frame_sha = ""
         self._tool_call_count = 0
+        self._system_text = OBSERVER_INSTRUCTIONS
+        self._tools_payload: list = []
 
     async def start(self, task: str, tools: Sequence[ToolDefinition]) -> None:
         if self._started:
@@ -94,18 +96,20 @@ class BasaltFlowSession:
                 self.url, additional_headers=headers, open_timeout=self.connect_timeout
             )
         self._started = True
-        self._reader_task = asyncio.create_task(self._read_loop(), name="eaglehound-basalt-reader")
         system = OBSERVER_INSTRUCTIONS
         if task.strip():
             system += f"\nCurrent task: {task.strip()}"
+        self._system_text = system
+        self._tools_payload = [
+            {"name": tool.name, "description": tool.description, "parameters": dict(tool.parameters)}
+            for tool in tools
+        ]
+        self._reader_task = asyncio.create_task(self._read_loop(), name="eaglehound-basalt-reader")
         await self._send(
             {
                 "type": "start",
                 "system": system,
-                "tools": [
-                    {"name": tool.name, "description": tool.description, "parameters": dict(tool.parameters)}
-                    for tool in tools
-                ],
+                "tools": self._tools_payload,
                 "grammar": self.grammar,
                 "effort": "off",
                 "max_new": self.max_new,
@@ -228,9 +232,48 @@ class BasaltFlowSession:
                 await self._handle_message(raw)
         except asyncio.CancelledError:
             raise
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            if not self._closed:
-                await self._events.put(SessionError(str(exc), self._active_turn_id))
+        except Exception as exc:  # noqa: BLE001 - any reader failure must surface and reconnect, never die silently
+            if self._closed:
+                return
+            await self._events.put(SessionError(f"basalt flow connection lost: {exc}", self._active_turn_id))
+            self._turn_in_flight = False
+            self._active_turn_id = None
+            await self._reconnect()
+
+    async def _reconnect(self) -> None:
+        """Re-open the session after a drop: the engine side already tore it down, so start fresh."""
+        if not self.url:
+            return
+        import websockets
+        for attempt in range(30):
+            if self._closed:
+                return
+            await asyncio.sleep(min(2.0 + attempt, 10.0))
+            try:
+                headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+                self._websocket = await websockets.connect(
+                    self.url, additional_headers=headers, open_timeout=self.connect_timeout
+                )
+                self._reader_task = asyncio.create_task(self._read_loop(), name="eaglehound-basalt-reader")
+                await self._send({
+                    "type": "start",
+                    "system": self._system_text,
+                    "tools": self._tools_payload,
+                    "grammar": self.grammar,
+                    "effort": "off",
+                    "max_new": self.max_new,
+                })
+                await asyncio.wait_for(self._ready.wait(), self.connect_timeout)
+                self._ready.clear()
+                self._turn_in_flight = False
+                self._aborted_finishes = 0
+                self._pending_obs = None
+                await self._events.put(SessionError("basalt flow reconnected", None))
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001, S112 - retry loop: transient connect/start failures are expected
+                continue
 
     async def _handle_message(self, raw: str | bytes) -> None:
         try:
@@ -300,6 +343,8 @@ class BasaltFlowSession:
             return
         if event_type == "error":
             message = payload.get("message", "basalt flow inference error")
+            self._turn_in_flight = False
+            self._active_turn_id = None
             await self._events.put(SessionError(str(message), self._active_turn_id))
 
     def _ensure_started(self) -> None:
