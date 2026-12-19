@@ -1,0 +1,29 @@
+# Generic Profile Configuration: General Desktop / Application Observation
+name = "desktop_general"
+description = "General-purpose desktop GUI, browser, and coding environment observer"
+manual_file = "manual.md"
+
+[capture]
+window_title = ""
+monitor_index = 0
+max_side = 672
+jpeg_quality = 85
+capture_fps = 30
+ring_buffer_frames = 12
+pair_mode = true
+pair_min_delta_ms = 80
+pair_max_delta_ms = 200
+block_diff_threshold = 10.0
+min_changed_blocks = 2
+idle_heartbeat_ms = 3000
+
+[inference]
+max_new = 144
+effort = "off"
+compact_every = 45
+token_watermark = 22000
+compact_max_chars = 800
+temperature = 0.2
+top_p = 0.9
+penalty_repeat = 1.08
+penalty_last_n = 256

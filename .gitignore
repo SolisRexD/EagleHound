@@ -8,3 +8,4 @@ __pycache__/
 runs/
 .agent-workbench/verification/
 .agent-workbench/STATE.local.md
+native/build/

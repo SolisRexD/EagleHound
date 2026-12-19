@@ -1,0 +1,173 @@
+#pragma once
+
+#include "json_util.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+namespace eh {
+
+inline std::vector<uint32_t> utf8_codepoints(std::string_view s) {
+    std::vector<uint32_t> out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        uint32_t cp = c;
+        size_t len = 1;
+        if ((c & 0x80) == 0) {
+            len = 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+            len = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F);
+            len = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((c & 0x07) << 18) | (((unsigned char)s[i + 1] & 0x3F) << 12) |
+                 (((unsigned char)s[i + 2] & 0x3F) << 6) | ((unsigned char)s[i + 3] & 0x3F);
+            len = 4;
+        }
+        out.push_back(cp);
+        i += len;
+    }
+    return out;
+}
+
+inline std::string utf8_truncate_chars(std::string_view s, size_t max_chars) {
+    size_t i = 0, chars = 0;
+    while (i < s.size() && chars < max_chars) {
+        unsigned char c = (unsigned char)s[i];
+        size_t len = (c & 0x80) == 0 ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+        if (i + len > s.size()) break;
+        i += len;
+        ++chars;
+    }
+    return std::string(s.substr(0, i));
+}
+
+inline double text_similarity(std::string_view a, std::string_view b) {
+    if (a.empty() || b.empty()) return 0.0;
+    if (a == b) return 1.0;
+    auto ca = utf8_codepoints(a);
+    auto cb = utf8_codepoints(b);
+    if (ca.size() < 2 || cb.size() < 2) return a == b ? 1.0 : 0.0;
+    std::unordered_set<uint64_t> sa, sb;
+    sa.reserve(ca.size());
+    sb.reserve(cb.size());
+    for (size_t i = 0; i + 1 < ca.size(); ++i) sa.insert(((uint64_t)ca[i] << 32) | ca[i + 1]);
+    for (size_t i = 0; i + 1 < cb.size(); ++i) sb.insert(((uint64_t)cb[i] << 32) | cb[i + 1]);
+    size_t inter = 0;
+    for (uint64_t k : sa)
+        if (sb.count(k)) ++inter;
+    const size_t uni = sa.size() + sb.size() - inter;
+    return uni ? (double)inter / (double)uni : 0.0;
+}
+
+struct ParsedReply {
+    std::string summary;
+    std::string key_event;
+    std::optional<bool> changed;
+};
+
+inline ParsedReply parse_observer_reply(std::string_view raw) {
+    ParsedReply r;
+    auto s = json::get_string(raw, "summary");
+    if (!s) {
+        r.summary = std::string(raw);
+        return r;
+    }
+    r.summary = *s;
+    if (auto ke = json::get_string(raw, "key_event")) {
+        if (*ke != "无" && *ke != "无变化" && *ke != "静止") r.key_event = *ke;
+    }
+    r.changed = json::get_bool(raw, "changed");
+    return r;
+}
+
+class RollingMemory {
+public:
+    explicit RollingMemory(size_t max_directives = 6, size_t max_milestones = 10)
+        : max_directives_(max_directives), max_milestones_(max_milestones) {}
+
+    void add_user_directive(std::string_view text) {
+        std::string cleaned(text);
+        if (cleaned.empty() || cleaned.rfind("[tool ", 0) == 0) return;
+        if (!directives_.empty() && directives_.back() == cleaned) return;
+        directives_.push_back(utf8_truncate_chars(cleaned, 160));
+        if (directives_.size() > max_directives_) {
+            directives_.erase(directives_.begin(), directives_.begin() + (directives_.size() - max_directives_));
+        }
+    }
+
+    void record_turn(const ParsedReply& rep) {
+        if (!rep.summary.empty()) last_summary_ = rep.summary;
+        std::string cand;
+        if (rep.changed != false && !rep.key_event.empty()) {
+            cand = utf8_truncate_chars(rep.key_event, 48);
+        } else if (rep.changed == true && !rep.summary.empty()) {
+            if (milestones_.empty() || text_similarity(milestones_.back(), rep.summary) < 0.45) {
+                cand = utf8_truncate_chars(rep.summary, 48);
+            }
+        }
+        if (!cand.empty()) {
+            if (milestones_.empty() || text_similarity(milestones_.back(), cand) < 0.70) {
+                milestones_.push_back(std::move(cand));
+                if (milestones_.size() > max_milestones_) {
+                    milestones_.erase(milestones_.begin(), milestones_.begin() + (milestones_.size() - max_milestones_));
+                }
+            }
+        }
+    }
+
+    std::string render(size_t max_chars = 800) const {
+        if (directives_.empty() && milestones_.empty()) {
+            return utf8_truncate_chars(last_summary_.empty() ? "stream summary" : last_summary_, max_chars);
+        }
+        auto build = [&](size_t skip_milestones, size_t state_cap) {
+            std::string out = "[历史记忆压缩]\n";
+            if (!directives_.empty()) {
+                out += "用户长期要求：";
+                for (size_t i = 0; i < directives_.size(); ++i) {
+                    if (i) out += "；";
+                    out += directives_[i];
+                }
+                out += "\n";
+            }
+            if (skip_milestones < milestones_.size()) {
+                out += "关键进展：";
+                for (size_t i = skip_milestones; i < milestones_.size(); ++i) {
+                    if (i > skip_milestones) out += " -> ";
+                    out += milestones_[i];
+                }
+                out += "\n";
+            }
+            if (!last_summary_.empty()) {
+                out += "当前状态：" + utf8_truncate_chars(last_summary_, state_cap) + "\n";
+            }
+            out += "请严格遵循上述用户长期要求并延续时间线观察新画面。";
+            return out;
+        };
+
+        std::string res = build(0, 200);
+        size_t skip = 0;
+        while (utf8_codepoints(res).size() > max_chars && skip < milestones_.size()) {
+            ++skip;
+            res = build(skip, 120);
+        }
+        return utf8_truncate_chars(res, max_chars);
+    }
+
+private:
+    size_t max_directives_;
+    size_t max_milestones_;
+    std::vector<std::string> directives_;
+    std::vector<std::string> milestones_;
+    std::string last_summary_;
+};
+
+}  // namespace eh
