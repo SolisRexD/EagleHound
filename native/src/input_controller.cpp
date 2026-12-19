@@ -785,6 +785,58 @@ ActionStep parse_step_object(std::string_view raw) {
     return s;
 }
 
+ActionStep parse_compact_step_string(std::string_view spec) {
+    ActionStep s;
+    auto trim_sv = [](std::string_view sv) {
+        size_t a = 0, b = sv.size();
+        while (a < b && std::isspace((unsigned char)sv[a])) ++a;
+        while (b > a && std::isspace((unsigned char)sv[b - 1])) --b;
+        return sv.substr(a, b - a);
+    };
+    spec = trim_sv(spec);
+    if (spec.empty()) return s;
+
+    std::string_view codes_part = spec;
+    const size_t colon = spec.rfind(':');
+    if (colon != std::string_view::npos) {
+        codes_part = trim_sv(spec.substr(0, colon));
+        std::string ms_str(trim_sv(spec.substr(colon + 1)));
+        const int parsed_ms = std::atoi(ms_str.c_str());
+        if (parsed_ms > 0) s.duration_ms = parsed_ms;
+    }
+
+    size_t start = 0;
+    while (start < codes_part.size()) {
+        const size_t plus = codes_part.find('+', start);
+        const std::string_view raw_tok = trim_sv(plus == std::string_view::npos
+                                                     ? codes_part.substr(start)
+                                                     : codes_part.substr(start, plus - start));
+        const std::string tok = to_lower_ascii(std::string(raw_tok));
+        if (tok == "l" || tok == "left") s.hold_keys.push_back("left");
+        else if (tok == "r" || tok == "right") s.hold_keys.push_back("right");
+        else if (tok == "u" || tok == "up") s.hold_keys.push_back("up");
+        else if (tok == "dn" || tok == "down") s.hold_keys.push_back("down");
+        else if (tok == "jh" || tok == "jump_high") s.tap_keys.push_back("jump_high");
+        else if (tok == "jl" || tok == "jump_low" || tok == "j" || tok == "jump") s.tap_keys.push_back("jump_low");
+        else if (tok == "a" || tok == "attack") s.tap_keys.push_back("attack");
+        else if (tok == "us" || tok == "up_slash") s.tap_keys.push_back("up_slash");
+        else if (tok == "pg" || tok == "pogo") s.tap_keys.push_back("pogo");
+        else if (tok == "d" || tok == "dash") s.tap_keys.push_back("dash");
+        else if (tok == "c" || tok == "cast") s.tap_keys.push_back("cast");
+        else if (tok == "dc" || tok == "down_cast") s.tap_keys.push_back("down_cast");
+        else if (tok == "uc" || tok == "up_cast") s.tap_keys.push_back("up_cast");
+        else if (tok == "hl" || tok == "heal") s.tap_keys.push_back("heal");
+        else if (tok == "i" || tok == "interact") s.tap_keys.push_back("interact");
+        else if (tok == "m" || tok == "map" || tok == "quick_map") s.tap_keys.push_back("quick_map");
+        else if (tok == "w" || tok == "wait" || tok == "noop") { /* explicit wait */ }
+        else if (!tok.empty()) s.tap_keys.push_back(tok);
+
+        if (plus == std::string_view::npos) break;
+        start = plus + 1;
+    }
+    return s;
+}
+
 std::vector<ActionStep> parse_seq_array(std::string_view raw_arr) {
     std::vector<ActionStep> out;
     size_t pos = 0;
@@ -794,6 +846,15 @@ std::vector<ActionStep> parse_seq_array(std::string_view raw_arr) {
     while (pos < raw_arr.size()) {
         while (pos < raw_arr.size() && (std::isspace((unsigned char)raw_arr[pos]) || raw_arr[pos] == ',')) ++pos;
         if (pos >= raw_arr.size() || raw_arr[pos] == ']') break;
+        if (raw_arr[pos] == '"') {
+            std::string item;
+            if (json::parse_json_string(raw_arr, pos, item)) {
+                if (!item.empty()) out.push_back(parse_compact_step_string(item));
+            } else {
+                break;
+            }
+            continue;
+        }
         const size_t start = pos;
         if (!json::skip_value(raw_arr, pos)) break;
         const std::string_view elem = raw_arr.substr(start, pos - start);

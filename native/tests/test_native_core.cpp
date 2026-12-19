@@ -152,10 +152,15 @@ int main() {
         ctrl.apply(keep_cmd);
         assert(ctrl.queued_steps() == 3);
 
-        // New urgent action preempts immediately (<1ms)
-        const auto urgent = eh::InputController::parse_action_json(R"({"seq":[{"hold":["left"],"tap":["pogo"],"ms":180}]})");
+        // New urgent action preempts immediately (<1ms) - test compact string command syntax too!
+        const auto urgent = eh::InputController::parse_action_json(R"({"seq":["A:90","L:200","R+JH:280","PG:110"],"v":"f"})");
+        assert(urgent.seq.size() == 4);
+        assert(urgent.seq[0].tap_keys.size() == 1 && urgent.seq[0].tap_keys[0] == "attack" && urgent.seq[0].duration_ms == 90);
+        assert(urgent.seq[1].hold_keys.size() == 1 && urgent.seq[1].hold_keys[0] == "left" && urgent.seq[1].duration_ms == 200);
+        assert(urgent.seq[2].hold_keys[0] == "right" && urgent.seq[2].tap_keys[0] == "jump_high" && urgent.seq[2].duration_ms == 280);
+        assert(urgent.seq[3].tap_keys[0] == "pogo" && urgent.seq[3].duration_ms == 110);
         ctrl.apply(urgent);
-        assert(ctrl.queued_steps() == 1);
+        assert(ctrl.queued_steps() == 4);
         ctrl.release_all();
         ctrl.shutdown();
     }

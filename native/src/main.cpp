@@ -286,7 +286,12 @@ int main(int argc, char** argv) {
     std::ostringstream start_ss;
     start_ss << "{\"type\":\"start\",\"system\":" << eh::json::quote(profile.system_manual)
              << ",\"tools\":" << (use_native_tools ? profile.tools_json : "[]");
-    if (!use_native_tools) {
+    if (use_native_tools) {
+        // Enforce Basalt native tools grammar so every turn MUST invoke `act` (0% prose/noop),
+        // while leaving `think` enabled so System-2 effort="low" pulses can <think> before <tool_call>!
+        start_ss << ",\"grammar\":{\"kind\":\"tools\",\"tools\":" << profile.tools_json
+                 << ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"act\"}}}";
+    } else {
         start_ss << ",\"grammar\":" << grammar_json;
     }
     start_ss << ",\"effort\":\"off\",\"max_new\":1}";
@@ -597,18 +602,18 @@ int main(int argc, char** argv) {
                 const eh::ParsedReply rep = eh::parse_observer_reply(raw);
                 memory.record_turn(rep);
 
-                // Model-driven dynamic resolution switch ("fast" | "normal" | "detail" | "detail_once")
+                // Model-driven dynamic resolution switch ("fast"/"f" | "normal"/"n" | "detail"/"d" | "detail_once"/"d1")
                 if (!rep.view.empty()) {
-                    if (rep.view == "fast") {
+                    if (rep.view == "fast" || rep.view == "f") {
                         desired_tier.store((int)eh::ViewTier::Fast);
                         revert_after_detail.store(-1);
-                    } else if (rep.view == "normal") {
+                    } else if (rep.view == "normal" || rep.view == "n") {
                         desired_tier.store((int)eh::ViewTier::Normal);
                         revert_after_detail.store(-1);
-                    } else if (rep.view == "detail") {
+                    } else if (rep.view == "detail" || rep.view == "d") {
                         desired_tier.store((int)eh::ViewTier::Detail);
                         revert_after_detail.store(-1);
-                    } else if (rep.view == "detail_once") {
+                    } else if (rep.view == "detail_once" || rep.view == "d1") {
                         revert_after_detail.store(desired_tier.load());
                         desired_tier.store((int)eh::ViewTier::Detail);
                     }

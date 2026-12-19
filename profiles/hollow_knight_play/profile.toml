@@ -26,7 +26,7 @@ min_changed_blocks = 0
 idle_heartbeat_ms = 0
 
 [inference]
-max_new = 144
+max_new = 96
 effort = "off"
 compact_every = 30
 token_watermark = 20000
@@ -41,9 +41,9 @@ penalty_last_n = 256
 # Dual-speed System-1 (effort=off) + System-2 (effort=low) planning pulse + 0ms Stuck Detector
 enabled = true
 plan_on_start = true
-plan_every = 24
+plan_every = 20
 plan_effort = "low"
-plan_max_new = 320
+plan_max_new = 260
 stuck_sec = 1.2
 stuck_diff_threshold = 6.5
 

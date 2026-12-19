@@ -111,6 +111,7 @@ inline ParsedReply parse_observer_reply(std::string_view raw) {
     if (auto g = json::get_string(raw, "goal")) r.goal = *g;
     if (auto st = json::get_string(raw, "step")) r.step = *st;
     if (auto vw = json::get_string(raw, "view")) r.view = *vw;
+    else if (auto vw2 = json::get_string(raw, "v")) r.view = *vw2;
     if (auto pl = json::find_field_raw(raw, "plan")) r.plan = parse_string_array_field(*pl);
     if (r.goal.empty() && !r.plan.empty()) r.goal = r.plan.front();
     if (auto s = json::get_string(raw, "summary")) {
