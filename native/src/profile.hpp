@@ -1,5 +1,6 @@
 #pragma once
 
+#include "async_brain.hpp"
 #include "input_controller.hpp"
 
 #include <filesystem>
@@ -60,6 +61,7 @@ struct Profile {
     CaptureConfig capture;
     InferenceConfig inference;
     PlannerConfig planner;
+    BrainConfig brain;
     std::map<std::string, std::string> keymap;
     std::map<std::string, MacroDef> macros;
 };

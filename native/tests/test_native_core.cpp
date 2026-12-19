@@ -1,3 +1,4 @@
+#include "async_brain.hpp"
 #include "input_controller.hpp"
 #include "json_util.hpp"
 #include "memory.hpp"
@@ -163,6 +164,34 @@ int main() {
         assert(ctrl.queued_steps() == 4);
         ctrl.release_all();
         ctrl.shutdown();
+    }
+
+    // 7. Closed-loop Latch mode + proprioception + AsyncBrain base64 & chat content parsing
+    {
+        const auto l1 = eh::InputController::parse_action_json(R"({"m":"R","j":1,"a":"A"})");
+        assert(l1.latch_mode && l1.latch_move == "R" && l1.latch_jump == 1 && l1.latch_act == "A");
+        const auto l2 = eh::InputController::parse_action_json(R"({"m":"S","j":0,"a":"N"})");
+        assert(l2.latch_mode && l2.latch_move == "S" && l2.latch_jump == 0 && l2.latch_act == "N");
+
+        eh::InputController ctrl;
+        eh::InputSafetyConfig scfg;
+        scfg.dry_run = true;
+        std::string status;
+        assert(ctrl.init(scfg, {{"left", "left"}, {"right", "right"}, {"jump", "z"}, {"attack", "x"}},
+                         {0, 0, 1920, 1080}, status));
+        ctrl.apply(l1);
+        assert(ctrl.is_active_move_intent());
+        const std::string held = ctrl.describe_held_state();
+        assert(held.find("R") != std::string::npos && held.find("JUMP") != std::string::npos);
+        ctrl.apply(l2);
+        assert(!ctrl.is_active_move_intent());
+        assert(ctrl.describe_held_state() == "IDLE");
+        ctrl.shutdown();
+
+        const uint8_t raw[3] = {'H', 'i', '!'};
+        assert(eh::AsyncBrain::base64_encode(raw, 3) == "SGkh");
+        const std::string resp = R"({"choices":[{"message":{"content":"向右走(m=R)到井口正上方立刻停步(m=S)下落"}}]})";
+        assert(eh::AsyncBrain::extract_chat_content(resp) == "向右走(m=R)到井口正上方立刻停步(m=S)下落");
     }
 
     std::cout << "ALL NATIVE CORE UNIT TESTS PASSED!\n";

@@ -1,3 +1,4 @@
+#include "async_brain.hpp"
 #include "dxgi_capture.hpp"
 #include "input_controller.hpp"
 #include "json_util.hpp"
@@ -80,15 +81,29 @@ struct CliArgs {
     bool no_gamepad = false;
     std::string focus_guard_override;
     std::string window_override;
+    std::string brain_url_override;
+    std::string brain_key_override;
+    std::string brain_model_override;
     int synthetic_turns = 0;
 };
+
+std::string get_env_str(const char* name) {
+    char* val = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&val, &len, name) == 0 && val) {
+        std::string s(val);
+        std::free(val);
+        return s;
+    }
+    return {};
+}
 
 void print_usage() {
     std::cout
         << "EagleHound Native C++20 High-Frequency Streaming & Control Client\n"
         << "Usage: eaglehound_flow [options]\n"
         << "  --url <ws://...>          Basalt stream WS endpoint (default ws://127.0.0.1:18093/v1/stream/session)\n"
-        << "  --profile <dir>           Profile dir (profiles/hollow_knight, hollow_knight_play, desktop_control...)\n"
+        << "  --profile <dir>           Profile dir (profiles/hollow_knight, hollow_knight_dual, hollow_knight_play, desktop_control...)\n"
         << "  --monitor <index>         DXGI monitor index override (0 = primary)\n"
         << "  --window <title>          Target window title substring (uses DPI-aware GDI)\n"
         << "  --max-side <px>           Override normal tier max side\n"
@@ -98,8 +113,11 @@ void print_usage() {
         << "  --no-prefetch             Disable 1-step eager frame_pair prefetch overlap\n"
         << "  --live-input              ENABLE REAL OS KEYBOARD/MOUSE/GAMEPAD INJECTION (default: dry-run shadow)\n"
         << "  --focus-guard <title>     Only inject input when foreground window title matches substring\n"
+        << "  --brain-url <https://...> External OpenAI-compatible VLM Brain base URL (or env EAGLEHOUND_BRAIN_URL)\n"
+        << "  --brain-key <key>         External Brain API key (or env EAGLEHOUND_BRAIN_KEY)\n"
+        << "  --brain-model <name>      External Brain model name (or env EAGLEHOUND_BRAIN_MODEL)\n"
         << "  --no-gamepad              Disable ViGEmBus virtual Xbox 360 gamepad attachment\n"
-        << "  --synthetic <N>           Send N synthetic multi-tier motion pairs and exit (for E2E testing)\n"
+        << "  --synthetic <N>           Send N synthetic motion pairs and exit (for E2E testing)\n"
         << "  --run-dir <path>          Custom transcript output directory\n";
 }
 
@@ -125,6 +143,9 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (arg == "--live-input") a.live_input = true;
         else if (arg == "--no-gamepad") a.no_gamepad = true;
         else if (arg == "--focus-guard") a.focus_guard_override = next();
+        else if (arg == "--brain-url") a.brain_url_override = next();
+        else if (arg == "--brain-key") a.brain_key_override = next();
+        else if (arg == "--brain-model") a.brain_model_override = next();
         else if (arg == "--synthetic") a.synthetic_turns = std::atoi(next().c_str());
         else if (arg == "--run-dir") a.run_dir = next();
     }
@@ -235,8 +256,15 @@ int main(int argc, char** argv) {
     if (args.pair_mode_override >= 0) profile.capture.pair_mode = (args.pair_mode_override != 0);
     if (args.prefetch_override >= 0) profile.capture.prefetch = (args.prefetch_override != 0);
     if (!args.focus_guard_override.empty()) profile.focus_guard = args.focus_guard_override;
+    if (!args.brain_url_override.empty()) profile.brain.base_url = args.brain_url_override;
+    else if (profile.brain.base_url.empty()) profile.brain.base_url = get_env_str("EAGLEHOUND_BRAIN_URL");
+    if (!args.brain_key_override.empty()) profile.brain.api_key = args.brain_key_override;
+    else if (profile.brain.api_key.empty()) profile.brain.api_key = get_env_str("EAGLEHOUND_BRAIN_KEY");
+    if (!args.brain_model_override.empty()) profile.brain.model = args.brain_model_override;
+    else if (profile.brain.model.empty()) profile.brain.model = get_env_str("EAGLEHOUND_BRAIN_MODEL");
 
     const bool is_control_mode = (profile.mode == "control");
+    const bool is_dual_brain = profile.brain.enabled;
     const bool use_native_tools = !profile.tools_json.empty();
     const std::string grammar_json = !profile.grammar_json.empty()
                                          ? profile.grammar_json
@@ -267,16 +295,24 @@ int main(int argc, char** argv) {
         std::cout << "[INPUT] " << istatus << " | F12=Emergency Kill Switch\n";
     }
 
+    eh::AsyncBrain brain;
+    if (is_dual_brain) {
+        std::string bstatus;
+        brain.start(profile.brain, bstatus);
+        std::cout << "[BRAIN] " << bstatus << "\n";
+    }
+
     eh::WsClient ws;
     std::cout << "[INIT] Profile=" << profile.name
               << " | mode=" << profile.mode
+              << (is_dual_brain ? " | DUAL-BRAIN(Latch)" : "")
               << " | proto=" << (use_native_tools ? "qwen4_tool_call" : "json_schema")
               << " | planner=" << (profile.planner.enabled ? ("ON(" + profile.planner.plan_effort + "/every " + std::to_string(profile.planner.plan_every) + ")") : "OFF")
               << " | pair=" << (profile.capture.pair_mode ? "ON(wpatch2)" : "OFF")
               << " | prefetch=" << (profile.capture.prefetch ? "ON" : "OFF")
               << " | tiers=" << profile.capture.fast_max_side << "/" << profile.capture.max_side << "/" << profile.capture.detail_max_side
-              << " | temp=" << profile.inference.temperature
-              << " | rep=" << profile.inference.penalty_repeat << "\n";
+              << " | compact=" << profile.inference.compact_every
+              << " | max_new=" << profile.inference.max_new << "\n";
     std::cout << "[INIT] Connecting to " << args.url << " ...\n";
     if (!ws.connect(args.url, args.api_key, err)) {
         std::cerr << "[ERROR] WS connect failed: " << err << "\n";
@@ -704,15 +740,18 @@ int main(int argc, char** argv) {
                 if (!prefetched_in_pipe &&
                     ((profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every) ||
                      (profile.inference.token_watermark > 0 && prompt_tokens >= profile.inference.token_watermark))) {
-                    const std::string csum = memory.render((size_t)profile.inference.compact_max_chars);
+                    // In Dual-Brain Cerebellum mode, rewind cleanly with empty summary (~1ms); Brain's [ORDER] is injected on next frame!
+                    const std::string csum = is_dual_brain ? std::string() : memory.render((size_t)profile.inference.compact_max_chars);
                     std::string cerr;
                     ws.send_text("{\"type\":\"compact\",\"summary\":" + eh::json::quote(csum) + "}", cerr);
                     frames_since_compact = 0;
                     last_prompt_tokens = 0;
                     user_turn_open = true;
-                    std::printf("[%s | COMPACT] memory compressed (%zu bytes, prompt_tokens=%lld)\n",
-                                ts.c_str(), csum.size(), (long long)prompt_tokens);
-                    std::fflush(stdout);
+                    if (!is_dual_brain) {
+                        std::printf("[%s | COMPACT] memory compressed (%zu bytes, prompt_tokens=%lld)\n",
+                                    ts.c_str(), csum.size(), (long long)prompt_tokens);
+                        std::fflush(stdout);
+                    }
                 }
 
                 completed_turns.fetch_add(1);
@@ -733,14 +772,30 @@ int main(int argc, char** argv) {
     uint64_t last_sent_frame_id = 0;
     auto last_sent_time = SteadyClock::now() - std::chrono::seconds(10);
 
-    // 0ms visual Stuck Detector state (control + planner mode)
+    // 0ms visual Stuck Detector + Dual-Brain order sync state
     bool stuck_tracking = false;
     SteadyClock::time_point stuck_since = SteadyClock::now();
     SteadyClock::time_point last_stuck_alert = SteadyClock::now() - std::chrono::seconds(10);
+    SteadyClock::time_point last_brain_feed = SteadyClock::now() - std::chrono::seconds(10);
+    uint64_t last_injected_order_ver = UINT64_MAX;
+
+    auto build_cerebellum_note = [&](bool after_compact_or_first) -> std::string {
+        if (!is_dual_brain) return "";
+        std::string note = "[K:" + input_ctrl.describe_held_state() + "]";
+        const uint64_t ver = brain.order_version();
+        if (after_compact_or_first || ver != last_injected_order_ver) {
+            const std::string ord = brain.current_order();
+            if (!ord.empty()) note = "[ORDER:" + ord + "] " + note;
+            last_injected_order_ver = ver;
+        }
+        return note;
+    };
 
     auto pack_and_send_pair = [&](const eh::CapturedFrame& fa, const eh::CapturedFrame& fb,
                                   bool open_user, bool is_prefetch,
-                                  const std::string& extra_note = "") -> bool {
+                                  const std::string& extra_note = "",
+                                  bool feed_brain_urgent = false,
+                                  const std::string& brain_status = "") -> bool {
         const auto tj0 = SteadyClock::now();
         std::vector<uint8_t> jpg_a, jpg_b;
         if (profile.capture.pair_mode) {
@@ -754,6 +809,17 @@ int main(int argc, char** argv) {
             }
         }
         const double jms = std::chrono::duration<double, std::milli>(SteadyClock::now() - tj0).count();
+
+        // Non-blocking feed to AsyncBrain (0ms impact on Cerebellum hot path!)
+        if (is_dual_brain && brain.is_api_active()) {
+            const auto now_b = SteadyClock::now();
+            if (feed_brain_urgent ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now_b - last_brain_feed).count() >= 500) {
+                last_brain_feed = now_b;
+                const std::string st = brain_status.empty() ? ("KEYS=" + input_ctrl.describe_held_state()) : brain_status;
+                brain.submit_frame(jpg_b, st, feed_brain_urgent);
+            }
+        }
 
         std::vector<uint8_t> bin;
         if (profile.capture.pair_mode) {
@@ -800,29 +866,33 @@ int main(int argc, char** argv) {
     };
 
     if (args.synthetic_turns > 0) {
-        // Automated multi-tier dynamic resolution + prefetch + compact + System-2 effort_end benchmark!
+        // Automated benchmark! In Dual-Brain mode, lock resolution to profile's max_side to measure true Cerebellum Hz!
         const int tier_w[] = {672, 896, 1024, 896, 672, 896};
         const int tier_h[] = {384, 512, 576, 512, 384, 512};
+        const int dual_w = (profile.capture.max_side / 32) * 32;
+        const int dual_h = ((int)std::lround(dual_w * 9.0 / 16.0) / 32) * 32;
         for (int i = 0; i < args.synthetic_turns && !g_stop.load(); ++i) {
             const int ti = i % 6;
-            const int sw = tier_w[ti], sh = tier_h[ti];
-            const int x0 = std::min(sw - 120, 60 + i * 50);
-            const int x1 = std::min(sw - 100, x0 + 40);
+            const int sw = is_dual_brain ? std::max(320, dual_w) : tier_w[ti];
+            const int sh = is_dual_brain ? std::max(192, dual_h) : tier_h[ti];
+            const int x0 = std::min(sw - 120, 60 + (i * 25) % std::max(100, sw - 180));
+            const int x1 = std::min(sw - 100, x0 + 32);
             eh::CapturedFrame fa, fb;
             fa.width = fb.width = sw;
             fa.height = fb.height = sh;
-            fa.t_sec = 0.15 * i;
-            fb.t_sec = 0.15 * (i + 1);
+            fa.t_sec = 0.06 * i;
+            fb.t_sec = 0.06 * (i + 1);
             fa.bgra = make_synthetic_bgra(sw, sh, x0, sh / 2 - 24, 255, 255, 255, false);
-            fb.bgra = make_synthetic_bgra(sw, sh, x1, sh / 2 - 24, 255, 255, 255, (i % 2 == 1));
+            fb.bgra = make_synthetic_bgra(sw, sh, x1, sh / 2 - 24, 255, 255, 255, (i % 3 == 1));
 
-            const bool is_plan_turn = profile.planner.enabled &&
+            const bool is_plan_turn = !is_dual_brain && profile.planner.enabled &&
                                       ((i == 0 && profile.planner.plan_on_start) ||
                                        (profile.planner.plan_every > 0 && i > 0 && (i % profile.planner.plan_every == 0)));
 
             bool open_user = false;
             bool need_send_frame = true;
             std::string plan_hint;
+            int fsc = 0;
             {
                 std::unique_lock<std::mutex> lk(state_mu);
                 if (!is_plan_turn && profile.capture.prefetch && turn_in_flight && !prefetched_in_pipe &&
@@ -832,7 +902,8 @@ int main(int argc, char** argv) {
                     if (turn_in_flight && prefetch_requested) {
                         prefetch_requested = false;
                         prefetched_in_pipe = true;
-                        plan_hint = memory.render_plan_hint();
+                        fsc = frames_since_compact;
+                        plan_hint = is_dual_brain ? build_cerebellum_note(fsc == 0) : memory.render_plan_hint();
                         lk.unlock();
                         if (!pack_and_send_pair(fa, fb, true, true, plan_hint)) break;
                         need_send_frame = false;
@@ -845,12 +916,13 @@ int main(int argc, char** argv) {
                 open_user = !user_turn_open;
                 user_turn_open = false;
                 if (!need_send_frame) prefetched_in_pipe = false;
+                fsc = frames_since_compact;
                 ++turn_counter;
                 ++frames_since_compact;
                 current_turn_text.clear();
                 current_turn_reasoning.clear();
                 current_tool_args.clear();
-                plan_hint = memory.render_plan_hint();
+                plan_hint = is_dual_brain ? build_cerebellum_note(fsc == 0) : memory.render_plan_hint();
                 step_sent_at = SteadyClock::now();
             }
 
@@ -874,7 +946,7 @@ int main(int argc, char** argv) {
         state_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return g_stop.load() || !turn_in_flight; });
         g_stop.store(true);
     } else {
-        // Live event-driven loop with 1-step eager prefetch + 0ms Stuck Detector + System-2 planning pulse!
+        // Live event-driven loop with 1-step eager prefetch + 0ms Stuck Detector + Dual-Brain / System-2!
         while (!g_stop.load()) {
             std::string user_msg;
             bool do_prefetch = false;
@@ -909,6 +981,14 @@ int main(int argc, char** argv) {
                     user_msg = std::move(pending_user_msgs.front());
                     pending_user_msgs.pop();
                     memory.add_user_directive(user_msg);
+                    if (is_dual_brain) {
+                        // In Dual-Brain mode, user message steers AsyncBrain (or direct Cerebellum order) without breaking Cerebellum JSON!
+                        brain.add_user_directive(user_msg);
+                        std::printf("[%s | USER -> BRAIN] %s\n", now_hms().c_str(), user_msg.c_str());
+                        std::fflush(stdout);
+                        user_msg.clear();
+                        continue;
+                    }
                     turn_in_flight = true;
                     expect_user_reply = true;
                     ++turn_counter;
@@ -961,10 +1041,12 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // 0ms visual Stuck Detector (control + planner mode)
+            // 0ms visual Stuck Detector (works for both Dual-Brain and single-brain planner mode!)
             std::string sensor_alert;
+            std::string brain_urgent_note;
             bool trigger_plan_pulse = false;
-            if (is_control_mode && profile.planner.enabled && has_last_sent) {
+            bool feed_brain_urgent = false;
+            if (is_control_mode && (profile.planner.enabled || is_dual_brain) && has_last_sent) {
                 const auto sm = eh::compare_grids(last_sent_grid, fb.grid, profile.planner.stuck_diff_threshold);
                 if (input_ctrl.is_active_move_intent() && sm.changed_blocks <= 1) {
                     if (!stuck_tracking) {
@@ -973,21 +1055,33 @@ int main(int argc, char** argv) {
                     } else {
                         const double stuck_s = std::chrono::duration<double>(now_tp - stuck_since).count();
                         const double since_alert = std::chrono::duration<double>(now_tp - last_stuck_alert).count();
-                        if (stuck_s >= (double)profile.planner.stuck_sec && since_alert >= 2.5) {
-                            char abuf[256];
-                            std::snprintf(abuf, sizeof(abuf),
-                                          "[SENSOR: 已持续移动但画面停滞 %.1fs，前方被高墙或障碍阻挡！严禁继续顶墙！请立刻<think>观察低矮悬浮台阶或反方向绕路并更新plan与seq]",
-                                          stuck_s);
-                            sensor_alert = abuf;
-                            trigger_plan_pulse = true;
+                        if (stuck_s >= (double)profile.planner.stuck_sec && since_alert >= 2.2) {
                             last_stuck_alert = now_tp;
                             stuck_tracking = false;
-                            // Escalate next frame to 1024p detail once for crisp platform/obstacle visibility
-                            revert_after_detail.store(desired_tier.load());
-                            desired_tier.store((int)eh::ViewTier::Detail);
-                            std::printf("[%s | STUCK] %.1fs low motion while moving -> System-2 planning pulse + 1024p\n",
-                                        now_hms().c_str(), stuck_s);
-                            std::fflush(stdout);
+                            if (is_dual_brain) {
+                                char bbuf[256];
+                                std::snprintf(bbuf, sizeof(bbuf),
+                                              "STUCK: 小脑按住 %s 已停滞 %.1fs，疑似撞墙或卡障碍，请立刻给新绕路/跳台指令！",
+                                              input_ctrl.describe_held_state().c_str(), stuck_s);
+                                brain_urgent_note = bbuf;
+                                feed_brain_urgent = true;
+                                sensor_alert = "[STUCK! 前方堵死，立刻反方向或起跳脱困]";
+                                std::printf("[%s | STUCK] %.1fs low motion -> waking AsyncBrain + evasive cue\n",
+                                            now_hms().c_str(), stuck_s);
+                                std::fflush(stdout);
+                            } else {
+                                char abuf[256];
+                                std::snprintf(abuf, sizeof(abuf),
+                                              "[SENSOR: 已持续移动但画面停滞 %.1fs，前方被高墙或障碍阻挡！严禁继续顶墙！请立刻<think>观察低矮悬浮台阶或反方向绕路并更新plan与seq]",
+                                              stuck_s);
+                                sensor_alert = abuf;
+                                trigger_plan_pulse = true;
+                                revert_after_detail.store(desired_tier.load());
+                                desired_tier.store((int)eh::ViewTier::Detail);
+                                std::printf("[%s | STUCK] %.1fs low motion while moving -> System-2 planning pulse + 1024p\n",
+                                            now_hms().c_str(), stuck_s);
+                                std::fflush(stdout);
+                            }
                         }
                     }
                 } else {
@@ -996,11 +1090,11 @@ int main(int argc, char** argv) {
             }
 
             if (do_prefetch) {
-                if (trigger_plan_pulse) continue;  // let the main turn run synchronously with stuck alert + plan_step_json
+                if (trigger_plan_pulse || feed_brain_urgent) continue;
                 std::string plan_hint;
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
-                    plan_hint = memory.render_plan_hint();
+                    plan_hint = is_dual_brain ? build_cerebellum_note(frames_since_compact == 0) : memory.render_plan_hint();
                 }
                 if (pack_and_send_pair(fa, fb, true, true, plan_hint)) {
                     std::lock_guard<std::mutex> lk(state_mu);
@@ -1022,17 +1116,18 @@ int main(int argc, char** argv) {
                 turn_in_flight = true;
                 open_user = !user_turn_open;
                 user_turn_open = false;
+                const bool fresh_window = (frames_since_compact == 0);
                 ++turn_counter;
                 next_tid = turn_counter;
                 ++frames_since_compact;
                 current_turn_text.clear();
                 current_turn_reasoning.clear();
                 current_tool_args.clear();
-                plan_hint = memory.render_plan_hint();
+                plan_hint = is_dual_brain ? build_cerebellum_note(fresh_window) : memory.render_plan_hint();
                 step_sent_at = SteadyClock::now();
             }
 
-            if (profile.planner.enabled) {
+            if (!is_dual_brain && profile.planner.enabled) {
                 if ((next_tid == 1 && profile.planner.plan_on_start) ||
                     (profile.planner.plan_every > 0 && next_tid > 1 && (next_tid % profile.planner.plan_every == 0))) {
                     trigger_plan_pulse = true;
@@ -1053,7 +1148,7 @@ int main(int argc, char** argv) {
             last_sent_time = now_tp;
             has_last_sent = true;
 
-            if (!pack_and_send_pair(fa, fb, open_user, false, extra_note) ||
+            if (!pack_and_send_pair(fa, fb, open_user, false, extra_note, feed_brain_urgent, brain_urgent_note) ||
                 !ws.send_text(trigger_plan_pulse ? plan_step_json : step_json, err)) {
                 std::cerr << "[ERROR] WS send failed: " << err << "\n";
                 break;
@@ -1061,6 +1156,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (is_dual_brain) brain.stop();
     if (is_control_mode) input_ctrl.shutdown();
     std::string eerr;
     ws.send_text("{\"type\":\"end\"}", eerr);

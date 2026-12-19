@@ -73,6 +73,7 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
     std::string manual_file = "manual.md";
     std::string schema_file;
     std::string tools_file;
+    std::string brain_manual_file;
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -130,6 +131,17 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "plan_max_new") out.planner.plan_max_new = std::clamp(std::atoi(val.c_str()), 64, 1024);
             else if (key == "stuck_sec") out.planner.stuck_sec = std::clamp(std::strtof(val.c_str(), nullptr), 0.4f, 10.0f);
             else if (key == "stuck_diff_threshold") out.planner.stuck_diff_threshold = std::clamp(std::strtof(val.c_str(), nullptr), 1.0f, 30.0f);
+        } else if (section == "brain") {
+            if (key == "enabled") out.brain.enabled = parse_bool(val, false);
+            else if (key == "base_url") out.brain.base_url = unquote(val);
+            else if (key == "api_key") out.brain.api_key = unquote(val);
+            else if (key == "model") out.brain.model = unquote(val);
+            else if (key == "manual_file") brain_manual_file = unquote(val);
+            else if (key == "default_order") out.brain.default_order = unquote(val);
+            else if (key == "interval_ms") out.brain.interval_ms = std::clamp(std::atoi(val.c_str()), 400, 30000);
+            else if (key == "max_tokens") out.brain.max_tokens = std::clamp(std::atoi(val.c_str()), 32, 1024);
+            else if (key == "timeout_ms") out.brain.timeout_ms = std::clamp(std::atoi(val.c_str()), 2000, 60000);
+            else if (key == "temperature") out.brain.temperature = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.5f);
         } else if (section == "keymap") {
             out.keymap[key] = unquote(val);
         } else if (section == "macros") {
@@ -176,6 +188,18 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
         std::ostringstream tss;
         tss << tf.rdbuf();
         out.tools_json = tss.str();
+    }
+
+    if (!brain_manual_file.empty()) {
+        const auto bpath = profile_dir / brain_manual_file;
+        std::ifstream bf(bpath, std::ios::binary);
+        if (!bf) {
+            err = "cannot open brain manual_file: " + bpath.string();
+            return false;
+        }
+        std::ostringstream bss;
+        bss << bf.rdbuf();
+        out.brain.system_manual = bss.str();
     }
     return true;
 }

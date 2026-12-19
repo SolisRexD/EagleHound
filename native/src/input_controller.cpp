@@ -521,6 +521,22 @@ size_t InputController::queued_steps() const {
     return step_queue_.size() - step_queue_idx_;
 }
 
+std::string InputController::describe_held_state() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (held_desired_.empty()) return "IDLE";
+    std::string out;
+    for (const auto& k : held_desired_) {
+        if (!out.empty()) out += "+";
+        if (k == "left") out += "L";
+        else if (k == "right") out += "R";
+        else if (k == "up") out += "U";
+        else if (k == "down") out += "DN";
+        else if (k == "z") out += "JUMP";
+        else out += k;
+    }
+    return out;
+}
+
 void InputController::start_step_locked(const ActionStep& step,
                                         std::chrono::steady_clock::time_point now,
                                         std::vector<std::string>& out_chords,
@@ -614,9 +630,34 @@ void InputController::apply(const ActionCommand& cmd) {
         }
     }
 
-    // Build normalized step list (either multi-step MPC seq or 1-step legacy command).
+    // Build normalized step list (Latch state, multi-step MPC seq, or 1-step legacy command).
     std::vector<ActionStep> steps;
-    if (!cmd.seq.empty()) {
+    if (cmd.latch_mode) {
+        ActionStep s;
+        const std::string mv = to_lower_ascii(cmd.latch_move);
+        if (mv == "l" || mv == "left") s.hold_keys.push_back("left");
+        else if (mv == "r" || mv == "right") s.hold_keys.push_back("right");
+        else if (mv == "u" || mv == "up") s.hold_keys.push_back("up");
+        else if (mv == "dn" || mv == "down") s.hold_keys.push_back("down");
+        if (cmd.latch_jump == 1) s.hold_keys.push_back("jump");
+
+        const std::string ac = to_lower_ascii(cmd.latch_act);
+        if (ac == "a" || ac == "attack") s.tap_keys.push_back("attack");
+        else if (ac == "us" || ac == "up_slash") s.tap_keys.push_back("up_slash");
+        else if (ac == "pg" || ac == "pogo") s.tap_keys.push_back("pogo");
+        else if (ac == "d" || ac == "dash") s.tap_keys.push_back("dash");
+        else if (ac == "c" || ac == "cast") s.tap_keys.push_back("cast");
+        else if (ac == "dc" || ac == "down_cast") s.tap_keys.push_back("down_cast");
+        else if (ac == "uc" || ac == "up_cast") s.tap_keys.push_back("up_cast");
+        else if (ac == "i" || ac == "interact") s.tap_keys.push_back("interact");
+        else if (ac == "hl" || ac == "heal") s.tap_keys.push_back("heal");
+        else if (ac == "m" || ac == "map") s.tap_keys.push_back("quick_map");
+
+        s.tap_ms = cmd.tap_ms;
+        // Closed-loop latch: hold continuously until visual feedback updates state (1500ms disconnect watchdog).
+        s.duration_ms = 1500;
+        steps.push_back(std::move(s));
+    } else if (!cmd.seq.empty()) {
         steps = cmd.seq;
     } else {
         ActionStep s;
@@ -893,6 +934,14 @@ std::string describe_step(const ActionStep& s) {
 
 ActionCommand InputController::parse_action_json(std::string_view raw) {
     ActionCommand cmd;
+    // Closed-loop Stateful Latch JSON: {"m":"L|R|U|DN|S","j":0|1,"a":"N|A|US|PG|D|C|DC|UC|I|HL|M"}
+    if (auto mv = json::get_string(raw, "m")) {
+        cmd.latch_mode = true;
+        cmd.latch_move = *mv;
+        cmd.latch_jump = (int)json::get_int(raw, "j").value_or(0);
+        cmd.latch_act = json::get_string(raw, "a").value_or("N");
+        return cmd;
+    }
     const ActionStep top = parse_step_object(raw);
     cmd.hold_keys = top.hold_keys;
     cmd.tap_keys = top.tap_keys;
@@ -919,6 +968,15 @@ ActionCommand InputController::parse_action_json(std::string_view raw) {
 }
 
 std::string InputController::describe_action(const ActionCommand& cmd) {
+    if (cmd.latch_mode) {
+        std::ostringstream ss;
+        ss << "LATCH[m=" << cmd.latch_move << " j=" << cmd.latch_jump;
+        if (!cmd.latch_act.empty() && cmd.latch_act != "N" && cmd.latch_act != "n") {
+            ss << " a=" << cmd.latch_act;
+        }
+        ss << "]";
+        return ss.str();
+    }
     if (cmd.keep_queue && cmd.seq.empty() && cmd.hold_keys.empty() && cmd.tap_keys.empty()) {
         return "KEEP_SEQ";
     }

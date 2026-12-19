@@ -1,0 +1,83 @@
+# Dual-Brain Profile: Asynchronous External LLM Brain (0.5Hz HD) + Local 5090 Qwen4-35B Latch Cerebellum (15-20Hz)
+name = "hollow_knight_dual"
+mode = "control"
+description = "Decoupled Dual-Brain architecture: high-frequency closed-loop Latch cerebellum (~15-20Hz, 10 tokens/tick) steered by async OpenAI-compatible VLM Brain"
+manual_file = "cerebellum.md"
+schema_file = "schema.json"
+focus_guard = "Hollow Knight"
+
+[capture]
+window_title = ""
+monitor_index = 0
+# 672p normal (~14-17Hz) or pass --max-side 480 for ~19-24Hz ultra-fast cerebellum
+fast_max_side = 480
+max_side = 672
+detail_max_side = 1024
+jpeg_quality = 75
+capture_fps = 60
+ring_buffer_frames = 20
+pair_mode = true
+pair_min_delta_ms = 25
+pair_max_delta_ms = 65
+prefetch = true
+min_changed_blocks = 0
+idle_heartbeat_ms = 0
+
+[inference]
+# Strict 10-token Latch JSON {"m":"R","j":1,"a":"N"} -> ~8-10ms decode!
+max_new = 24
+effort = "off"
+# Short 8-frame sliding window keeps KV tiny (<2.5k) & eliminates autoregressive repetition inertia!
+compact_every = 8
+token_watermark = 8000
+compact_max_chars = 256
+temperature = 0.1
+top_p = 0.9
+penalty_repeat = 1.0
+penalty_present = 0.0
+penalty_last_n = 0
+
+[planner]
+# Stuck Detector wakes AsyncBrain immediately without blocking the cerebellum!
+enabled = false
+stuck_sec = 1.2
+stuck_diff_threshold = 6.5
+
+[brain]
+enabled = true
+# Configure via env: EAGLEHOUND_BRAIN_URL, EAGLEHOUND_BRAIN_KEY, EAGLEHOUND_BRAIN_MODEL (or CLI --brain-url/key/model)
+base_url = ""
+api_key = ""
+model = ""
+# Big Brain holds the full 4000-word Hollow Knight novice encyclopedia!
+manual_file = "../hollow_knight_play/manual.md"
+default_order = "向右探索并寻找可通行出口或井口；遇墙先左退借低矮悬浮台阶大跳上去；遇近身敌人立刻停步挥刀反击并后撤拉开距离"
+interval_ms = 2200
+max_tokens = 200
+timeout_ms = 12000
+temperature = 0.2
+
+[keymap]
+left = "left"
+right = "right"
+up = "up"
+down = "down"
+jump = "z"
+attack = "x"
+dash = "c"
+focus = "a"
+cast = "f"
+super_dash = "s"
+dream_nail = "d"
+map = "tab"
+inventory = "i"
+pause = "esc"
+interact = "up"
+
+[macros]
+up_slash = "up+attack:90"
+pogo = "down+attack:110"
+down_cast = "down+cast:100"
+up_cast = "up+cast:100"
+heal = "focus:1250"
+quick_map = "map:450"

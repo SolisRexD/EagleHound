@@ -76,6 +76,11 @@ struct ActionCommand {
     // Receding-horizon MPC action chunking:
     bool keep_queue = false;              // true = keep executing remaining queued seq steps without preemption
     std::vector<ActionStep> seq;          // optional multi-step timed sequence (preempts prior queue in <1ms)
+    // Closed-loop Stateful Latch mode (human-like continuous hold until visual feedback changes state):
+    bool latch_mode = false;              // true when parsed from {"m":"L|R|S","j":0|1,"a":"N|A|..."}
+    std::string latch_move;               // "L", "R", "U", "DN", "S" (stop)
+    int latch_jump = 0;                   // 1 = hold jump continuously, 0 = release jump
+    std::string latch_act;                // "N", "A", "US", "PG", "D", "C", "DC", "UC", "I", "HL", "M"
 };
 
 struct InputSafetyConfig {
@@ -116,6 +121,7 @@ public:
     bool has_gamepad() const { return gamepad_ready_.load(); }
     bool is_active_move_intent() const;
     size_t queued_steps() const;
+    std::string describe_held_state() const;  // proprioception string, e.g. "R+JUMP" or "IDLE"
     void set_armed(bool v);
 
     // Parses control-mode JSON into ActionCommand + returns formatted short action summary for logs.
