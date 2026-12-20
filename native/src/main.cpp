@@ -4,6 +4,7 @@
 #include "json_util.hpp"
 #include "memory.hpp"
 #include "profile.hpp"
+#include "recorder.hpp"
 #include "ring_buffer.hpp"
 #include "window_target.hpp"
 #include "ws_client.hpp"
@@ -13,6 +14,7 @@
 #include <winrt/base.h>
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -23,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <sstream>
@@ -89,6 +92,10 @@ struct CliArgs {
     std::string brain_model_override;
     int synthetic_turns = 0;
     int calibrate_mouse_dx = 0;
+    bool record = false;
+    bool record_only = false;
+    std::filesystem::path record_dir;
+    int record_fps = 0;
 };
 
 std::string get_env_str(const char* name) {
@@ -126,6 +133,12 @@ void print_usage() {
         << "  --no-gamepad              Disable ViGEmBus virtual Xbox 360 gamepad attachment\n"
         << "  --calibrate-mouse <dx>    Wait 3s then send smooth relative mouse sweep of <dx> counts to calibrate FPS/MC sensitivity\n"
         << "  --synthetic <N>           Send N synthetic motion pairs and exit (for E2E testing)\n"
+        << "  --record-only             Human demo, no inference. Requires explicit --window.\n"
+        << "  --record                  Shadow DAgger: --window + control profile, no OS injection.\n"
+        << "                            F9 start/split, F10 mark, F12 or focus loss ends. Avoid private content.\n"
+        << "                            Fixed --max-side (native aligned for demos; profile normal for DAgger).\n"
+        << "  --record-dir <path>       FlowEpisode output root (default runs/episodes)\n"
+        << "  --record-fps <10..60>     Recording sample rate in Hz (default 24)\n"
         << "  --run-dir <path>          Custom transcript output directory\n";
 }
 
@@ -172,10 +185,41 @@ bool parse_args(int argc, wchar_t** argv, CliArgs& a) {
         else if (arg == "--synthetic") a.synthetic_turns = std::atoi(next().c_str());
         else if (arg == "--calibrate-mouse") a.calibrate_mouse_dx = std::atoi(next().c_str());
         else if (arg == "--run-dir") a.run_dir = next_wide();
+        else if (arg == "--record") a.record = true;
+        else if (arg == "--record-only") a.record_only = true;
+        else if (arg == "--record-dir") {
+            a.record_dir = next_wide();
+            if (a.record_dir.empty()) {
+                std::cerr << "[ERROR] --record-dir requires a path\n";
+                return false;
+            }
+        }
+        else if (arg == "--record-fps") {
+            const auto value = next();
+            const auto end = value.data() + value.size();
+            const auto result = std::from_chars(value.data(), end, a.record_fps);
+            if (result.ec != std::errc{} || result.ptr != end || a.record_fps < 10 || a.record_fps > 60) {
+                std::cerr << "[ERROR] --record-fps requires an integer in 10..60\n";
+                return false;
+            }
+        }
         else {
             std::cerr << "[ERROR] unrecognized argument; see --help\n";
             return false;
         }
+    }
+    if (a.record && a.record_only) {
+        std::cerr << "[ERROR] choose --record or --record-only, not both\n";
+        return false;
+    }
+    if (a.record || a.record_only) {
+        if (a.window_override.empty() || a.live_input || a.calibrate_mouse_dx || a.synthetic_turns) {
+            std::cerr << "[ERROR] recording requires explicit --window; no live input, calibration or synthetic mode\n";
+            return false;
+        }
+    } else if (a.record_fps || !a.record_dir.empty()) {
+        std::cerr << "[ERROR] recording options require --record or --record-only\n";
+        return false;
     }
     return true;
 }
@@ -314,6 +358,31 @@ int wmain(int argc, wchar_t** argv) {
 
     if (args.monitor_override >= 0) profile.capture.monitor_index = args.monitor_override;
     if (args.max_side_override > 0) profile.capture.max_side = args.max_side_override;
+    std::unique_ptr<eh::record::Recorder> recorder;
+    if (args.record || args.record_only) {
+        if (args.record && profile.mode != "control") {
+            std::cerr << "[ERROR] --record needs a control profile, e.g. --profile profiles/minecraft_nav\n";
+            return 1;
+        }
+        eh::record::Options options;
+        if (!args.record_dir.empty()) options.root = args.record_dir;
+        if (args.record_fps) options.fps = args.record_fps;
+        options.max_side = args.record ? profile.capture.max_side : args.max_side_override;
+        options.dagger = args.record;
+        options.window = args.window_override;
+        options.profile = profile.name;
+        options.mouse = profile.mouse;
+        recorder = std::make_unique<eh::record::Recorder>(std::move(options));
+        if (args.record_only) {
+            try {
+                recorder->run(g_stop);
+                return 0;
+            } catch (const std::exception& error) {
+                std::cerr << "[REC ERROR] " << error.what() << "\n";
+                return 1;
+            }
+        }
+    }
     if (args.max_new_override > 0) profile.inference.max_new = args.max_new_override;
     if (args.compact_every_override >= 0) profile.inference.compact_every = args.compact_every_override;
     if (args.pair_mode_override >= 0) profile.capture.pair_mode = (args.pair_mode_override != 0);
@@ -339,7 +408,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     eh::ScreenCapturer capturer;
-    if (args.synthetic_turns <= 0 &&
+    if (!recorder && args.synthetic_turns <= 0 &&
         !capturer.init(profile.capture.monitor_index, profile.capture.fast_max_side,
                        profile.capture.max_side, profile.capture.detail_max_side,
                        profile.capture.window_title, err)) {
@@ -438,6 +507,7 @@ int wmain(int argc, wchar_t** argv) {
 
     eh::FrameRingBuffer ring((size_t)profile.capture.ring_buffer_frames);
     std::atomic<uint64_t> captured_count{0};
+    uint64_t active_observation = 0, prefetched_observation = 0;
     std::atomic<int> desired_tier{(int)eh::ViewTier::Normal};
     std::atomic<int> revert_after_detail{-1};  // >=0: revert to this tier after 1 detail frame
 
@@ -524,7 +594,23 @@ int wmain(int argc, wchar_t** argv) {
     // Background 60Hz capture thread (live mode only)
     std::thread capture_thread;
     std::atomic<bool> capture_failed{false};
-    if (args.synthetic_turns <= 0) {
+    if (recorder) {
+        capture_thread = std::thread([&] {
+            try {
+                recorder->run(g_stop, [&](eh::CapturedFrame&& frame) {
+                    frame.t_sec = elapsed_sec();
+                    frame.grid = eh::compute_grid_bgra(frame.bgra.data(), frame.width, frame.height);
+                    ring.push(std::move(frame));
+                    state_cv.notify_one();
+                });
+            } catch (const std::exception& error) {
+                std::cerr << "[REC ERROR] " << error.what() << "\n";
+                capture_failed.store(true);
+            }
+            g_stop.store(true);
+            state_cv.notify_all();
+        });
+    } else if (args.synthetic_turns <= 0) {
         if (is_control_mode) input_ctrl.update_bounds(capturer.capture_bounds());
         std::cout << "[CAPTURE] backend=" << capturer.backend_name()
                   << " | src=" << capturer.source_width() << "x" << capturer.source_height()
@@ -583,7 +669,7 @@ int wmain(int argc, wchar_t** argv) {
 
     // Background console stdin interjection thread (live mode only)
     std::thread stdin_thread;
-    if (args.synthetic_turns <= 0) {
+    if (!recorder && args.synthetic_turns <= 0) {
         stdin_thread = std::thread([&]() {
             std::string line;
             while (!g_stop.load() && std::getline(std::cin, line)) {
@@ -763,6 +849,11 @@ int wmain(int argc, wchar_t** argv) {
                 if (is_control_mode) {
                     if (!raw_tool.empty() || (!raw.empty() && raw.find('{') != std::string::npos)) {
                         pending_action = eh::InputController::parse_action_json(raw);
+                        if (recorder) {
+                            pending_action.type_text.clear();
+                            for (auto& step : pending_action.seq) step.type_text.clear();
+                            recorder->policy(pending_action, tid, active_observation);
+                        }
                         act_desc = eh::InputController::describe_action(pending_action);
                         run_action = true;
                         if (is_dual_brain) recent_act_counts[act_desc]++;
@@ -975,7 +1066,12 @@ int wmain(int argc, wchar_t** argv) {
             if (!ws.send_text(fmeta.str(), err) || !ws.send_binary(bin.data(), bin.size(), err)) return false;
             sent_jpeg_ms = jms;
             sent_payload_bytes = bin.size();
-            if (is_prefetch) prefetched_in_pipe = true;
+            if (is_prefetch) {
+                prefetched_in_pipe = true;
+                prefetched_observation = fb.frame_id;
+            } else {
+                active_observation = fb.frame_id;
+            }
         }
 
         // If this was a one-shot detail pulse, immediately revert tier for subsequent frames.
@@ -1078,6 +1174,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (!pending_user_msgs.empty() && !is_dual_brain) prefetched_in_pipe = false;
                 if (!do_prefetch && prefetched_in_pipe) {
                     prefetched_in_pipe = false;
+                    active_observation = prefetched_observation;
                     turn_in_flight = true;
                     user_turn_open = false;
                     ++turn_counter;

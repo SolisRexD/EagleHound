@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {"$ref": "#/$defs/meta"},
+    {"$ref": "#/$defs/event"},
+    {"$ref": "#/$defs/index"}
+  ],
+  "$defs": {
+    "nonnegative": {"type": "number", "minimum": 0},
+    "dimension": {"type": "integer", "minimum": 1},
+    "camera_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+    "meta": {
+      "type": "object",
+      "required": [
+        "schema_version", "domain", "body_type", "task_prompt", "fps", "resolution",
+        "streams", "mouse_calib", "source_url", "license", "quality_scores"
+      ],
+      "properties": {
+        "schema_version": {"const": "flow_episode_v1"},
+        "domain": {
+          "enum": [
+            "pc_game", "desktop", "public_video", "sim", "robot_ugv",
+            "robot_quadruped", "robot_uav"
+          ]
+        },
+        "body_type": {"type": "string"},
+        "task_prompt": {"type": "string"},
+        "fps": {"type": "number", "exclusiveMinimum": 0},
+        "resolution": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"$ref": "#/$defs/dimension"}
+        },
+        "streams": {
+          "type": "object",
+          "required": ["camera", "audio", "action", "proprio"],
+          "properties": {
+            "camera": {
+              "type": "array", "uniqueItems": true, "minItems": 1,
+              "items": {"$ref": "#/$defs/camera_id"}
+            },
+            "audio": {"type": "boolean"},
+            "action": {"type": "boolean"},
+            "proprio": {"type": "boolean"}
+          }
+        },
+        "mouse_calib": {"type": ["object", "null"]},
+        "source_url": {"type": "string"},
+        "license": {"type": "string"},
+        "quality_scores": {"type": "object"}
+      }
+    },
+    "index": {
+      "type": "object",
+      "required": ["camera_id", "frame_idx", "path", "pts_ms"],
+      "properties": {
+        "camera_id": {"$ref": "#/$defs/camera_id"},
+        "frame_idx": {"type": "integer", "minimum": 0},
+        "path": {"type": "string", "minLength": 1},
+        "pts_ms": {"$ref": "#/$defs/nonnegative"}
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": ["type", "t_ms"],
+      "properties": {
+        "type": {"enum": ["frame", "action", "proprio", "text", "marker"]},
+        "t_ms": {"$ref": "#/$defs/nonnegative"}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "type": {"const": "frame"},
+            "camera_id": {"$ref": "#/$defs/camera_id"},
+            "frame_idx": {"type": "integer", "minimum": 0},
+            "width": {"$ref": "#/$defs/dimension"},
+            "height": {"$ref": "#/$defs/dimension"},
+            "pts_ms": {"$ref": "#/$defs/nonnegative"},
+            "diff_score": {"$ref": "#/$defs/nonnegative"}
+          },
+          "required": ["camera_id", "frame_idx", "width", "height", "pts_ms", "diff_score"]
+        },
+        {
+          "properties": {
+            "type": {"const": "action"},
+            "modality": {"enum": ["kbd_mouse", "gamepad", "cmd_vel", "joint", "high_level"]},
+            "source": {"enum": ["human", "policy", "dagger_override"]},
+            "payload": {"type": "object"}
+          },
+          "required": ["modality", "source", "payload"]
+        },
+        {
+          "properties": {
+            "type": {"const": "proprio"},
+            "state": {"type": "object"}
+          },
+          "required": ["state"]
+        },
+        {
+          "properties": {
+            "type": {"const": "text"},
+            "role": {"enum": ["user", "narrator", "subtitle", "asr", "system"]},
+            "text": {"type": "string"}
+          },
+          "required": ["role", "text"]
+        },
+        {
+          "properties": {
+            "type": {"const": "marker"},
+            "tag": {
+              "enum": [
+                "scene_cut", "combat", "stuck", "goal_reached", "human_takeover", "keyframe"
+              ]
+            },
+            "note": {"type": "string"}
+          },
+          "required": ["tag", "note"]
+        }
+      ]
+    }
+  }
+}
