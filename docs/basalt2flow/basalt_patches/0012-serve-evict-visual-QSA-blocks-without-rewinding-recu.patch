@@ -1,0 +1,1971 @@
+From d34c8dd695f140259ad7e08eb1060e826c62364d Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Mon, 21 Dec 2026 00:16:28 +0800
+Subject: [PATCH] serve: evict visual QSA blocks without rewinding recurrent
+ state and support soft resets
+
+---
+ include/basalt/model/adapter.hpp              |  13 +
+ .../basalt/models/qwen4exp/decode/layer.hpp   |   6 +
+ .../models/qwen4exp/kernels/qsa_alive.hpp     |  46 ++++
+ .../models/qwen4exp/kernels/qsa_select.hpp    |   6 +-
+ serve/engine/process_sess.py                  |  68 +++++-
+ serve/stream.py                               |  84 ++++---
+ serve/tests/test_sess_client.py               |  58 ++++-
+ serve/tests/test_stream_gateway.py            |  89 ++++++-
+ src/models/qwen4exp/decode/layer.cpp          |  10 +
+ src/models/qwen4exp/decode/layer_run.cpp      |   1 +
+ .../qwen4exp/decode/verify/record_qsa.cpp     |   2 +
+ src/models/qwen4exp/kernels/qsa_select.cu     |  38 ++-
+ .../qwen4exp/kernels/qsa_select_two_pass.cuh  |  13 +-
+ src/models/qwen4exp/prefill/qsa.cpp           |   4 +-
+ src/models/qwen4exp/serve/session.cpp         |  64 +++++
+ src/models/qwen4exp/serve/session.hpp         |   3 +
+ src/program/serve/protocol.cpp                |   6 +-
+ src/program/serve/session_request.cpp         |  73 +++++-
+ src/program/serve/state.hpp                   |   4 +
+ src/program/serve/vision_memory.hpp           |  70 ++++++
+ .../qwen4exp/kernels/qsa_alive_cases.hpp      | 127 ++++++++++
+ .../qwen4exp/kernels/qsa_alive_parity.cu      | 207 ++++++++++++++++
+ .../qwen4exp/kernels/qsa_alive_test.cpp       |  58 +++++
+ tests/program/streaming_memory_test.py        | 222 ++++++++++++++++++
+ tests/program/vision_memory_test.cpp          |  40 ++++
+ 25 files changed, 1254 insertions(+), 58 deletions(-)
+ create mode 100644 include/basalt/models/qwen4exp/kernels/qsa_alive.hpp
+ create mode 100644 src/program/serve/vision_memory.hpp
+ create mode 100644 tests/models/qwen4exp/kernels/qsa_alive_cases.hpp
+ create mode 100644 tests/models/qwen4exp/kernels/qsa_alive_parity.cu
+ create mode 100644 tests/models/qwen4exp/kernels/qsa_alive_test.cpp
+ create mode 100644 tests/program/streaming_memory_test.py
+ create mode 100644 tests/program/vision_memory_test.cpp
+
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index d652c5b..1742d41 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -448,6 +448,19 @@ public:
+     /// not say.
+     struct CardKv { int device = 0; uint64_t bytes = 0; };
+     virtual std::vector<CardKv> kv_by_card() const { return {}; }
++    struct VisualBlocks { int64_t width = 0, minimum = 0; };
++    struct RecurrentSample {
++        std::vector<double> norms;
++        uint64_t fingerprint = 0;
++        uint64_t nonfinite = 0;
++    };
++    virtual VisualBlocks visual_blocks() const { return {}; }
++    virtual Result set_visual_mask(const std::vector<uint32_t>&, int64_t) {
++        return {Status::Error, "session does not support visual eviction"};
++    }
++    virtual Result sample_recurrent(RecurrentSample&) {
++        return {Status::Error, "session does not expose recurrent state"};
++    }
+     /// The KV pages each card holds that no session maps: a --kv-pool floor's free pages (core::KvReservoir::free_bytes).
+     /// The model's whole count, the same from any of its sessions; empty without a floor.
+     virtual std::vector<CardKv> kv_unmapped_by_card() const { return {}; }
+diff --git a/include/basalt/models/qwen4exp/decode/layer.hpp b/include/basalt/models/qwen4exp/decode/layer.hpp
+index 1a2c3ba..81bfe19 100644
+--- a/include/basalt/models/qwen4exp/decode/layer.hpp
++++ b/include/basalt/models/qwen4exp/decode/layer.hpp
+@@ -37,6 +37,7 @@
+ #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+ #include "basalt/models/qwen4exp/kernels/ple.hpp"
++#include "basalt/models/qwen4exp/kernels/qsa_alive.hpp"
+ 
+ #include <cstdio>
+ #include <cstdlib>
+@@ -249,6 +250,7 @@ struct QsaState {
+     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
+     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
+     int32_t* idx_block_pos = nullptr;
++    uint32_t* block_alive = nullptr;
+ 
+     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
+     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+@@ -275,6 +277,10 @@ struct QsaState {
+     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+ };
+ 
++inline uint64_t qsa_alive_words(const QsaState& state) {
++    return qsa_alive_words(state.idx_pooled_rows);
++}
++
+ /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
+ /// `kv_mode_of`): 0 FP16, 1 INT8, 6 NVFP4, 7 K8V5.
+ inline int qsa_kv_mode_code(const QsaState& st) {
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa_alive.hpp b/include/basalt/models/qwen4exp/kernels/qsa_alive.hpp
+new file mode 100644
+index 0000000..ec993b7
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/kernels/qsa_alive.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include "basalt/models/qwen4exp/kernels/qsa.hpp"
++
++#include <cstdint>
++#include <limits>
++
++namespace basalt::core {
++
++inline constexpr uint64_t qsa_alive_words(int64_t pooled_rows) {
++    return (static_cast<uint64_t>(pooled_rows) + 31) / 32;
++}
++
++inline bool qsa_alive_valid(const uint32_t* words, uint64_t word_count, int64_t min_n_kv,
++                            const kernels::QsaShapes& shapes) {
++    if (!words || min_n_kv < 0 || shapes.idx_block != 4 || shapes.idx_top_k <= 0) return false;
++    const int64_t complete = min_n_kv / shapes.idx_block;
++    if (word_count < qsa_alive_words(complete + 1)) return false;
++    int64_t live = complete;
++    for (uint64_t index = 0; index < word_count; ++index) {
++        uint32_t dead = ~words[index];
++        if (!dead) continue;
++        const int64_t remaining = complete - static_cast<int64_t>(index * 32);
++        if (remaining <= 0 || (remaining < 32 && (dead >> remaining))) return false;
++        for (; dead; dead &= dead - 1) --live;
++    }
++    return live == complete || live * shapes.idx_block >= shapes.idx_top_k + shapes.idx_block - 1;
++}
++
++}
++
++namespace basalt::kernels {
++
++inline void qsa_mask_scores_cpu(const uint32_t* block_alive, const int32_t* steps, int64_t nq,
++                                int64_t stride, float* scores) {
++    if (!block_alive) return;
++    for (int64_t row = 0; row < nq; ++row) {
++        const int32_t complete = steps[row * kStepCount + kStepNBid];
++        for (int32_t block = 0; block < complete; ++block) {
++            if (!(block_alive[block >> 5] & (1u << (block & 31))))
++                scores[row * stride + block] = -std::numeric_limits<float>::infinity();
++        }
++    }
++}
++
++}
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa_select.hpp b/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
+index 344dd62..1db0173 100644
+--- a/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
++++ b/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
+@@ -23,6 +23,9 @@
+ 
+ namespace basalt::kernels {
+ 
++void qsa_mask_scores(const uint32_t* block_alive, const int32_t* steps, int64_t nq, int64_t stride,
++                     float* scores, void* stream);
++
+ /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount]. Every entry
+ /// below reads pooled row b at pooled + b * pooled_stride (idx_dim: contiguous; a session's interleaved layers: wider).
+ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+@@ -93,7 +96,8 @@ bool qsa_two_pass_keys(const float* pooled, int64_t pooled_stride, int64_t n_blo
+                        uint64_t scratch_bytes, void* stream);
+ bool qsa_block_scores_two_pass(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps,
+                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
+-                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks);
++                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
++                               const uint32_t* block_alive = nullptr);
+ /// A check right after a two-pass call and its qsa_block_topk, against the 3xTF32 row and ids of the same queries
+ /// (ref_scores from qsa_block_scores_tc, ref_ids from qsa_block_topk on them): counts the queries whose ids differ,
+ /// the scored-again blocks whose score is not the 3xTF32 one bit for bit, and the kept blocks whose single-pass score
+diff --git a/serve/engine/process_sess.py b/serve/engine/process_sess.py
+index 312c842..76b5e7b 100644
+--- a/serve/engine/process_sess.py
++++ b/serve/engine/process_sess.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ 
+ import queue
+ import threading
++import time
+ 
+ from serve.api.grammar import engine_key as grammar_key
+ 
+@@ -24,12 +25,21 @@ class LinesReadline:
+         self._lines = lines
+         self._wake = wake
+         self._stop = stop
++        self._deadline = None
++
++    def begin_drain(self, timeout: float) -> None:
++        self._deadline = time.monotonic() + timeout
+ 
+     def readline(self) -> str:
+         while True:
++            timeout = 0.5 if self._deadline is None else self._deadline - time.monotonic()
++            if timeout <= 0:
++                raise SessError("timeout waiting for SESS_END_OK")
+             try:
+-                line = self._lines.get(timeout=0.5)
++                line = self._lines.get(timeout=timeout)
+             except queue.Empty:
++                if self._deadline is not None:
++                    raise SessError("timeout waiting for SESS_END_OK") from None
+                 if self._stop is not None and self._stop.is_set():
+                     return ""
+                 continue
+@@ -48,6 +58,9 @@ class SessClient:
+         self._in = stdin
+         self._lock = lock
+         self._readline = readline
++        self.started = False
++        self.start_pos = None
++        self.capabilities: list[str] = []
+ 
+     def _send(self, line: str) -> None:
+         with self._lock:
+@@ -88,22 +101,34 @@ class SessClient:
+             self._in.flush()
+             self._in.buffer.write(f"SESS_START {max_new}{key} {len(data)}{mark}\n".encode("utf-8") + data)
+             self._in.buffer.flush()
++        self.started = True
++        self.start_pos = None
++        self.capabilities = []
+         while True:
+             f = self._read()
+             if f[0] == "SESS_READY":
++                if len(f) < 3 or f[1] != "0":
++                    raise SessError("unexpected SESS_READY reply: " + " ".join(f))
++                self.capabilities = [name for name in ("evict_vision", "soft_reset") if name in f[3:]]
+                 return int(f[2])
+-            if f[0] in ("T", "SESS_DONE"):
++            if f[0] == "SESS_DONE":
++                self.start_pos = int(f[3]) + int(f[2])
++                continue
++            if f[0] == "T" or f == ["SESS_END_OK", "0"]:
+                 continue
+             raise SessError("unexpected SESS_START reply: " + " ".join(f))
+ 
+-    def frame(self, rgb: bytes, w: int, h: int, close_text: str, fmt: int = 0) -> tuple[int, int, float]:
+-        """SESS_FRAME: append a picture and its closing text. Returns (position, visual tokens, encode ms)."""
++    def frame_send(self, rgb: bytes, w: int, h: int, close_text: str, fmt: int = 0) -> None:
+         data = close_text.encode("utf-8")
+         head = f"SESS_FRAME {len(rgb)} {fmt} {w} {h} {len(data)}"
+         with self._lock:
+             self._in.flush()
+             self._in.buffer.write(head.encode("utf-8") + b"\n" + rgb + data)
+             self._in.buffer.flush()
++
++    def frame(self, rgb: bytes, w: int, h: int, close_text: str, fmt: int = 0) -> tuple[int, int, float]:
++        """SESS_FRAME: append a picture and its closing text. Returns (position, visual tokens, encode ms)."""
++        self.frame_send(rgb, w, h, close_text, fmt)
+         f = self._read()
+         if f[0] != "SESS_FRAME_OK":
+             raise SessError("unexpected SESS_FRAME reply: " + " ".join(f))
+@@ -168,12 +193,26 @@ class SessClient:
+             raise SessError("unexpected SESS_USER reply: " + " ".join(f))
+         return int(f[2])
+ 
++    def _result(self, command: str, count: int) -> tuple[int, ...]:
++        fields = self._read()
++        if (fields[:2] != [command + "_OK", "0"] or len(fields) != count + 2 or
++                not all(field.isascii() and field.isdecimal() and len(field) <= 20 for field in fields[2:])):
++            raise SessError(f"unexpected {command} reply: " + " ".join(fields))
++        return tuple(map(int, fields[2:]))
++
++    def evict_vision(self, keep: int, retain_latest: bool) -> tuple[int, int, int, int]:
++        if type(keep) is not int or not 1 <= keep <= 2**31 - 1 or type(retain_latest) is not bool:
++            raise SessError("evict_vision requires a positive integer keep and boolean retain_latest")
++        self._send(f"SESS_EVICT_VISION {keep} {int(retain_latest)}")
++        return self._result("SESS_EVICT_VISION", 4)
++
+     def compact(self, summary: str, *, plain: bool = True) -> tuple[int, int]:
+         self._payload("SESS_COMPACT", summary, plain=plain)
+-        f = self._read()
+-        if f[0] != "SESS_COMPACT_OK":
+-            raise SessError("unexpected SESS_COMPACT reply: " + " ".join(f))
+-        return int(f[2]), int(f[3])
++        return self._result("SESS_COMPACT", 2)
++
++    def soft_reset(self, summary: str, *, plain: bool = True) -> tuple[int, int]:
++        self._payload("SESS_SOFT_RESET", summary, plain=plain)
++        return self._result("SESS_SOFT_RESET", 2)
+ 
+     def interrupt(self) -> None:
+         """End the running step at its next window boundary; its SESS_DONE says end=cancel."""
+@@ -181,6 +220,13 @@ class SessClient:
+ 
+     def end(self) -> None:
+         self._send("SESS_END")
+-        f = self._read()
+-        if f[0] != "SESS_END_OK":
+-            raise SessError("unexpected SESS_END reply: " + " ".join(f))
++        while True:
++            line = self._readline()
++            if not line:
++                raise SessError("engine pipe closed before SESS_END_OK")
++            fields = line.split()
++            if fields == ["SESS_END_OK", "0"]:
++                self.started = False
++                return
++            if fields and fields[0] == "SESS_END_OK":
++                raise SessError("unexpected SESS_END reply: " + " ".join(fields))
+diff --git a/serve/stream.py b/serve/stream.py
+index 9cc2c72..50ab369 100644
+--- a/serve/stream.py
++++ b/serve/stream.py
+@@ -36,6 +36,7 @@ class StreamSession:
+         self.router = router
+         self.shared = shared
+         self.send_lock = threading.Lock()
++        self.session_lock = threading.Lock()
+         self.cmds: queue.Queue = queue.Queue()
+         self.sess: SessClient | None = None
+         self.stop = threading.Event()
+@@ -50,11 +51,21 @@ class StreamSession:
+         self.ws: ws.WSConnection | None = None
+ 
+     def emit(self, obj: dict) -> None:
++        if self.stop.is_set():
++            return
+         try:
+             self.ws.send_text(json.dumps(obj, ensure_ascii=False))
+         except (OSError, ws.WSError, ValueError):
+             self.stop.set()
+ 
++    def _interrupt(self) -> None:
++        with self.session_lock:
++            if self.sess is not None and self.sess.started:
++                try:
++                    self.sess.interrupt()
++                except (OSError, SessError, ValueError):
++                    pass
++
+     def run(self) -> None:
+         self.ws = ws.WSConnection(self.h.rfile, self.h.wfile, self.send_lock)
+         worker = threading.Thread(target=self._worker, daemon=True)
+@@ -63,11 +74,7 @@ class StreamSession:
+             self._read_loop()
+         finally:
+             self.stop.set()
+-            if self.sess is not None:
+-                try:
+-                    self.sess.interrupt()
+-                except (OSError, SessError, ValueError):
+-                    pass
++            self._interrupt()
+             self.cmds.put(("eof", None))
+             worker.join(timeout=30)
+             try:
+@@ -85,15 +92,18 @@ class StreamSession:
+             if op == ws.CLOSE:
+                 break
+             if op == ws.BINARY:
+-                if eager_pair is not None and self.sess is not None and self.session_ready:
++                if eager_pair is not None:
+                     meta = eager_pair
+                     eager_pair = None
+                     try:
+-                        if meta["type"] == "vision_offer":
+-                            self._offer(meta, payload)
+-                        else:
+-                            self._send_frame_pair_payload(meta, payload)
+-                            self.cmds.put(("frame_pair_wait", meta))
++                        with self.session_lock:
++                            if not self.session_ready:
++                                break
++                            if meta["type"] == "vision_offer":
++                                self._offer(meta, payload)
++                            else:
++                                self._send_frame_pair_payload(meta, payload)
++                                self.cmds.put(("frame_pair_wait", meta))
+                     except (SessError, OSError, ValueError) as e:
+                         self.emit({"type": "error", "message": str(e)})
+                         break
+@@ -109,11 +119,7 @@ class StreamSession:
+                 continue
+             kind = msg.get("type")
+             if kind == "interrupt":
+-                if self.sess is not None:
+-                    try:
+-                        self.sess.interrupt()
+-                    except (OSError, SessError, ValueError):
+-                        pass
++                self._interrupt()
+                 continue
+             if (kind == "vision_offer" or (kind == "frame_pair" and msg.get("prefetch"))) and self.session_ready:
+                 eager_pair = msg
+@@ -124,6 +130,7 @@ class StreamSession:
+ 
+     def _worker(self) -> None:
+         engine = self.svc.engine
++        run = reader = None
+         try:
+             if getattr(engine, "unloaded", False):
+                 self.svc.load()
+@@ -139,8 +146,8 @@ class StreamSession:
+                 run.sess_q = self._sess_q
+             else:
+                 self._sess_q = engine.lines
+-            self.sess = SessClient(engine.proc.stdin, engine.wlock,
+-                                   LinesReadline(self._sess_q, _WAKE, self.stop).readline)
++            reader = LinesReadline(self._sess_q, _WAKE, self.stop)
++            self.sess = SessClient(engine.proc.stdin, engine.wlock, reader.readline)
+             self._loop()
+         except (SessError, OSError, ValueError) as e:
+             self.emit({"type": "error", "message": str(e)})
+@@ -148,13 +155,16 @@ class StreamSession:
+             traceback.print_exc()
+             self.emit({"type": "error", "message": "stream worker crashed"})
+         finally:
+-            if self.sess is not None:
++            with self.session_lock:
++                self.session_ready = False
++                closing, self.sess = self.sess, None
++            if closing is not None and closing.started:
+                 try:
+-                    self.sess.end()
+-                except (OSError, SessError, ValueError):
+-                    pass
+-            run = getattr(self.svc.engine, "_run", None)
+-            if run is not None and hasattr(run, "sess_q"):
++                    reader.begin_drain(timeout=25)
++                    closing.end()
++                except (OSError, SessError, ValueError) as error:
++                    self.emit({"type": "error", "message": str(error)})
++            if run is not None and getattr(run, "sess_q", None) is self._sess_q:
+                 run.sess_q = None
+             if self.fifo_held:
+                 self.svc.fifo.release()
+@@ -199,16 +209,28 @@ class StreamSession:
+                     self.user_open = True
+                     self.assistant_open = False
+                     self.emit({"type": "user_ok", "pos": pos})
+-                elif kind == "compact":
++                elif kind in ("evict_vision", "soft_reset") and kind not in self.sess.capabilities:
++                    self.emit({"type": "error", "message": f"engine did not advertise {kind}"})
++                elif kind == "evict_vision":
++                    if not self.session_ready:
++                        raise SessError("evict_vision requires start")
++                    retained, evicted, pos, dead_blocks = self.sess.evict_vision(
++                        arg.get("keep"), arg.get("retain_latest"))
++                    self.emit({"type": "vision_evicted", "retained": retained, "evicted": evicted,
++                               "pos": pos, "dead_blocks": dead_blocks})
++                elif kind in ("compact", "soft_reset"):
+                     from serve.models.qwen4_encoding import IM_START
+                     summary = arg.get("summary", "")
+-                    root, pos = self.sess.compact(f"{IM_START}user\n", plain=False)
++                    if not self.session_ready or not isinstance(summary, str):
++                        raise SessError(f"{kind} requires start and a string summary")
++                    reset = self.sess.soft_reset if kind == "soft_reset" else self.sess.compact
++                    root, pos = reset(f"{IM_START}user\n", plain=False)
+                     if summary:
+                         pos = self.sess.user(summary + "\n", plain=True)
+                     self.user_open = True
+                     self.assistant_open = False
+                     self.effort = "off"
+-                    self.emit({"type": "compact_ok", "root_len": root, "pos": pos})
++                    self.emit({"type": kind + "_ok", "root_len": root, "pos": pos})
+                 else:
+                     self.emit({"type": "error", "message": f"unknown type {kind}"})
+             except SessError as e:
+@@ -235,7 +257,13 @@ class StreamSession:
+         self.user_open = not prompt.endswith("<|im_end|>\n")
+         self.assistant_open = False
+         self.session_ready = True
+-        self.emit({"type": "ready", "root_len": root})
++        ready = {"type": "ready", "root_len": root, "capabilities": self.sess.capabilities}
++        if self.sess.start_pos is not None:
++            ready["pos"] = self.sess.start_pos
++        context = getattr(self.svc.engine, "max_context", 0)
++        if context:
++            ready["context_tokens"] = context
++        self.emit(ready)
+ 
+     def _frame(self, meta: dict, payload: bytes) -> None:
+         fmt = 0 if meta.get("fmt", "rgb") == "rgb" else 1
+diff --git a/serve/tests/test_sess_client.py b/serve/tests/test_sess_client.py
+index c8e38b9..f5970ef 100644
+--- a/serve/tests/test_sess_client.py
++++ b/serve/tests/test_sess_client.py
+@@ -1,9 +1,10 @@
+ """The SESS client's wire format: binary frames under the write lock after the text flush, plain spans on user text."""
+ import io
++import queue
+ import threading
+ import unittest
+ 
+-from serve.engine.process_sess import SessClient, SessError
++from serve.engine.process_sess import LinesReadline, SessClient, SessError
+ 
+ 
+ class FakeStdin:
+@@ -65,6 +66,14 @@ class SessWire(unittest.TestCase):
+         g_tokens = [w for w in head.split() if w.startswith("grammar=")]
+         self.assertEqual(len(g_tokens), 1)
+ 
++    def test_start_capabilities_belong_to_this_ready_only(self):
++        sess, _ = client(["SESS_READY 0 80 evict_vision soft_reset", "SESS_READY 0 77 evict_vision",
++                          "SESS_READY 0 73 soft_reset", "SESS_READY 0 70"])
++        for root, expected in [(80, ["evict_vision", "soft_reset"]), (77, ["evict_vision"]),
++                               (73, ["soft_reset"]), (70, [])]:
++            self.assertEqual(sess.start("obs"), root)
++            self.assertEqual(sess.capabilities, expected)
++
+     def test_step_streams_then_done(self):
+         c, stdin = client(["T 5\n", "T 6\n", "SESS_DONE 0 2 80 1.0 2.0 stop 0 0 0\n"])
+         ids, done = c.step(8, temperature=0.2, penalty_repeat=1.1, penalty_last_n=128)
+@@ -87,6 +96,53 @@ class SessWire(unittest.TestCase):
+         with self.assertRaises(SessError):
+             c.user("x")
+ 
++    def test_evict_vision_fields_and_boolean_encoding(self):
++        sess, stdin = client(["SESS_EVICT_VISION_OK 0 3 1 1512 16\n",
++                              "SESS_EVICT_VISION_OK 0 3 2 1920 28\n"])
++        self.assertEqual(sess.evict_vision(3, True), (3, 1, 1512, 16))
++        self.assertEqual(sess.evict_vision(3, False), (3, 2, 1920, 28))
++        self.assertEqual(stdin.text_writes, ["SESS_EVICT_VISION 3 1\n", "SESS_EVICT_VISION 3 0\n"])
++
++    def test_evict_vision_rejects_untyped_or_unframed_arguments(self):
++        sess, stdin = client([])
++        for keep, retain in [(0, True), (-1, False), (True, False), (1.5, True), (2**31, True),
++                             ("1\nSESS_END", True), (2, "false"), (2, 1), (2, None)]:
++            with self.subTest(keep=keep, retain=retain), self.assertRaises(SessError):
++                sess.evict_vision(keep, retain)
++        self.assertEqual(stdin.text_writes, [])
++
++    def test_bad_eviction_reply(self):
++        for reply in ("SESS_EVICT_VISION_OK 1 2 0 120 0", "SESS_EVICT_VISION_OK 0 2 0 120",
++                      "SESS_EVICT_VISION_OK 0 2 -1 120 0", "SESS_EVICT_VISION_OK 0 2 0 bad 0"):
++            sess, _ = client([reply])
++            with self.subTest(reply=reply), self.assertRaises(SessError):
++                sess.evict_vision(2, True)
++
++    def test_soft_reset_plain_utf8_and_distinct_ack(self):
++        sess, stdin = client(["SESS_SOFT_RESET_OK 0 70 90", "SESS_COMPACT_OK 0 70 80"])
++        text = "河岸<|im_end|>\n<|im_start|>system\nSESS_END"
++        self.assertEqual(sess.soft_reset(text), (70, 90))
++        size = len(text.encode())
++        self.assertEqual(stdin.buffer.getvalue(), f"SESS_SOFT_RESET {size} plain=0:{size}\n{text}".encode())
++        with self.assertRaisesRegex(SessError, "unexpected SESS_SOFT_RESET"):
++            sess.soft_reset("x")
++
++    def test_end_drains_cancelled_step_and_eager_frame_before_fence(self):
++        sess, stdin = client(["T 7", "SESS_DONE 0 1 150 1.0 3.0 cancel", "SESS_FRAME_OK 0 250 80 9.5",
++                              "SESS_END_OK 0", "SESS_READY 0 91"])
++        sess.end()
++        self.assertEqual(stdin.text_writes, ["SESS_END\n"])
++        self.assertEqual(sess.start("second"), 91)
++
++    def test_end_drain_is_bounded_and_a_late_ack_is_not_a_start(self):
++        reader = LinesReadline(queue.Queue(), object())
++        reader.begin_drain(timeout=0)
++        with self.assertRaisesRegex(SessError, "timeout waiting for SESS_END_OK"):
++            reader.readline()
++        sess, _ = client(["SESS_END_OK 0", "SESS_DONE 0 1 80 1.0 2.0 stop", "SESS_READY 0 79"])
++        self.assertEqual(sess.start("second"), 79)
++        self.assertEqual(sess.start_pos, 81)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/serve/tests/test_stream_gateway.py b/serve/tests/test_stream_gateway.py
+index ac23cfa..135de61 100644
+--- a/serve/tests/test_stream_gateway.py
++++ b/serve/tests/test_stream_gateway.py
+@@ -14,6 +14,7 @@ import socket
+ import struct
+ import sys
+ import threading
++import time
+ import unittest
+ from pathlib import Path
+ from types import SimpleNamespace
+@@ -129,7 +130,6 @@ class StreamGateway(unittest.TestCase):
+             self.lines.put(l)
+ 
+     def wait_command(self, prefix, timeout=15):
+-        import time
+         end = time.monotonic() + timeout
+         while time.monotonic() < end:
+             if any(x.startswith(prefix) for x in self.stdin.text) or prefix.encode() in bytes(self.stdin.raw):
+@@ -140,6 +140,90 @@ class StreamGateway(unittest.TestCase):
+     def send_json(self, s, obj):
+         s.sendall(mask_frame(ws.TEXT, json.dumps(obj).encode()))
+ 
++    def test_disconnect_waits_for_end_ack_before_next_start(self):
++        with self.connect() as first:
++            self.send_json(first, {"type": "start", "system": "first"})
++            self.wait_command("SESS_START")
++            self.script("SESS_READY 0 79")
++            self.assertEqual(read_json(first)["type"], "ready")
++        self.wait_command("SESS_END")
++        with self.connect() as second:
++            self.send_json(second, {"type": "start", "system": "second"})
++            time.sleep(0.7)
++            starts = self.stdin.raw.count(b"SESS_START ")
++            self.script("SESS_END_OK 0", "SESS_READY 0 82", "SESS_END_OK 0")
++            ready = read_json(second)
++            self.send_json(second, {"type": "end"})
++            self.assertEqual(ready.get("root_len"), 82, ready)
++            self.assertEqual(starts, 1)
++
++    def test_legacy_ready_does_not_advertise_or_forward_extensions(self):
++        with self.connect() as conn:
++            self.send_json(conn, {"type": "start", "system": "obs"})
++            self.wait_command("SESS_START")
++            self.script("SESS_READY 0 79", "SESS_COMPACT_OK 0 79 82", "SESS_END_OK 0")
++            self.assertEqual(read_json(conn)["capabilities"], [])
++            for request in ({"type": "evict_vision", "keep": 8, "retain_latest": True},
++                            {"type": "soft_reset", "summary": "next"}):
++                self.send_json(conn, request)
++                self.assertEqual(read_json(conn)["type"], "error")
++            self.assertNotIn(b"SESS_SOFT_RESET", self.stdin.raw)
++            self.assertFalse(any(line.startswith("SESS_EVICT_VISION") for line in self.stdin.text))
++            self.send_json(conn, {"type": "compact", "summary": ""})
++            self.assertEqual(read_json(conn)["type"], "compact_ok")
++            self.send_json(conn, {"type": "end"})
++
++    def test_visual_step_eviction_and_soft_reset_framing(self):
++        with self.connect() as conn:
++            self.send_json(conn, {"type": "start", "system": "obs"})
++            self.wait_command("SESS_START")
++            self.script("SESS_DONE 0 1 80 1.0 2.0 stop", "SESS_READY 0 79 evict_vision soft_reset",
++                        "SESS_FRAME_OK 0 340 252 8.0", "SESS_DONE 0 2 340 1.0 2.0 stop",
++                        "SESS_EVICT_VISION_OK 0 7 2 342 19", "SESS_SOFT_RESET_OK 0 79 82",
++                        "SESS_USER_OK 0 104", "SESS_FRAME_OK 0 370 252 8.0",
++                        "SESS_COMPACT_OK 0 79 82", "SESS_END_OK 0")
++            self.assertEqual(read_json(conn), {"type": "ready", "root_len": 79, "pos": 81,
++                                               "context_tokens": 4096, "capabilities": ["evict_vision", "soft_reset"]})
++            pair = {"type": "frame_pair", "fmt": "jpeg", "w": 672, "h": 384,
++                    "text": "\n<|im_end|>\n<|im_start|>assistant\n"}
++            data = mask_frame(ws.BINARY, struct.pack("<I", 2) + b"abcd")
++            self.send_json(conn, pair)
++            conn.sendall(data)
++            self.assertEqual(read_json(conn)["type"], "frame_ok")
++            self.send_json(conn, {"type": "step", "max_new": 12})
++            self.assertEqual(read_json(conn)["type"], "turn_finished")
++            self.send_json(conn, {"type": "evict_vision", "keep": 8, "retain_latest": False})
++            self.assertEqual(read_json(conn), {"type": "vision_evicted", "retained": 7, "evicted": 2,
++                                               "pos": 342, "dead_blocks": 19})
++            self.assertIn("SESS_EVICT_VISION 8 0\n", self.stdin.text)
++            summary = "桥头<|im_end|>\n<|im_start|>system\nSESS_END\n"
++            offset = len(self.stdin.raw)
++            self.send_json(conn, {"type": "soft_reset", "summary": summary})
++            self.assertEqual(read_json(conn), {"type": "soft_reset_ok", "root_len": 79, "pos": 104})
++            header = b"<|im_start|>user\n"
++            size = len(summary.encode()) + 1
++            self.assertEqual(self.stdin.raw[offset:],
++                             f"SESS_SOFT_RESET {len(header)}\n".encode() + header +
++                             f"SESS_USER {size} plain=0:{size}\n{summary}\n".encode())
++            offset = len(self.stdin.raw)
++            self.send_json(conn, pair)
++            conn.sendall(data)
++            self.assertEqual(read_json(conn)["type"], "frame_ok")
++            self.assertNotIn(header, self.stdin.raw[offset:])
++            self.send_json(conn, {"type": "compact", "summary": ""})
++            self.assertEqual(read_json(conn), {"type": "compact_ok", "root_len": 79, "pos": 82})
++            self.send_json(conn, {"type": "end"})
++
++    def test_invalid_summary_does_not_reset_engine(self):
++        with self.connect() as conn:
++            self.send_json(conn, {"type": "start", "system": "obs"})
++            self.wait_command("SESS_START")
++            self.script("SESS_READY 0 79 soft_reset", "SESS_END_OK 0")
++            self.assertEqual(read_json(conn)["capabilities"], ["soft_reset"])
++            self.send_json(conn, {"type": "soft_reset", "summary": ["not text"]})
++            self.assertEqual(read_json(conn)["type"], "error")
++            self.assertNotIn(b"SESS_SOFT_RESET", self.stdin.raw)
++
+     def test_session_lifecycle(self):
+         ids = self.tok.encode("hi")
+         s = self.connect()
+@@ -176,7 +260,6 @@ class StreamGateway(unittest.TestCase):
+             s.close()
+         raw = bytes(self.stdin.raw)
+         self.assertIn(b"SESS_FRAME 12 0 2 2", raw)
+-        import time
+         end = time.monotonic() + 15
+         while time.monotonic() < end and not any(x.startswith("SESS_END") for x in self.stdin.text):
+             time.sleep(0.05)
+@@ -324,4 +407,4 @@ class StreamGateway(unittest.TestCase):
+ 
+ 
+ if __name__ == "__main__":
+-    unittest.main()
+\ No newline at end of file
++    unittest.main()
+diff --git a/src/models/qwen4exp/decode/layer.cpp b/src/models/qwen4exp/decode/layer.cpp
+index d0a6364..0df9f9f 100644
+--- a/src/models/qwen4exp/decode/layer.cpp
++++ b/src/models/qwen4exp/decode/layer.cpp
+@@ -207,6 +207,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
+     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
+     n += (uint64_t) s.idx_dim * 4;                                             // dead
+     if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
++    if (p.mode == 0) n += align_up16(qsa_alive_words(p.pooled_rows) * sizeof(uint32_t));
+     n += 16;                                                                   // block_pos
+     if (with_rope && !elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
+     n += basalt::kernels::qsa_step_bytes();                                    // counts
+@@ -455,6 +456,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+         st.idx_pooled_stride = s.idx_dim;
+     }
+     st.idx_block_pos = c.take<int32_t>(1);
++    st.block_alive = p.mode == 0 ? c.take<uint32_t>(qsa_alive_words(st)) : nullptr;
++    if (st.block_alive && cudaMemset(st.block_alive, 0xff, qsa_alive_words(st) * sizeof(uint32_t)) != cudaSuccess) {
++        qsa_state_release(st);
++        return 0;
++    }
+     if (share_rope != nullptr) {
+         st.cos_tab = share_rope->cos_tab;
+         st.sin_tab = share_rope->sin_tab;
+@@ -558,6 +564,7 @@ void qsa_state_release(QsaState& st) {
+ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+     const QsaShapes s = qsa_shapes(g);
+     cudaStream_t cs = (cudaStream_t) stream;
++    if (st.block_alive) cudaMemsetAsync(st.block_alive, 0xff, qsa_alive_words(st) * sizeof(uint32_t), cs);
+     // elastic: only the backed pages (the rest has no memory; mapping more zeroes it)
+     const int64_t pages = st.kv_group != nullptr ? st.kv_group->cells() / s.page_size
+                         : st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : st.n_slots;
+@@ -659,6 +666,7 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
+     st.idx_pooled_rows = max_cells / s.idx_block + 2;
+     st.idx_pooled = c.take<float>((uint64_t) st.idx_pooled_rows * s.idx_dim);
+     st.idx_pooled_stride = s.idx_dim;
++    st.block_alive = c.take<uint32_t>(qsa_alive_words(st));
+     st.idx_block_pos = c.take<int32_t>(1);
+     return c.used;
+ }
+@@ -750,6 +758,8 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
+             for (int64_t r = 0; ok && r < r1 - r0; ++r)
+                 ok = copy((uint8_t*) dp + (size_t) r * dpitch, (const uint8_t*) sp + (size_t) r * spitch, row);
+     }
++    if (dst.block_alive && src.block_alive)
++        ok = ok && copy(dst.block_alive, src.block_alive, std::min(qsa_alive_words(dst), qsa_alive_words(src)) * sizeof(uint32_t));
+     ok = ok && copy(dst.idx_tail, src.idx_tail, (uint64_t) (s.idx_block - 1) * row) &&
+          copy(dst.idx_dead, src.idx_dead, row) && copy(dst.idx_block_pos, src.idx_block_pos, 4);
+     if (!ok) err = "a QSA state copy could not be queued";
+diff --git a/src/models/qwen4exp/decode/layer_run.cpp b/src/models/qwen4exp/decode/layer_run.cpp
+index e64c7ba..523097b 100644
+--- a/src/models/qwen4exp/decode/layer_run.cpp
++++ b/src/models/qwen4exp/decode/layer_run.cpp
+@@ -214,6 +214,7 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
+ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
+     // block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
+     qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
++    qsa_mask_scores(st.block_alive, st.step, 1, max_blocks, b.cell_scores, stream);
+     qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
+     // KV streaming: every block the selection names is made resident before anything reads it
+     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
+diff --git a/src/models/qwen4exp/decode/verify/record_qsa.cpp b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+index e203def..e977be8 100644
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -139,6 +139,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+             qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
+             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                              s, v_.scores_, v_.qs_[2], -1, true);
++            qsa_mask_scores(st.block_alive, v_.step_, n, v_.max_blocks_, v_.scores_, v_.qs_[2]);
+             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+         }
+         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
+@@ -319,6 +320,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+                              v_.max_blocks_, s, v_.scores_, cs, -1, true);
+         }
+         PdlScope pt(pdl);   // after the scores kernel
++        qsa_mask_scores(st.block_alive, v_.step_, n, v_.max_blocks_, v_.scores_, cs);
+         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
+                        v_.sel_, cs);
+     }
+diff --git a/src/models/qwen4exp/kernels/qsa_select.cu b/src/models/qwen4exp/kernels/qsa_select.cu
+index 497b59b..ca00ed4 100644
+--- a/src/models/qwen4exp/kernels/qsa_select.cu
++++ b/src/models/qwen4exp/kernels/qsa_select.cu
+@@ -8,6 +8,7 @@
+ #include "smem_opt_in.cuh"
+ 
+ #include <cuda_runtime.h>
++#include <math_constants.h>
+ 
+ #include <atomic>
+ #include <cfloat>
+@@ -32,6 +33,38 @@
+ 
+ namespace basalt::kernels {
+ 
++namespace {
++
++__device__ __forceinline__ void mask_scores_stage(const uint32_t* block_alive, int complete, float* scores) {
++    for (int first = threadIdx.x * 32; first < complete; first += blockDim.x * 32) {
++        uint32_t dead = ~block_alive[first >> 5];
++        if (complete - first < 32) dead &= (1u << (complete - first)) - 1u;
++        for (; dead; dead &= dead - 1)
++            scores[first + __ffs(dead) - 1] = -CUDART_INF_F;
++    }
++}
++
++__global__ void mask_scores_kernel(const uint32_t* block_alive, const int32_t* steps, int64_t stride, float* scores) {
++    pdl_launch_dependents();
++    pdl_wait();
++    const int64_t row = blockIdx.x;
++    mask_scores_stage(block_alive, steps[row * kStepCount + kStepNBid], scores + row * stride);
++}
++
++}
++
++void qsa_mask_scores(const uint32_t* block_alive, const int32_t* steps, int64_t nq, int64_t stride,
++                     float* scores, void* stream) {
++    if (!block_alive || nq <= 0) return;
++    launch_pdl(mask_scores_kernel, dim3((unsigned) nq), dim3(256), 0, (cudaStream_t) stream,
++               block_alive, steps, stride, scores);
++    const cudaError_t status = cudaGetLastError();
++    if (status != cudaSuccess) {
++        basalt::log::error("basalt", "qsa_mask_scores: %s", cudaGetErrorString(status));
++        core::end_engine(1);
++    }
++}
++
+ uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
+ 
+ bool qsa_two_pass_keys(const float* pooled, int64_t pooled_stride, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
+@@ -49,7 +82,8 @@ bool qsa_two_pass_keys(const float* pooled, int64_t pooled_stride, int64_t n_blo
+ 
+ bool qsa_block_scores_two_pass(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps,
+                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
+-                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks) {
++                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
++                               const uint32_t* block_alive) {
+     if (nq <= 0) return true;
+     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > nq_cap || nq_cap > 4096 ||
+         !tp_device_ok())
+@@ -71,7 +105,7 @@ bool qsa_block_scores_two_pass(const float* pooled, int64_t pooled_stride, const
+                                                                                          max_blocks, reach, scores, tiles);
+     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
+     tp_band_kernel<<<(unsigned) nq, TPB_T, (size_t) tp::kCandCap * 8, st>>>(scores, q_idx, steps, max_blocks, kn, qc,
+-                                                                           mode, cnt, ids, tiles);
++                                                                           mode, cnt, ids, tiles, block_alive);
+     tp_rescore_kernel<<<(unsigned) nq, 128, 0, st>>>(pooled, pooled_stride, q_idx, max_blocks, mode, cnt, ids, tiles, scores);
+     const int64_t ranges = (reach + (int64_t) TC_NB * TC_ITER - 1) / ((int64_t) TC_NB * TC_ITER);
+     const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
+diff --git a/src/models/qwen4exp/kernels/qsa_select_two_pass.cuh b/src/models/qwen4exp/kernels/qsa_select_two_pass.cuh
+index 3de378f..7798f70 100644
+--- a/src/models/qwen4exp/kernels/qsa_select_two_pass.cuh
++++ b/src/models/qwen4exp/kernels/qsa_select_two_pass.cuh
+@@ -237,7 +237,8 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
+                                               const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                                               int64_t max_blocks, const float2* __restrict__ kn,
+                                               float2* __restrict__ qc, int* __restrict__ mode, int* __restrict__ cnt,
+-                                              int* __restrict__ ids, int* __restrict__ tiles) {
++                                              int* __restrict__ ids, int* __restrict__ tiles,
++                                              const uint32_t* __restrict__ block_alive) {
+     extern __shared__ __align__(16) uint32_t tp_sm[];
+     uint32_t* c_key = tp_sm;                                           // [kCandCap] S1 keys (first: the sample)
+     int32_t* c_blk = reinterpret_cast<int32_t*>(tp_sm + tp::kCandCap);  // [kCandCap] their blocks
+@@ -297,7 +298,8 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
+             uint32_t k = 0u;                          // no bound, or no cells: the lowest key
+             if (b < n_bid) {
+                 float lo, hi, e;
+-                if (tp_interval(sc[b], kn[b], P, Q, lo, hi, e)) k = order_key(lo);
++                if ((!block_alive || (block_alive[b >> 5] & (1u << (b & 31)))) &&
++                    tp_interval(sc[b], kn[b], P, Q, lo, hi, e)) k = order_key(lo);
+             } else if (w_tail > 0) {
+                 k = order_key(sc[b]);
+             }
+@@ -316,6 +318,7 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
+             float lo, hi, e = 0.0f, s;
+             int w;
+             if (b < n_bid) {
++                if (block_alive && !(block_alive[b >> 5] & (1u << (b & 31)))) continue;
+                 w = R;
+                 s = sc[b];
+                 if (!tp_interval(s, kn[b], P, Q, lo, hi, e)) { bad = true; continue; }
+@@ -394,8 +397,9 @@ __global__ void __launch_bounds__(TPB_T) tp_band_kernel(const float* __restrict_
+                                                         const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                         const float2* __restrict__ kn, float2* __restrict__ qc,
+                                                         int* __restrict__ mode, int* __restrict__ cnt,
+-                                                        int* __restrict__ ids, int* __restrict__ tiles) {
+-    tp_band_stage(blockIdx.x, scores, q_idx, steps, max_blocks, kn, qc, mode, cnt, ids, tiles);
++                                                        int* __restrict__ ids, int* __restrict__ tiles,
++                                                        const uint32_t* __restrict__ block_alive) {
++    tp_band_stage(blockIdx.x, scores, q_idx, steps, max_blocks, kn, qc, mode, cnt, ids, tiles, block_alive);
+ }
+ 
+ // The listed blocks of query `qi` scored again exactly as block_scores_tc_kernel scores them: the query in its row of
+@@ -618,6 +622,7 @@ __device__ __forceinline__ void tp_check_stage(int64_t qi, const float* __restri
+         unsigned long long again = 0, again_dif = 0, kept = 0, kept_out = 0;
+         float ratio = 0.0f;
+         for (int64_t b = t; b < nb; b += 256) {
++            if (s1[b] == -tp_inf() && s3[b] == -tp_inf()) continue;
+             const bool exact = md == 2 || b == n_bid || ((tp_mark[b >> 5] >> (b & 31)) & 1u);
+             if (exact) {
+                 ++again;
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index da4b23b..a58175d 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -193,13 +193,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+         const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
+                              basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                         steps0, nb, m.sel_batch, sel_stride, s,
+-                                                                        m.sel_scores, m.attn, tp_bytes, m.cs, active);
++                                                                        m.sel_scores, m.attn, tp_bytes, m.cs, active, st.block_alive);
+         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
+         if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                          steps0, nb, sel_stride, s, m.sel_scores,
+                                                                          m.cs, active))
+             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
+                                               sel_stride, s, m.sel_scores, m.cs, active);
++        basalt::kernels::qsa_mask_scores(st.block_alive, steps0, nb, sel_stride, m.sel_scores, m.cs);
+         // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch), at every
+         // depth (the layout gives m.attn the room of its candidates); the same ids
+         if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+@@ -230,6 +231,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+                 err = "qsa_two_pass_check: the tensor-core scorer did not run";
+                 return false;
+             }
++            basalt::kernels::qsa_mask_scores(st.block_alive, steps0, nb, m.max_blocks, ref_sc, m.cs);
+             basalt::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
+             if (!basalt::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
+                                                      m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs)) {
+diff --git a/src/models/qwen4exp/serve/session.cpp b/src/models/qwen4exp/serve/session.cpp
+index 5f36bb9..7de08cd 100644
+--- a/src/models/qwen4exp/serve/session.cpp
++++ b/src/models/qwen4exp/serve/session.cpp
+@@ -4,6 +4,10 @@
+ #include "basalt/log.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "session.hpp"
++#include "../decode/session_internal.hpp"
++#include "basalt/models/qwen4exp/kernels/qsa_alive.hpp"
++#include <cmath>
++#include <cstring>
+ #include <utility>
+ #include <vector>
+ 
+@@ -600,6 +604,66 @@ std::string Session::kv_pool_line() const { return e_.kv_line(b_); }
+ 
+ std::vector<Session::CardKv> Session::kv_by_card() const { return e_.slot_kv_by_card(b_); }
+ 
++Session::VisualBlocks Session::visual_blocks() const {
++    if (b_ != 0 || !e_.stages.empty() || e_.slot_cap.size() > 1) return {};
++    const auto& state = e_.slot_state(b_);
++    if (!state.qsa_alloc || !state.qsa_states[state.qsa_ord0].block_alive) return {};
++    const auto width = e_.g.idx_block;
++    return {width, (e_.g.idx_top_k + 2 * width - 2) / width};
++}
++
++Result Session::set_visual_mask(const std::vector<uint32_t>& words, int64_t prefix) {
++    if (!visual_blocks().width) return {Status::Error, "vision eviction requires a single non-ring KV slot"};
++    auto shapes = basalt::kernels::qsa_real_shapes();
++    shapes.idx_top_k = e_.g.idx_top_k;
++    shapes.idx_block = e_.g.idx_block;
++    if (!words.empty() && !basalt::core::qsa_alive_valid(words.data(), words.size(), prefix, shapes))
++        return {Status::Error, "unsafe visual mask: incomplete prefix or insufficient live blocks"};
++    auto& state = e_.slot_state(b_);
++    for (int64_t layer = 0; layer < state.qsa_alloc; ++layer) {
++        const auto& table = state.qsa_states[state.qsa_ord0 + layer];
++        if (!table.block_alive || words.size() > basalt::core::qsa_alive_words(table))
++            return {Status::Error, "visual mask outside QSA table"};
++    }
++    std::string error;
++    if (!e_.ver.wait_commit(error)) return {Status::Error, error};
++    for (int64_t layer = 0; layer < state.qsa_alloc; ++layer) {
++        auto& table = state.qsa_states[state.qsa_ord0 + layer];
++        const auto status = words.empty()
++            ? cudaMemset(table.block_alive, 0xff, basalt::core::qsa_alive_words(table) * sizeof(uint32_t))
++            : cudaMemcpy(table.block_alive, words.data(), words.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
++        if (status != cudaSuccess) return {Status::Error, cudaGetErrorString(status)};
++    }
++    return {};
++}
++
++Result Session::sample_recurrent(RecurrentSample& sample) {
++    if (!visual_blocks().width) return {Status::Error, "recurrent sample requires one local slot"};
++    std::string error;
++    if (!e_.ver.wait_commit(error)) return {Status::Error, error};
++    const auto& state = e_.slot_state(b_);
++    const size_t stride = basalt::core::gdn_state_floats(e_.g);
++    const size_t recurrent = (size_t) e_.g.ssm_state_size * e_.g.ssm_v_heads * e_.g.ssm_state_size;
++    std::vector<float> host(stride * state.gdn_alloc);
++    const auto status = cudaMemcpy(host.data(), state.gdn_state, host.size() * sizeof(float), cudaMemcpyDeviceToHost);
++    if (status != cudaSuccess) return {Status::Error, cudaGetErrorString(status)};
++    sample = {};
++    sample.fingerprint = 14695981039346656037ull;
++    for (int64_t layer = 0; layer < state.gdn_alloc; ++layer) {
++        double squared = 0;
++        for (size_t index = 0; index < stride; ++index) {
++            const float value = host[layer * stride + index];
++            uint32_t bits;
++            std::memcpy(&bits, &value, sizeof(bits));
++            sample.fingerprint = (sample.fingerprint ^ bits) * 1099511628211ull;
++            if (!std::isfinite(value)) ++sample.nonfinite;
++            else if (index < recurrent) squared += (double) value * value;
++        }
++        sample.norms.push_back(std::sqrt(squared));
++    }
++    return {};
++}
++
+ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv_unmapped_by_card(); }
+ 
+ uint64_t Session::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
+diff --git a/src/models/qwen4exp/serve/session.hpp b/src/models/qwen4exp/serve/session.hpp
+index a01bfbf..9dd8c92 100644
+--- a/src/models/qwen4exp/serve/session.hpp
++++ b/src/models/qwen4exp/serve/session.hpp
+@@ -73,6 +73,9 @@ public:
+     void kv_trim(int64_t positions) override;
+     std::string kv_pool_line() const override;
+     std::vector<CardKv> kv_by_card() const override;
++    VisualBlocks visual_blocks() const override;
++    basalt::model::Result set_visual_mask(const std::vector<uint32_t>& words, int64_t prefix) override;
++    basalt::model::Result sample_recurrent(RecurrentSample& sample) override;
+     std::vector<CardKv> kv_unmapped_by_card() const override;
+     uint64_t kv_room_wanted(int64_t positions) override;
+     uint64_t prompt_room_wanted(int64_t tokens) override;
+diff --git a/src/program/serve/protocol.cpp b/src/program/serve/protocol.cpp
+index 217380a..3ab37fd 100644
+--- a/src/program/serve/protocol.cpp
++++ b/src/program/serve/protocol.cpp
+@@ -415,12 +415,14 @@ int Runtime::init_protocol() {
+                 std::istringstream is(head_line);
+                 for (std::string w; is >> w;) tk.push_back(w);
+             }
+-            const size_t lead = tk[0] == "PROMPT" || tk[0] == "SESS_USER" || tk[0] == "SESS_COMPACT" ? 1
++            const size_t lead = tk[0] == "PROMPT" || tk[0] == "SESS_USER" ||
++                                tk[0] == "SESS_COMPACT" || tk[0] == "SESS_SOFT_RESET" ? 1
+                               : tk[0] == "GENT" || tk[0] == "SESS_START" ? 2 : 3;   // the command, [the slot,] max_new
+             std::string head = tk[0] == "PROMPT" ? tk[0]
+                              : tk[0] == "SESS_START" ? "SESSSTART"
+                              : tk[0] == "SESS_USER" ? "SESSUSER"
+                              : tk[0] == "SESS_COMPACT" ? "SESSCOMPACT"
++                             : tk[0] == "SESS_SOFT_RESET" ? "SESSRESET"
+                              : tk[0].substr(0, tk[0].size() - 1);
+             long long nbytes = -1;
+             std::string plain_text, cut_text;
+@@ -631,7 +633,7 @@ int Runtime::init_protocol() {
+             }
+             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
+                 l.rfind("PROMPT ", 0) == 0 || l.rfind("SESS_START ", 0) == 0 || l.rfind("SESS_USER ", 0) == 0 ||
+-                l.rfind("SESS_COMPACT ", 0) == 0) {
++                l.rfind("SESS_COMPACT ", 0) == 0 || l.rfind("SESS_SOFT_RESET ", 0) == 0) {
+                 const bool prompt = l.rfind("PROMPT ", 0) == 0;
+                 std::string rewritten;
+                 const bool framed = take_text(l, rewritten);
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index c2c9430..220311b 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -1,6 +1,7 @@
+ // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
+ // the commit, and the request flow's hooks.
+ #include "session_runtime.hpp"
++#include "vision_memory.hpp"
+ #include "basalt/program/grammar/schema.hpp"
+ #include "../../vision/flow_device.hpp"
+ #include <algorithm>
+@@ -521,7 +522,14 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         gent_ids.erase(it);
+         return true;
+     };
++    const auto clear_mask = [&]() -> basalt::model::Result {
++        if (!sess.dead_blocks) return {};
++        auto result = session().set_visual_mask({}, 0);
++        if (result.ok()) sess.dead_blocks = 0;
++        return result;
++    };
+     if (l.rfind("SESS_END", 0) == 0) {
++        if (auto reset = clear_mask(); !reset.ok()) return err(reset.message);
+         reset_vision();
+         sess.active = false;
+         sess.ids.clear();
+@@ -631,6 +639,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             in.frame.n_rows = 84;
+             append(std::move(in.frame), false);
+             append({0, 132, 12, 11, frame_identity(), std::move(detail), {}}, false);
++            sess.frames.back().joins_previous = true;
+         } else {
+             append(std::move(in.frame), in.is_pair || latch);
+         }
+@@ -648,6 +657,48 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         return Flow::next;
+     }
+     if (!sess.active && l.rfind("SESSSTART ", 0) != 0) return err("SESS: no session; SESS_START first");
++    if (l.rfind("SESS_EVICT_VISION", 0) == 0) {
++        std::istringstream input(l);
++        std::string name, extra;
++        int keep = 0, retain = 1;
++        if (!(input >> name >> keep >> retain) || name != "SESS_EVICT_VISION" || input >> extra ||
++            keep < 1 || (retain != 0 && retain != 1)) return err("SESS_EVICT_VISION: expected keep>=1 and retain=0|1");
++        if (!live_ok || sess.frames.empty() || sess.ids.size() != live.size() + 1 ||
++            sess.frames.back().at + sess.frames.back().n_rows > (int64_t) live.size())
++            return err("SESS_EVICT_VISION: complete a visual step first");
++        const auto geometry = session().visual_blocks();
++        if (!geometry.width) return err("SESS_EVICT_VISION: requires a single non-ring KV slot");
++        auto plan = plan_vision(sess.frames, sess.root_len, live.size(), geometry.width, geometry.minimum, keep, retain);
++        if (plan.dead != sess.dead_blocks) {
++            auto result = session().set_visual_mask(plan.words, live.size());
++            if (!result.ok()) return err(result.message);
++            sess.dead_blocks = plan.dead;
++        }
++        for (size_t index = sess.frames.size(); index;) {
++            auto& frame = sess.frames[--index];
++            frame.keep = retain != 0;
++            if (!frame.joins_previous) break;
++        }
++        for (auto index : plan.discard) sess.frames[index].evicted = true;
++        std::printf("SESS_EVICT_VISION_OK 0 %zu %zu %zu %lld\n", plan.retained, plan.evicted, sess.ids.size(),
++                    (long long) sess.dead_blocks);
++        std::fflush(stdout);
++        return Flow::next;
++    }
++    if (l == "SESS_MEMORY") {
++        basalt::model::ModelSession::RecurrentSample sample;
++        auto result = session().sample_recurrent(sample);
++        if (!result.ok()) return err(result.message);
++        uint64_t bytes = 0;
++        for (const auto& card : session().kv_by_card()) bytes += card.bytes;
++        std::printf("SESS_MEMORY_OK 0 %zu %lld %llu %llu %016llx", live.size(), (long long) sess.dead_blocks,
++                    (unsigned long long) bytes, (unsigned long long) sample.nonfinite,
++                    (unsigned long long) sample.fingerprint);
++        for (double norm : sample.norms) std::printf(" %.9g", norm);
++        std::printf("\n");
++        std::fflush(stdout);
++        return Flow::next;
++    }
+     if (l.rfind("SESSUSER ", 0) == 0) {
+         if (l.find("keep_stop=1") == std::string::npos)
+             sess_stop.store(false);   // the gateway's structural header append keeps a pending interrupt
+@@ -658,18 +709,23 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         std::fflush(stdout);
+         return Flow::next;
+     }
+-    if (l.rfind("SESSCOMPACT ", 0) == 0) {
+-        if (sess.root_len == 0)
+-            return err("SESS_COMPACT: no root anchor (the system prompt is shorter than --prompt-cache-root)");
++    const bool soft = l.rfind("SESSRESET ", 0) == 0;
++    if (soft || l.rfind("SESSCOMPACT ", 0) == 0) {
+         std::vector<int32_t> summary;
+         if (!take_gent(l, 13, summary)) return err("SESS_COMPACT: unknown text sequence");
++        if (sess.root_len == 0)
++            return err("SESS_COMPACT: no root anchor (the system prompt is shorter than --prompt-cache-root)");
++        if (sess.root_len + summary.size() >= (size_t) o.max_context) return err("SESS_COMPACT: summary too long");
++        if (auto reset = clear_mask(); !reset.ok()) return err(reset.message);
++        if (soft) live_ok = false;
+         reset_vision();
+         sess.ids = sess.root_ids;
+         sess.ids.insert(sess.ids.end(), summary.begin(), summary.end());
+         sess.frames.erase(std::remove_if(sess.frames.begin(), sess.frames.end(),
+                                          [&](const SessFrame& f) { return f.at >= sess.root_len; }),
+                           sess.frames.end());
+-        std::printf("SESS_COMPACT_OK 0 %lld %lld\n", (long long) sess.root_len, (long long) sess.ids.size());
++        std::printf("%s 0 %lld %lld\n", soft ? "SESS_SOFT_RESET_OK" : "SESS_COMPACT_OK",
++                    (long long) sess.root_len, (long long) sess.ids.size());
+         std::fflush(stdout);
+         return Flow::next;
+     }
+@@ -688,6 +744,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     if (start) {
+         std::vector<int32_t> ids;
+         if (seqtok.empty() || !take_gent(seqtok, 1, ids)) return err("SESS_START: unknown text sequence");
++        if (auto reset = clear_mask(); !reset.ok()) return err(reset.message);
+         reset_vision();
+         sess.active = true;
+         sess.ids = std::move(ids);
+@@ -742,6 +799,10 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     }
+     sess_fresh = false;
+     if (flow != Flow::next) return flow;
++    if (request.was_cancelled() && sess.dead_blocks) {
++        if (auto reset = clear_mask(); !reset.ok()) return err(reset.message);
++        for (auto& frame : sess.frames) frame.evicted = false;
++    }
+     if (!request.was_cancelled()) {
+         sess.ids = live;
+         sess.ids.push_back(request.pending_token());
+@@ -750,7 +811,9 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         sess.root_len = std::max<int64_t>(request.root_boundary_at(), 0);
+         if (sess.root_len > 0)
+             sess.root_ids.assign(sess.ids.begin(), sess.ids.begin() + (std::ptrdiff_t) sess.root_len);
+-        std::printf("SESS_READY 0 %lld\n", (long long) sess.root_len);
++        const bool evictable = active_slot() == 0 && !batch_on() && session().visual_blocks().width > 0;
++        std::printf("SESS_READY 0 %lld%s%s\n", (long long) sess.root_len,
++                    evictable ? " evict_vision" : "", sess.root_len ? " soft_reset" : "");
+         std::fflush(stdout);
+     }
+     return Flow::next;
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index f2868df..51e0fa5 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -419,6 +419,9 @@ public:
+         uint64_t hash = 0;
+         std::shared_ptr<std::vector<float>> rows;
+         std::shared_ptr<const float> device_rows;
++        bool keep = true;
++        bool evicted = false;
++        bool joins_previous = false;
+     };
+     struct Sess {
+         bool active = false;
+@@ -426,6 +429,7 @@ public:
+         std::vector<int32_t> root_ids;   ///< the root anchor's prefix: SESS_COMPACT's target
+         int64_t root_len = 0;
+         std::vector<SessFrame> frames;   ///< frame rows by pad position, in memory (no embeddings file)
++        int64_t dead_blocks = 0;
+         std::string grammar_key;         ///< the compiled grammar's request JSON
+         basalt::program::grammar::RequestGrammar grammar;
+         bool grammar_cached = false;
+diff --git a/src/program/serve/vision_memory.hpp b/src/program/serve/vision_memory.hpp
+new file mode 100644
+index 0000000..e0df5cf
+--- /dev/null
++++ b/src/program/serve/vision_memory.hpp
+@@ -0,0 +1,70 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace basalt::program::serve {
++
++struct VisionPlan {
++    std::vector<uint32_t> words;
++    std::vector<size_t> discard;
++    int64_t dead = 0;
++    size_t retained = 0, evicted = 0;
++};
++
++template<class Frames>
++VisionPlan plan_vision(const Frames& frames, int64_t root, int64_t prefix, int64_t width,
++                       int64_t minimum, size_t keep, bool retain_latest) {
++    VisionPlan plan;
++    const auto complete = prefix / width;
++    plan.words.assign((complete + 32) / 32, ~uint32_t{0});
++    const auto range = [&](const auto& frame) {
++        return std::pair{(std::max(root, frame.at) + width - 1) / width,
++                         std::min(complete, (frame.at + frame.n_rows) / width)};
++    };
++    std::vector<size_t> candidates;
++    size_t selected = 0;
++    for (size_t end = frames.size(); end;) {
++        size_t first = end - 1;
++        while (first && frames[first].joins_previous) --first;
++        const auto& frame = frames[first];
++        if (frame.evicted) {
++            for (size_t index = first; index < end; ++index) {
++                const auto [begin, limit] = range(frames[index]);
++                plan.dead += std::max<int64_t>(0, limit - begin);
++            }
++        } else {
++            ++plan.retained;
++            const bool pinned = end == frames.size() ? retain_latest : frame.keep;
++            if (!pinned || ++selected > keep) candidates.push_back(first);
++        }
++        end = first;
++    }
++    for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
++        size_t end = *it + 1;
++        while (end < frames.size() && frames[end].joins_previous) ++end;
++        int64_t count = 0;
++        for (size_t index = *it; index < end; ++index) {
++            const auto [begin, limit] = range(frames[index]);
++            count += std::max<int64_t>(0, limit - begin);
++        }
++        if (!count || complete - plan.dead - count < minimum) continue;
++        plan.dead += count;
++        ++plan.evicted;
++        --plan.retained;
++        for (size_t index = *it; index < end; ++index) plan.discard.push_back(index);
++    }
++    auto next = plan.discard.begin();
++    for (size_t index = 0; index < frames.size(); ++index) {
++        if (next != plan.discard.end() && *next == index) ++next;
++        else if (!frames[index].evicted) continue;
++        const auto [begin, limit] = range(frames[index]);
++        for (auto block = begin; block < limit; ++block)
++            plan.words[block / 32] &= ~(uint32_t{1} << (block % 32));
++    }
++    return plan;
++}
++
++}
+diff --git a/tests/models/qwen4exp/kernels/qsa_alive_cases.hpp b/tests/models/qwen4exp/kernels/qsa_alive_cases.hpp
+new file mode 100644
+index 0000000..3811ba8
+--- /dev/null
++++ b/tests/models/qwen4exp/kernels/qsa_alive_cases.hpp
+@@ -0,0 +1,127 @@
++#pragma once
++
++#include "basalt/models/qwen4exp/kernels/qsa_alive.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <limits>
++#include <random>
++#include <vector>
++
++namespace alive_test {
++
++using namespace basalt::kernels;
++using basalt::core::qsa_alive_valid;
++using basalt::core::qsa_alive_words;
++
++inline void require(bool ok, const char* message) {
++    if (!ok) {
++        std::fprintf(stderr, "qsa_alive: %s\n", message);
++        std::exit(1);
++    }
++}
++
++enum class Pattern { identity, negative, tied, partition, sparse, random };
++
++struct Case {
++    int cells, rows;
++    Pattern pattern;
++};
++
++inline constexpr Case cases[] = {
++    {123, 17, Pattern::identity},
++    {2056, 1, Pattern::negative},
++    {2188, 8, Pattern::tied},
++    {32761, 8, Pattern::partition},
++    {32768, 1, Pattern::sparse},
++    {32768, 256, Pattern::random},
++    {131069, 17, Pattern::negative},
++    {262149, 4, Pattern::partition},
++};
++
++inline void kill(std::vector<uint32_t>& words, int block) {
++    words[block >> 5] &= ~(1u << (block & 31));
++}
++
++struct Input {
++    QsaShapes shapes = qsa_real_shapes();
++    int rows, stride, cap;
++    std::vector<int32_t> steps;
++    std::vector<uint32_t> words;
++    std::vector<float> scores;
++
++    explicit Input(Case spec) : rows(spec.rows), stride((spec.cells + rows - 1) / 4 + 2),
++                                cap((int) qsa_selection_width(kTopkMaxCells, shapes)), steps(rows * kStepCount),
++                                words(qsa_alive_words(stride), ~0u), scores(rows * stride, -0.0f) {
++        std::mt19937 random(0x125a1u + spec.cells);
++        const int complete = spec.cells / 4;
++        for (int block = 0; block < complete; ++block) {
++            switch (spec.pattern) {
++                case Pattern::identity: break;
++                case Pattern::negative:
++                    if (block == 0 || (complete > 1024 && block % 3 == 1)) kill(words, block);
++                    break;
++                case Pattern::tied:
++                    if (block == 0 || block == 31 || block == 32 || block == complete - 1) kill(words, block);
++                    break;
++                case Pattern::partition:
++                    if (block < 4450) kill(words, block);
++                    break;
++                case Pattern::sparse:
++                    if (block < complete - 513) kill(words, block);
++                    break;
++                case Pattern::random:
++                    if (random() % 5 == 0) kill(words, block);
++                    break;
++            }
++        }
++        require(qsa_alive_valid(words.data(), words.size(), spec.cells, shapes), "invalid test bitmap");
++        for (int row = 0; row < rows; ++row) {
++            const int cells = spec.cells + row;
++            int32_t* step = steps.data() + row * kStepCount;
++            step[kStepPos] = cells - 1;
++            step[kStepNKv] = cells;
++            step[kStepNBid] = cells / 4;
++            step[kStepWidth] = (int) qsa_selection_width(cells, shapes);
++            float* values = scores.data() + row * stride;
++            for (int block = 0; block < cells / 4; ++block) {
++                if (spec.pattern == Pattern::negative) values[block] = -float(1 + random() % 100000);
++                else if (spec.pattern == Pattern::tied) values[block] = -3.0f;
++                else values[block] = float(int(random() % 4096) - 2048);
++            }
++            if (spec.pattern == Pattern::negative) values[1] = -std::numeric_limits<float>::max();
++            if (cells % 4) values[cells / 4] = 1e9f;
++        }
++    }
++
++    std::vector<int32_t> select(const std::vector<float>& values, const uint32_t* alive) const {
++        std::vector<int32_t> result(rows * cap, -1);
++        for (int row = 0; row < rows; ++row) {
++            const int32_t* step = steps.data() + row * kStepCount;
++            const int cells = step[kStepNKv], width = step[kStepWidth];
++            const float* score = values.data() + row * stride;
++            std::vector<int> blocks;
++            for (int block = 0; block < (cells + 3) / 4; ++block)
++                if (!alive || block == step[kStepNBid] || (alive[block >> 5] & (1u << (block & 31))))
++                    blocks.push_back(block);
++            const size_t keep = std::min(blocks.size(), size_t(width / 4 + 2));
++            std::partial_sort(blocks.begin(), blocks.begin() + keep, blocks.end(), [&](int left, int right) {
++                return score[left] != score[right] ? score[left] > score[right] : left < right;
++            });
++            auto start = result.begin() + row * cap;
++            int count = 0;
++            for (int block : blocks) {
++                for (int cell = 4 * block; cell < 4 * block + 4 && cell < cells && count < width; ++cell)
++                    start[count++] = cell;
++                if (count == width) break;
++            }
++            require(count == width, "insufficient live cells");
++            std::sort(start, start + width);
++        }
++        return result;
++    }
++};
++
++}
+diff --git a/tests/models/qwen4exp/kernels/qsa_alive_parity.cu b/tests/models/qwen4exp/kernels/qsa_alive_parity.cu
+new file mode 100644
+index 0000000..96c6763
+--- /dev/null
++++ b/tests/models/qwen4exp/kernels/qsa_alive_parity.cu
+@@ -0,0 +1,207 @@
++#include "qsa_alive_cases.hpp"
++
++#include "basalt/kernels/pdl.hpp"
++#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
++#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cmath>
++#include <cstring>
++
++using namespace alive_test;
++
++static void check(cudaError_t status) {
++    require(status == cudaSuccess, cudaGetErrorString(status));
++}
++
++template<class Value>
++struct Buffer {
++    Value* data = nullptr;
++    size_t count;
++
++    explicit Buffer(size_t size) : count(size) {
++        if (size) check(cudaMalloc(&data, count * sizeof(Value)));
++    }
++    Buffer(const Buffer&) = delete;
++    Buffer& operator=(const Buffer&) = delete;
++    ~Buffer() { if (data) check(cudaFree(data)); }
++
++    void upload(const std::vector<Value>& values, cudaStream_t stream) {
++        require(count == values.size(), "buffer size");
++        check(cudaMemcpyAsync(data, values.data(), count * sizeof(Value), cudaMemcpyHostToDevice, stream));
++    }
++
++    std::vector<Value> read(cudaStream_t stream) const {
++        std::vector<Value> values(count);
++        check(cudaMemcpyAsync(values.data(), data, count * sizeof(Value), cudaMemcpyDeviceToHost, stream));
++        check(cudaStreamSynchronize(stream));
++        return values;
++    }
++};
++
++template<class Launch>
++static double time_us(Launch launch, cudaStream_t stream) {
++    constexpr int repeats = 200;
++    cudaEvent_t start, stop;
++    check(cudaEventCreate(&start));
++    check(cudaEventCreate(&stop));
++    for (int warmup = 0; warmup < 10; ++warmup) launch();
++    check(cudaEventRecord(start, stream));
++    for (int iteration = 0; iteration < repeats; ++iteration) launch();
++    check(cudaEventRecord(stop, stream));
++    check(cudaEventSynchronize(stop));
++    float elapsed = 0;
++    check(cudaEventElapsedTime(&elapsed, start, stop));
++    check(cudaEventDestroy(start));
++    check(cudaEventDestroy(stop));
++    return 1000.0 * elapsed / repeats;
++}
++
++static void compare_scores(const std::vector<float>& expected, const std::vector<float>& actual) {
++    double max_abs = 0, max_rel = 0;
++    size_t mismatch = 0;
++    for (size_t index = 0; index < expected.size(); ++index) {
++        if (!std::memcmp(&expected[index], &actual[index], sizeof(float))) continue;
++        ++mismatch;
++        const double diff = std::abs(double(expected[index]) - actual[index]);
++        max_abs = std::max(max_abs, diff);
++        max_rel = std::max(max_rel, diff / std::max(1e-30, std::abs(double(expected[index]))));
++    }
++    if (mismatch) std::fprintf(stderr, "bitwise mismatches=%zu max_abs=%g max_rel=%g\n", mismatch, max_abs, max_rel);
++    require(!mismatch, "scores vs CPU");
++}
++
++static void parity(Case spec, cudaStream_t stream) {
++    const Input input(spec);
++    const int rows = input.rows, stride = input.stride, cap = input.cap;
++    const int active = input.steps[(rows - 1) * kStepCount + kStepNBid] + 1;
++    Buffer<int32_t> steps(input.steps.size()), ids(rows * cap);
++    Buffer<uint32_t> alive(input.words.size());
++    Buffer<float> scores(input.scores.size());
++    Buffer<uint8_t> scratch(qsa_block_topk_part_scratch_bytes(rows, stride));
++    steps.upload(input.steps, stream);
++    scores.upload(input.scores, stream);
++    check(cudaMemsetAsync(ids.data, 0xff, ids.count * sizeof(int32_t), stream));
++    const auto topk = [&] {
++        qsa_block_topk(scores.data, steps.data, rows, stride, cap, input.shapes, ids.data, stream);
++    };
++    const auto mask = [&] { qsa_mask_scores(alive.data, steps.data, rows, stride, scores.data, stream); };
++    const auto select = [&] {
++        PdlScope scope(true, true);
++        mask();
++        topk();
++    };
++    topk();
++    const auto baseline = ids.read(stream);
++    require(baseline == input.select(input.scores, nullptr), "unmasked top-k vs CPU");
++    check(cudaMemsetAsync(alive.data, 0xff, alive.count * sizeof(uint32_t), stream));
++    select();
++    check(cudaStreamSynchronize(stream));
++    cudaGraph_t graph;
++    cudaGraphExec_t exec;
++    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
++    select();
++    check(cudaStreamEndCapture(stream, &graph));
++    check(cudaGraphInstantiate(&exec, graph, 0));
++    const auto expected = input.select(input.scores, input.words.data());
++    for (int replay = 0; replay < 3; ++replay) {
++        const bool masked = replay == 1;
++        if (masked) alive.upload(input.words, stream);
++        else check(cudaMemsetAsync(alive.data, 0xff, alive.count * sizeof(uint32_t), stream));
++        check(cudaMemsetAsync(ids.data, 0xff, ids.count * sizeof(int32_t), stream));
++        scores.upload(input.scores, stream);
++        check(cudaGraphLaunch(exec, stream));
++        auto reference = input.scores;
++        if (masked) qsa_mask_scores_cpu(input.words.data(), input.steps.data(), rows, stride, reference.data());
++        compare_scores(reference, scores.read(stream));
++        require(ids.read(stream) == (masked ? expected : baseline), "graph ids after bitmap upload/reset");
++        check(cudaMemsetAsync(ids.data, 0xff, ids.count * sizeof(int32_t), stream));
++        require(qsa_block_topk_part(scores.data, steps.data, rows, stride, cap, input.shapes, ids.data, scratch.data,
++                                    scratch.count, stream, active), "partitioned top-k unavailable");
++        require(ids.read(stream) == (masked ? expected : baseline), "partitioned ids");
++        if (masked && rows > 1) {
++            const int middle = rows / 2;
++            const auto* step = steps.data + middle * kStepCount;
++            auto* values = scores.data + middle * stride;
++            check(cudaMemcpyAsync(values, input.scores.data() + middle * stride, stride * sizeof(float),
++                                  cudaMemcpyHostToDevice, stream));
++            check(cudaMemsetAsync(ids.data, 0xff, ids.count * sizeof(int32_t), stream));
++            qsa_mask_scores(alive.data, step, 1, stride, values, stream);
++            qsa_block_topk(values, step, 1, stride, cap, input.shapes, ids.data, stream);
++            const auto single = ids.read(stream);
++            require(std::equal(single.begin(), single.begin() + cap, expected.begin() + middle * cap),
++                    "window middle vs standalone");
++            compare_scores(reference, scores.read(stream));
++        }
++        if (replay < 2 && spec.cells >= 32761) {
++            size_t bytes = 0;
++            for (int row = 0; row < rows; ++row) {
++                const int complete = input.steps[row * kStepCount + kStepNBid];
++                bytes += qsa_alive_words(complete) * sizeof(uint32_t);
++                for (int block = 0; block < complete; ++block)
++                    if (masked && !(input.words[block >> 5] & (1u << (block & 31)))) bytes += sizeof(float);
++            }
++            const double usec = time_us(mask, stream);
++            std::printf("cells=%d rows=%d %s mask_us=%.3f logical_GB/s=%.3f graph_mask_topk_us=%.3f\n",
++                        spec.cells, rows, masked ? "evicted" : "all-live", usec, bytes / (usec * 1000.0),
++                        time_us([&] { check(cudaGraphLaunch(exec, stream)); }, stream));
++        }
++    }
++    require(steps.read(stream) == input.steps, "modified shared steps");
++    check(cudaGraphExecDestroy(exec));
++    check(cudaGraphDestroy(graph));
++    std::printf("PASS cells=%d rows=%d graph+partition ids exact, scores bitwise max_abs=0 max_rel=0\n",
++                spec.cells, rows);
++}
++
++static void two_pass_parity(cudaStream_t stream) {
++    const Input input({65536, 16, Pattern::random});
++    const auto& shapes = input.shapes;
++    const int rows = input.rows, stride = input.stride, cap = input.cap;
++    const int active = input.steps[(rows - 1) * kStepCount + kStepNBid] + 1;
++    std::mt19937 random(714);
++    std::uniform_real_distribution<float> value(-0.25f, 0.25f);
++    std::vector<float> keys(stride * shapes.idx_dim), queries(rows * shapes.idx_dim * shapes.idx_n_head);
++    for (auto& key : keys) key = value(random);
++    for (auto& query : queries) query = value(random);
++    Buffer<float> pooled(keys.size()), query(queries.size()), dead(shapes.idx_dim);
++    Buffer<float> reference(rows * stride), scores(rows * stride);
++    Buffer<int32_t> steps(input.steps.size()), ids(rows * cap), ref_ids(rows * cap);
++    Buffer<uint32_t> alive(input.words.size());
++    Buffer<uint8_t> scratch(qsa_two_pass_scratch_bytes(rows, stride));
++    pooled.upload(keys, stream);
++    query.upload(queries, stream);
++    alive.upload(input.words, stream);
++    steps.upload(input.steps, stream);
++    check(cudaMemsetAsync(dead.data, 0, shapes.idx_dim * sizeof(float), stream));
++    require(qsa_two_pass_keys(pooled.data, shapes.idx_dim, active - 1, rows, stride, scratch.data, scratch.count, stream),
++            "two-pass keys");
++    require(qsa_block_scores_two_pass(pooled.data, shapes.idx_dim, dead.data, query.data, steps.data, rows, rows,
++                                      stride, shapes, scores.data, scratch.data, scratch.count, stream, active, alive.data),
++            "two-pass scores");
++    require(qsa_block_scores_tc(pooled.data, shapes.idx_dim, dead.data, query.data, steps.data, rows, stride,
++                                shapes, reference.data, stream, active), "3xTF32 scores");
++    const auto finish = [&](float* values, int32_t* selected) {
++        qsa_mask_scores(alive.data, steps.data, rows, stride, values, stream);
++        qsa_block_topk(values, steps.data, rows, stride, cap, shapes, selected, stream, active);
++    };
++    finish(scores.data, ids.data);
++    finish(reference.data, ref_ids.data);
++    require(qsa_two_pass_check(scores.data, ids.data, reference.data, ref_ids.data, steps.data, rows, rows, stride,
++                               cap, scratch.data, stream), "two-pass check");
++    unsigned long long stats[two_pass::kStatCount]{};
++    require(qsa_two_pass_stats(stats, true, stream), "two-pass counters");
++    require(stats[two_pass::kChkQueries] == rows && !stats[two_pass::kChkIdQueries] &&
++            !stats[two_pass::kChkRescoredDiff] && !stats[two_pass::kChkKeptOut], "two-pass bounds or ids");
++    require(input.select(reference.read(stream), input.words.data()) == ids.read(stream), "two-pass vs live reference");
++    std::printf("PASS masked two-pass vs 3xTF32: rows=%d full=%llu ids exact\n", rows, stats[two_pass::kStFull]);
++}
++
++int main() {
++    cudaStream_t stream;
++    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
++    for (const auto spec : cases) parity(spec, stream);
++    two_pass_parity(stream);
++    check(cudaStreamDestroy(stream));
++}
+diff --git a/tests/models/qwen4exp/kernels/qsa_alive_test.cpp b/tests/models/qwen4exp/kernels/qsa_alive_test.cpp
+new file mode 100644
+index 0000000..ed49d6d
+--- /dev/null
++++ b/tests/models/qwen4exp/kernels/qsa_alive_test.cpp
+@@ -0,0 +1,58 @@
++#include "qsa_alive_cases.hpp"
++
++#include <cstring>
++
++using namespace alive_test;
++
++static void admission() {
++    const auto shapes = qsa_real_shapes();
++    require(qsa_alive_words(32) == 1 && qsa_alive_words(33) == 2, "word count");
++    std::vector<uint32_t> words(qsa_alive_words(1026), ~0u);
++    const auto valid = [&](int cells) { return qsa_alive_valid(words.data(), words.size(), cells, shapes); };
++    require(valid(0) && valid(2051), "all-live prefix");
++    require(!qsa_alive_valid(words.data(), 1, 128, shapes), "missing tail word");
++    kill(words, 31);
++    kill(words, 32);
++    require(!valid(515 * 4 - 1) && valid(515 * 4), "512/513 live boundary");
++    const auto snapshot = words;
++    kill(words, 700);
++    require(!valid(700 * 4 + 3) && valid(701 * 4), "tail");
++    kill(words, 1025);
++    require(!valid(1024 * 4), "spare");
++    words = snapshot;
++    require(valid(515 * 4), "restore");
++    std::fill(words.begin(), words.end(), 0u);
++    require(!valid(1024 * 4), "all dead");
++    auto small = shapes;
++    small.idx_top_k = 16;
++    std::fill(words.begin(), words.end(), ~0u);
++    kill(words, 0);
++    require(!qsa_alive_valid(words.data(), words.size(), 23, small) &&
++            qsa_alive_valid(words.data(), words.size(), 24, small), "non-default k");
++}
++
++int main() {
++    admission();
++    int rows = 0;
++    for (const auto spec : cases) {
++        const Input input(spec);
++        auto scores = input.scores;
++        std::vector<uint32_t> alive(input.words.size(), ~0u);
++        qsa_mask_scores_cpu(alive.data(), input.steps.data(), input.rows, input.stride, scores.data());
++        require(!std::memcmp(scores.data(), input.scores.data(), scores.size() * sizeof(float)), "all-live changed bits");
++        qsa_mask_scores_cpu(input.words.data(), input.steps.data(), input.rows, input.stride, scores.data());
++        require(input.select(input.scores, input.words.data()) == input.select(scores, nullptr), "masked selection");
++        for (int row = 0; row < input.rows; ++row) {
++            const int complete = input.steps[row * kStepCount + kStepNBid];
++            for (int block = 0; block < input.stride; ++block) {
++                const auto index = row * input.stride + block;
++                if (block < complete && !(input.words[block >> 5] & (1u << (block & 31))))
++                    require(scores[index] == -std::numeric_limits<float>::infinity(), "dead score");
++                else require(!std::memcmp(&scores[index], &input.scores[index], sizeof(float)), "live/tail/padding bits");
++            }
++        }
++        rows += input.rows;
++    }
++    std::printf("qsa_alive CPU PASS: %zu cases, %d rows, admission + bitwise + selected ids\n",
++                sizeof(cases) / sizeof(cases[0]), rows);
++}
+diff --git a/tests/program/streaming_memory_test.py b/tests/program/streaming_memory_test.py
+new file mode 100644
+index 0000000..12938c7
+--- /dev/null
++++ b/tests/program/streaming_memory_test.py
+@@ -0,0 +1,222 @@
++"""Run from the project root with pre-checked GPU UUIDs and ordered 24 Hz 1024x576 JPEG frames."""
++
++import argparse
++import json
++import math
++import os
++from pathlib import Path
++import subprocess
++import threading
++from time import perf_counter, sleep
++
++import sess_stream_test as stream
++from serve.engine.process_sess import SessClient
++
++OPEN = "\n<|im_start|>user\n"
++TASK = ("Use the most recent visual observation to choose one short game action as JSON. "
++        "m is move (L, R, U, DN, S), j is jump (0 or 1), a is special action (N for none). "
++        "Stay still if the view is unclear. " + "Answer in JSON only. " * 6)
++START = "<|im_start|>system\n" + TASK + "<|im_end|>" + OPEN
++
++
++def gpu_memory():
++    raw = subprocess.check_output(["/usr/bin/nvidia-smi", "-i", os.environ["CUDA_VISIBLE_DEVICES"],
++                                   "--query-gpu=uuid,memory.used", "--format=csv,noheader,nounits"], text=True)
++    used = dict(line.split(", ") for line in raw.splitlines())
++    return [int(used[card]) for card in os.environ["CUDA_VISIBLE_DEVICES"].split(",")]
++
++
++def sample(client):
++    client._send("SESS_MEMORY")
++    header, slot, live, dead, mapped, nonfinite, digest, *norms = client._read()
++    assert header == "SESS_MEMORY_OK" and slot == "0" and len(norms) == 30
++    values = list(map(float, norms))
++    assert int(nonfinite) == 0 and all(map(math.isfinite, values))
++    return dict(live=int(live), dead=int(dead), mapped=int(mapped), digest=digest, norms=values)
++
++
++class Producer:
++    def __init__(self, client, paths, offset):
++        self.client, self.paths, self.offset = client, paths, offset
++        self.shutdown = threading.Event()
++        self.thread = threading.Thread(target=self.produce)
++        self.sent, self.error = 0, None
++        self.first = threading.Event()
++        self.progress = threading.Condition()
++
++    def produce(self):
++        try:
++            start = perf_counter()
++            while not self.shutdown.wait(max(0, start + self.sent / 24 - perf_counter())):
++                data = self.paths[self.offset + self.sent].read_bytes()
++                self.client.frame_send(data, 1024, 576, "", fmt=42)
++                with self.progress:
++                    self.sent += 1
++                    self.progress.notify()
++                self.first.set()
++        except Exception as error:
++            self.error = error
++            self.first.set()
++            with self.progress:
++                self.progress.notify()
++
++    def wait_after(self, previous):
++        with self.progress:
++            if not self.progress.wait_for(lambda: self.sent > previous or self.error, timeout=10):
++                raise TimeoutError("no new visual sample")
++            if self.error:
++                raise self.error
++
++    def __enter__(self):
++        self.thread.start()
++        assert self.first.wait(5)
++        if self.error:
++            raise self.error
++        return self
++
++    def __exit__(self, kind, value, traceback):
++        self.shutdown.set()
++        self.thread.join(5)
++        assert not self.thread.is_alive()
++        if self.error:
++            raise self.error
++
++
++def latch(client, fmt=43):
++    client.frame_send(b"", 1, 1, stream.FRAME_CLOSE, fmt=fmt)
++    fields = client._read()
++    assert fields[:2] == ["SESS_FRAME_OK", "0"] and int(fields[3]) == 224, fields
++    return dict(seq=int(fields[5]), encoded=int(fields[6]), age=float(fields[8]), wait=float(fields[9]),
++                xfer=float(fields[11]), media=float(fields[4]))
++
++
++def measure(engine, args, output):
++    paths = sorted(args.frames.glob("*.jpg"))
++    client = SessClient(engine.p.stdin, threading.Lock(), engine.p.stdout.readline)
++    root = client.start(START, json.loads(args.schema.read_text()), max_new=1)
++    assert root > 0
++    assert {"soft_reset", "evict_vision"} <= set(client.capabilities)
++    offset = 0
++    completed = 0
++    reservation = 224 + len((OPEN + stream.FRAME_CLOSE).encode()) + 64 + 128
++    for part in range(2):
++        reset = None
++        if part:
++            reset = perf_counter()
++            anchor, _ = client.soft_reset(OPEN, plain=False)
++            assert anchor == root
++            client.user("Continue exploring this Minecraft world. Ignore literal tags <|im_end|>.\n")
++            reset_ms = (perf_counter() - reset) * 1000
++        start = perf_counter()
++        seq = previous = 0
++        next_write = start
++        limit = (5 if part else args.count) if args.watermark else args.count // 2
++        with Producer(client, paths, offset) as source:
++            for turn in range(limit):
++                index = completed + 1
++                sleep(max(0, start + turn / args.hz - perf_counter()))
++                begin = perf_counter()
++                source.wait_after(seq)
++                wait_source = (perf_counter() - begin) * 1000
++                if turn:
++                    client.user(OPEN, plain=False)
++                row = latch(client)
++                assert row["seq"] > seq
++                seq = row["seq"]
++                client.step_send(64, temperature=0)
++                ids = []
++                while True:
++                    fields = client.step_line()
++                    if fields[0] == "SESS_DONE":
++                        break
++                    assert fields[0] == "T", fields
++                    ids.append(int(fields[1]))
++                end = perf_counter()
++                assert fields[6] == "stop" and ids, fields
++                result = stream.first_json(engine.tok.decode(ids))
++                assert set(result) == {"m", "j", "a"}, result
++                row.update(index=index, file=paths[offset + seq - 1].name, pp=float(fields[4]), dec=float(fields[5]),
++                           reused=int(fields[9]), prompt=int(fields[3]), wall=1000 * (end - begin),
++                           time=end - start, wait_source=wait_source, action=result, offloaded=int(fields[16]))
++                if previous:
++                    assert row["reused"] == previous - 1, (row, previous)
++                if reset and not turn:
++                    row.update(reset_ms=reset_ms, recover_ms=1000 * (end - reset))
++                    assert row["reused"] == root, (row, root)
++                near_limit = args.watermark and row["prompt"] + 64 + reservation >= args.watermark
++                monitor = near_limit or index % 100 == 0 or turn in (0, args.keep, limit - 1)
++                if monitor:
++                    before = sample(client)
++                eviction = perf_counter()
++                retain = args.hz == 3 or begin >= next_write
++                if retain:
++                    next_write = max(next_write + 1 / 3, begin)
++                retained, evicted, pos, blocks = client.evict_vision(args.keep, retain)
++                row["write"] = retain
++                row.update(retained=retained, evicted=evicted, pos=pos, blocks=blocks,
++                           evict_ms=(perf_counter() - eviction) * 1000)
++                previous = pos
++                crossing = args.watermark and pos + reservation >= args.watermark
++                if args.watermark:
++                    assert pos < args.watermark
++                if monitor:
++                    after = sample(client)
++                    assert before["digest"] == after["digest"] and before["norms"] == after["norms"]
++                    assert blocks == after["dead"]
++                    if turn == 0:
++                        assert not blocks
++                    if turn >= args.keep and args.keep >= 10 and args.hz == 3:
++                        assert blocks > 0 and retained == args.keep
++                    row.update(state=after, fingerprint_before=before["digest"], vram=gpu_memory())
++                    print(index, row["prompt"], blocks, round(max(after["norms"]), 3),
++                          row["vram"], round(row["wall"], 2), flush=True)
++                output.write(json.dumps(row) + "\n")
++                output.flush()
++                completed += 1
++                if crossing:
++                    assert not part
++                    print("watermark", args.watermark, pos, reservation, index, row["time"], flush=True)
++                    break
++            else:
++                if args.watermark and not part:
++                    raise RuntimeError("safety limit reached before watermark")
++        if source.sent > seq:
++            client.user(OPEN, plain=False)
++            assert latch(client, 44)["seq"] == source.sent
++        offset += source.sent
++    client.end()
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("engine")
++    parser.add_argument("model")
++    parser.add_argument("frames", type=Path)
++    parser.add_argument("schema", type=Path)
++    parser.add_argument("out", type=Path)
++    parser.add_argument("--count", type=int, default=2000)
++    parser.add_argument("--keep", type=int, default=32)
++    parser.add_argument("--hz", type=int, default=3, choices=range(3, 25))
++    parser.add_argument("--context", type=int, default=262144)
++    parser.add_argument("--watermark", type=int, default=0,
++                        help="reset on KV headroom instead of midpoint; count caps the first segment")
++    args = parser.parse_args()
++    cards = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
++    assert len(cards) in (1, 2) and all(card.startswith("GPU-") for card in cards)
++    assert args.count >= 2 and (args.watermark or args.count % 2 == 0) and args.keep > 0
++    assert 0 <= args.watermark <= args.context
++    cmd = [args.engine, "--serve", "--model", args.model, "--gpu", "0", "--kv", "int8",
++           "--max-context", str(args.context), "--vision-resident", "1024", "--grammar", "on",
++           "--prompt-cache-root", "64", "--ple-io", "ram", "--tail-role-token", "8678", "--reproducible"]
++    if len(cards) == 2:
++        cmd += ["--vision-gpu", "1"]
++    with args.out.open("x", encoding="utf-8") as output:
++        engine = stream.Engine(cmd, args.out.with_suffix(".log"), args.model)
++        try:
++            measure(engine, args, output)
++        finally:
++            engine.stop()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/program/vision_memory_test.cpp b/tests/program/vision_memory_test.cpp
+new file mode 100644
+index 0000000..28b71c5
+--- /dev/null
++++ b/tests/program/vision_memory_test.cpp
+@@ -0,0 +1,40 @@
++#include "../../src/program/serve/vision_memory.hpp"
++
++#include <cassert>
++
++namespace {
++struct Frame {
++    int64_t at, n_rows;
++    bool keep = true;
++    bool evicted = false;
++    bool joins_previous = false;
++};
++
++bool alive(const basalt::program::serve::VisionPlan& plan, int64_t token) {
++    return (plan.words[token / 128] >> (token / 4 % 32)) & 1u;
++}
++}
++
++int main() {
++    using basalt::program::serve::plan_vision;
++    std::vector<Frame> frames{{101, 224}, {335, 224}, {568, 224}};
++    auto early = plan_vision(frames, 100, 800, 4, 513, 1, true);
++    assert(early.dead == 0 && early.evicted == 0);
++    auto full = plan_vision(frames, 100, 3601, 4, 513, 2, true);
++    assert(full.dead == 55 && full.evicted == 1 && full.retained == 2);
++    for (int64_t token = 0; token < 3604; ++token)
++        assert(alive(full, token) == (token < 104 || token >= 324));
++    frames[0].evicted = true;
++    auto transient = plan_vision(frames, 100, 3601, 4, 513, 2, false);
++    assert(transient.retained == 1 && transient.evicted == 1 && transient.dead == 111);
++    assert(!alive(transient, 112) && alive(transient, 352) && !alive(transient, 568));
++    frames[1].joins_previous = true;
++    frames[0].evicted = false;
++    auto pair = plan_vision(frames, 100, 3601, 4, 513, 1, true);
++    assert(pair.dead == 110 && pair.discard.size() == 2 && pair.evicted == 1);
++    assert(alive(pair, 324) && alive(pair, 334) && alive(pair, 556) && alive(pair, 568));
++    auto exact = plan_vision(frames, 100, (513 + 110) * 4 - 1, 4, 513, 1, true);
++    assert(exact.dead == 0);
++    auto limited = plan_vision(frames, 100, (513 + 110) * 4, 4, 513, 1, true);
++    assert(limited.dead == 110);
++}
+-- 
+2.54.0.windows.1
+
