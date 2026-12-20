@@ -29,6 +29,7 @@ max_new = 56
 effort = "off"
 memory_write_hz = 3.0
 vision_keep = 32
+action_keep = 6
 vision_eviction = "auto"
 reset_mode = "compact"
 compact_max_chars = 600

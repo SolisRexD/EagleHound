@@ -34,6 +34,7 @@ struct InferenceConfig {
     int token_watermark = 0;
     double memory_write_hz = 3.0;
     int vision_keep = 32;
+    int action_keep = 0;
     std::string vision_eviction = "auto";
     std::string reset_mode = "compact";
     int compact_max_chars = 800;

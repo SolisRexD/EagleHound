@@ -127,6 +127,7 @@ void print_usage() {
         << "  --token-watermark <N>     Preflight KV limit (0 = auto, 28000/56000 at 32K/64K)\n"
         << "  --memory-write-hz <Hz>    Long-term visual samples only (default 3, 0 = transient only)\n"
         << "  --vision-keep <W>         Maximum retained visual packets (default 32)\n"
+        << "  --action-keep <K>         Keep K raw JSON control actions (0 disables, requires evict_actions)\n"
         << "  --vision-eviction <mode>  auto (ready.capabilities), on (require), off (legacy)\n"
         << "  --reset-mode <mode>       compact (default) or soft_reset on KV pressure\n"
         << "  --single-frame            Disable 2-frame wpatch2 pair mode\n"
@@ -179,7 +180,7 @@ bool parse_args(int argc, wchar_t** argv, CliArgs& a) {
         else if (arg == "--max-side") a.max_side_override = std::atoi(next().c_str());
         else if (arg == "--max-new" || arg == "--context-tokens" || arg == "--token-watermark" ||
                  arg == "--memory-write-hz" || arg == "--vision-keep" || arg == "--vision-eviction" ||
-                 arg == "--reset-mode" || arg == "--compact-every") {
+                 arg == "--action-keep" || arg == "--reset-mode" || arg == "--compact-every") {
             auto key = arg.substr(2);
             std::replace(key.begin(), key.end(), '-', '_');
             a.session_options[key] = next();
@@ -524,11 +525,15 @@ int wmain(int argc, wchar_t** argv) {
             if (!policy.evict && inference.vision_eviction == "auto") {
                 std::cerr << "[WARN] ready lacks evict_vision; legacy KV mode, memory_write_hz and vision_keep inactive\n";
             }
+            if (!is_control_mode || use_native_tools) policy.action_keep = 0;
+            if (inference.action_keep && !policy.action_keep)
+                std::cerr << "[WARN] action eviction inactive: need JSON control mode and evict_vision + evict_actions\n";
             std::cout << "[READY] root_anchor=" << policy.root << " | context_tokens=" << policy.context
                       << " | token_watermark=" << policy.watermark << " | reset=" << inference.reset_mode
                       << " | decisions=event-driven | evict_vision=" << (policy.evict ? "on" : "off")
                       << " | memory_write_hz=" << (policy.evict ? std::to_string(inference.memory_write_hz) : "inactive")
                       << " | vision_keep=" << inference.vision_keep
+                      << " | action_keep=" << policy.action_keep
                       << " | prefetch=" << (!profile.capture.prefetch || !profile.capture.pair_mode ? "off" :
                                              policy.evict ? "local-jpeg" : "wire")
                       << " | transcript=" << (run_dir / "transcript.md").string() << "\n";
@@ -558,6 +563,8 @@ int wmain(int argc, wchar_t** argv) {
     bool input_confirmed = false;
     bool fresh_window = true;
     bool retain_latest = false;
+    bool action_eviction = false;
+    std::string pending_transition;
     double sample_time = 0;
     int visual_steps = 0, retained_writes = 0;
     std::string pending_ack;
@@ -780,6 +787,17 @@ int wmain(int argc, wchar_t** argv) {
                 std::lock_guard<std::mutex> lk(state_mu);
                 const bool eager = pending_ack == "frame_ok" && kind == "frame_ok";
                 const auto pos = eh::json::get_int(msg, "pos");
+                if (kind == "user_ok" && pending_ack == kind) {
+                    if (turn_in_flight || !pos || !policy.set_position(*pos)) {
+                        fail_session("invalid action transition acknowledgement");
+                        break;
+                    }
+                    pending_transition.clear();
+                    pending_ack.clear();
+                    user_turn_open = true;
+                    state_cv.notify_all();
+                    continue;
+                }
                 if (eager) {
                     if (turn_in_flight || !pos || !policy.set_position(*pos)) {
                         fail_session("invalid prefetched frame_ok position or order");
@@ -820,12 +838,25 @@ int wmain(int argc, wchar_t** argv) {
                         fail_session("vision_evicted missing retained/evicted");
                         break;
                     }
+                    std::string action_counts;
+                    if (action_eviction) {
+                        for (const auto key : {"actions_retained", "actions_evicted", "action_dead_blocks"}) {
+                            const auto value = eh::json::get_int(msg, key);
+                            if (!value || *value < 0) {
+                                fail_session(std::string("vision_evicted missing or invalid ") + key);
+                                break;
+                            }
+                            action_counts += ",\"" + std::string(key) + "\":" + std::to_string(*value);
+                        }
+                        if (session_failed.load()) break;
+                    }
                     if (retain_latest) ++retained_writes;
                     jsonl_out << "{\"type\":\"vision_evicted\",\"turn_id\":" << turn_counter
                               << ",\"sample_sec\":" << sample_time << ",\"pos\":" << policy.used
                               << ",\"retain_latest\":" << (retain_latest ? "true" : "false")
-                              << ",\"retained\":" << *retained << ",\"evicted\":" << *evicted << "}\n";
+                              << ",\"retained\":" << *retained << ",\"evicted\":" << *evicted << action_counts << "}\n";
                 } else {
+                    pending_transition.clear();
                     user_turn_open = true;
                     fresh_window = true;
                     prefetch.finish();
@@ -930,12 +961,16 @@ int wmain(int argc, wchar_t** argv) {
                     state_cv.notify_all();
                     continue;
                 }
+                const bool control_turn = policy.action_keep > 0 && !expect_user_reply && finish == "stop" &&
+                                          raw_tool.empty() && raw_reasoning.empty();
+                action_eviction = control_turn && eh::SessionPolicy::is_action(raw);
                 if (!expect_user_reply && policy.evict) {
                     retain_latest = memory_clock.sample(sample_time);
-                    const std::string request = "{\"type\":\"evict_vision\",\"keep\":" +
+                    std::string request = "{\"type\":\"evict_vision\",\"keep\":" +
                         std::to_string(inference.vision_keep) + ",\"retain_latest\":" +
-                        (retain_latest ? "true}" : "false}");
-                    if (!ws.send_text(request, rerr)) {
+                        (retain_latest ? "true" : "false");
+                    if (action_eviction) request += ",\"action_keep\":" + std::to_string(policy.action_keep);
+                    if (!ws.send_text(request + "}", rerr)) {
                         fail_session(rerr);
                         break;
                     }
@@ -943,8 +978,14 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 prefetch.finish(pp_ms, dec_ms);
 
-                const eh::ParsedReply rep = eh::parse_observer_reply(raw);
-                if (memory.record_turn(rep)) save_memory_locked("landmark", eh::utf8_truncate_chars(rep.landmark, 80));
+                auto rep = eh::parse_observer_reply(raw);
+                if (control_turn && rep.summary == raw) rep.summary.clear();
+                const bool landmark = memory.record_turn(rep);
+                if (landmark) {
+                    const auto label = eh::utf8_truncate_chars(rep.landmark, 80);
+                    save_memory_locked("landmark", label);
+                    if (control_turn) pending_transition = "[Key event: " + label + "]\n";
+                }
 
                 // Model-driven dynamic resolution switch ("fast"/"f" | "normal"/"n" | "detail"/"d" | "detail_once"/"d1")
                 if (!rep.view.empty()) {
@@ -973,6 +1014,10 @@ int wmain(int argc, wchar_t** argv) {
                             recorder->policy(pending_action, tid, active_observation);
                         }
                         act_desc = eh::InputController::describe_action(pending_action);
+                        if (action_eviction) {
+                            pending_transition = memory.record_action(eh::SessionPolicy::action_label(pending_action), sample_time);
+                            if (!pending_transition.empty()) save_memory_locked("action_transition", pending_transition);
+                        }
                         run_action = true;
                         if (is_dual_brain) recent_act_counts[act_desc]++;
                     } else {
@@ -1344,7 +1389,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto visual = eh::SessionPolicy::visual_tokens(fb.width, fb.height);
         const auto output = step_budget(trigger_plan_pulse);
         auto input_budget = [&]() {
-            return visual + int64_t(pre_text.size() + std::strlen(frame_close_text));
+            return visual + int64_t(pre_text.size() + pending_transition.size() + std::strlen(frame_close_text));
         };
         if (wire_prefetch && !policy.fits(input_budget() + output)) {
             wire_prefetch = false;
@@ -1359,6 +1404,22 @@ int wmain(int argc, wchar_t** argv) {
             pre_text = make_prefix();
             if (!policy.fits(input_budget() + output)) {
                 fail_session("frame and output cannot fit after KV reset");
+                break;
+            }
+        }
+
+        if (!pending_transition.empty()) {
+            if (!ws.send_text("{\"type\":\"user\",\"text\":" + eh::json::quote(pending_transition) + "}", err)) {
+                fail_session(err);
+                break;
+            }
+            expect_ack_locked("user_ok");
+            wait_for_slot(lock);
+            if (g_stop.load()) break;
+            if (!pending_user_msgs.empty()) continue;
+            pre_text = make_prefix();
+            if (!policy.fits(input_budget() + output)) {
+                fail_session("frame and output cannot fit after action transition");
                 break;
             }
         }

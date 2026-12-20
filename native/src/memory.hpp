@@ -150,6 +150,16 @@ public:
         return remember(landmarks_, utf8_truncate_chars(text, 80), max_milestones_);
     }
 
+    std::string record_action(const std::string& label, double seconds) {
+        if (last_action_.empty()) last_action_ = label;
+        if (label == last_action_ || seconds < next_change_) return {};
+        const auto note = "[Action change: " + last_action_ + " -> " + label + "]";
+        last_action_ = label;
+        next_change_ = seconds + 1.0;
+        remember(changes_, note, 3);
+        return note + "\n";
+    }
+
     bool record_turn(const ParsedReply& rep) {
         if (!rep.plan.empty()) {
             plan_steps_.clear();
@@ -209,13 +219,16 @@ public:
             }
             return utf8_truncate_chars(label, limit - 1) + "\n";
         };
+        const size_t anchors = changes_.empty() ? max_chars : max_chars - max_chars / 3;
         const auto users = section(directives_, "用户长期要求（新到旧）：",
-                                   landmarks_.empty() ? max_chars : max_chars / 2);
-        return users + section(landmarks_, "关键地标（新到旧）：", max_chars - utf8_codepoints(users).size());
+                                   landmarks_.empty() ? anchors : anchors / 2);
+        const auto notes = users + section(landmarks_, "关键地标（新到旧）：", anchors - utf8_codepoints(users).size());
+        return notes + section(changes_, "动作转折（新到旧）：", max_chars - utf8_codepoints(notes).size());
     }
 
     std::string render(size_t max_chars = 800) const {
-        if (directives_.empty() && landmarks_.empty() && milestones_.empty() && current_goal_.empty() && plan_steps_.empty()) {
+        if (directives_.empty() && landmarks_.empty() && changes_.empty() && milestones_.empty() &&
+            current_goal_.empty() && plan_steps_.empty()) {
             return utf8_truncate_chars(last_summary_.empty() ? "stream summary" : last_summary_, max_chars);
         }
         const auto anchors = render_anchors(max_chars * 2 / 3);
@@ -269,6 +282,9 @@ private:
     size_t max_milestones_;
     std::vector<std::string> directives_;
     std::vector<std::string> landmarks_;
+    std::vector<std::string> changes_;
+    std::string last_action_;
+    double next_change_ = 0;
     std::vector<std::string> milestones_;
     std::vector<std::string> plan_steps_;
     std::string current_goal_;

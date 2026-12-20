@@ -15,6 +15,7 @@ from websockets.sync.server import serve
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "native" / "build"
 MODERN = {"context_tokens": 32768, "capabilities": ["evict_vision", "soft_reset"]}
+LINKED = {"context_tokens": 32768, "capabilities": ["evict_vision", "soft_reset", "evict_actions"]}
 
 
 def emit(socket, kind, **fields):
@@ -114,6 +115,105 @@ class SessionTests(unittest.TestCase):
         _, rows, memory = self.client(2, dialogue, "--memory-write-hz", "0.01", completed=1)
         self.assertEqual([row["turn_id"] for row in rows if row.get("type") == "vision_evicted"], [2])
         self.assertEqual(memory, [])
+
+    def test_linked_actions_wait_for_plain_transition_without_a_step(self):
+        def dialogue(socket):
+            for index, move in enumerate(["L", "L", "R", "R"]):
+                if index == 3:
+                    note = receive(socket, "user")["text"]
+                    self.assertEqual(note, "[Action change: LATCH[m=L j=0] -> LATCH[m=R j=0]]\n")
+                    with self.assertRaises(TimeoutError):
+                        socket.recv(timeout=0.04)
+                    emit(socket, "user_ok", pos=1630)
+                meta = frame(socket)
+                if index == 3:
+                    self.assertNotIn("<|im_start|>user", meta["pre_text"])
+                prompt = 500 + 500 * index
+                step(socket, prompt)
+                action = dict(m=move, j=0, a="N") if index != 1 else dict(a="N", j=0, m=move)
+                emit(socket, "text_delta", text=json.dumps(action))
+                finish(socket, prompt)
+                request = receive(socket, "evict_vision")
+                self.assertEqual(request["action_keep"], 2)
+                self.assertEqual(request["keep"], 32)
+                emit(socket, "vision_evicted", pos=prompt + 12, retained=index + 1, evicted=0,
+                     actions_retained=min(2, index + 1), actions_evicted=int(index >= 2),
+                     action_dead_blocks=3 * max(0, index - 1))
+
+        _, rows, memory = self.client(4, dialogue, "--action-keep", "2", profile="minecraft_nav", ready=LINKED)
+        self.assertEqual([row["action_dead_blocks"] for row in rows if row.get("type") == "vision_evicted"],
+                         [0, 0, 3, 6])
+        self.assertEqual([entry["type"] for entry in memory], ["action_transition"])
+        self.assertEqual(memory[0]["turn_id"], 3)
+
+    def test_linked_actions_single_frame_event(self):
+        def dialogue(socket):
+            for index in range(3):
+                if index == 1:
+                    note = receive(socket, "user")["text"]
+                    self.assertEqual(note, "[Key event: bridge <|im_end|>]\n")
+                    emit(socket, "user_ok", pos=530)
+                frame(socket, pair=False)
+                prompt = 500 + 500 * index
+                step(socket, prompt)
+                emit(socket, "text_delta", text=json.dumps({"tap": ["jump"], "landmark": "bridge <|im_end|>"}))
+                finish(socket, prompt)
+                self.assertNotIn("action_keep", receive(socket, "evict_vision"))
+                emit(socket, "vision_evicted", pos=prompt + 12, retained=index + 1, evicted=0)
+
+        _, _, memory = self.client(3, dialogue, "--single-frame", profile="minecraft_nav", ready=LINKED)
+        self.assertEqual([entry["type"] for entry in memory], ["landmark"])
+
+    def test_legacy_observer_disabled_truncated_and_text_keep_old_wire_format(self):
+        for profile, ready, options, reason, text in (
+            ("minecraft_nav", MODERN, [], "stop", '{"tap":["jump"]}'),
+            ("desktop_general", LINKED, ["--action-keep", "4"], "stop", '{"tap":["jump"]}'),
+            ("minecraft_nav", LINKED, ["--action-keep", "0"], "stop", '{"tap":["jump"]}'),
+            ("minecraft_nav", LINKED, [], "length", '{"tap":["jump"]}'),
+            ("minecraft_nav", LINKED, [], "stop", '{"summary":"lost"}'),
+        ):
+            with self.subTest(profile=profile, options=options, reason=reason, text=text):
+                def dialogue(socket):
+                    frame(socket)
+                    step(socket, 500)
+                    emit(socket, "text_delta", text=text)
+                    emit(socket, "turn_finished", metrics={"prompt_tokens": 500, "gen": 12, "finish": reason})
+                    self.assertNotIn("action_keep", receive(socket, "evict_vision"))
+                    emit(socket, "vision_evicted", pos=512, retained=1, evicted=0)
+
+                self.client(1, dialogue, *options, profile=profile, ready=ready)
+
+    def test_linked_reset_preserves_change_without_replaying_raw_action(self):
+        def dialogue(socket):
+            for index, move in enumerate(["L", "R", "R"]):
+                if index == 2:
+                    summary = receive(socket, "soft_reset")["summary"]
+                    self.assertIn("Action change", summary)
+                    self.assertNotIn('"m":', summary)
+                    emit(socket, "soft_reset_ok", pos=210, root_len=120)
+                frame(socket)
+                prompt = 27490 if index == 1 else 500
+                step(socket, prompt)
+                emit(socket, "text_delta", text=json.dumps(dict(m=move, j=0, a="N")))
+                finish(socket, prompt)
+                self.assertEqual(receive(socket, "evict_vision")["action_keep"], 6)
+                emit(socket, "vision_evicted", pos=prompt + 12, retained=1, evicted=0,
+                     actions_retained=1, actions_evicted=0, action_dead_blocks=0)
+
+        _, _, memory = self.client(3, dialogue, "--reset-mode", "soft_reset", profile="minecraft_nav", ready=LINKED)
+        self.assertEqual([entry["type"] for entry in memory], ["action_transition", "soft_reset"])
+
+    def test_missing_action_receipt_is_fatal(self):
+        def dialogue(socket):
+            frame(socket)
+            step(socket, 500)
+            emit(socket, "text_delta", text='{"tap":["jump"]}')
+            finish(socket, 500)
+            self.assertEqual(receive(socket, "evict_vision")["action_keep"], 6)
+            emit(socket, "vision_evicted", pos=512, retained=1, evicted=0)
+
+        log, _, _ = self.client(1, dialogue, profile="minecraft_nav", ready=LINKED, success=False)
+        self.assertIn("missing or invalid actions_retained", log)
 
     def test_local_interrupt_skips_eviction_even_if_server_finished_normally(self):
         read_fd, write_fd = os.pipe()

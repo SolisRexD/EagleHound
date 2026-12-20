@@ -65,6 +65,62 @@ int main() {
         assert(!policy.fits(1));
     }
     {
+        eh::InferenceConfig cfg;
+        eh::SessionPolicy policy;
+        std::string error;
+        assert(!eh::set_session_option(cfg, "action_keep", "-1", error));
+        assert(!eh::set_session_option(cfg, "action_keep", "4.5", error));
+        assert(eh::set_session_option(cfg, "action_keep", "6", error));
+        assert(policy.configure(cfg, R"({"root_len":100,"capabilities":["evict_vision"]})", error));
+        assert(policy.evict && policy.action_keep == 0);
+        const auto ready = R"({"root_len":100,"capabilities":["evict_vision","evict_actions"]})";
+        assert(policy.configure(cfg, ready, error) && policy.action_keep == 6);
+        cfg.vision_eviction = "off";
+        assert(policy.configure(cfg, ready, error) && !policy.evict && !policy.action_keep);
+        cfg.vision_eviction = "auto";
+        assert(eh::set_session_option(cfg, "action_keep", "0", error));
+        assert(policy.configure(cfg, ready, error) && !policy.action_keep);
+        assert(!policy.is_action(R"({"summary":"waiting"})"));
+        assert(!policy.is_action(R"({"m":"R","j":1})"));
+        assert(!policy.is_action(R"({"tap":["space"])"));
+        assert(!policy.is_action(R"({"tap":["space"]} extra)"));
+        assert(policy.is_action(R"({"m":"R","j":0,"a":"N"})"));
+        assert(policy.is_action(R"({"hold":[],"tap":[]})"));
+        assert(!policy.is_action(R"({"yaw":0.5})"));
+        assert(policy.is_action(R"({"yaw":0.5,"pitch":0})"));
+        assert(!policy.is_action(R"({"tap":"wrong type"})"));
+        assert(!policy.is_action(R"({"tap":[],"summary":"text"})"));
+        assert(!policy.is_action(R"({"m":"R","j":1,"a":"N","key_event":"save"})"));
+        const auto first = eh::InputController::parse_action_json(R"({"hold":["w","d"],"type":"secret"})");
+        const auto second = eh::InputController::parse_action_json(R"({"hold":["d","w"],"type":"private"})");
+        assert(policy.action_label(first) == policy.action_label(second));
+        assert(policy.action_label(first).find("secret") == std::string::npos);
+        assert(first.type_text == "secret");
+    }
+    {
+        eh::RollingMemory memory;
+        assert(memory.record_action("left", 0).empty());
+        assert(memory.record_action("left", 0.3).empty());
+        assert(memory.record_action("right", 0.5) == "[Action change: left -> right]\n");
+        assert(memory.record_action("jump", 0.6).empty());
+        assert(memory.record_action("right", 1.1).empty());
+        assert(memory.record_action("jump", 1.5) == "[Action change: right -> jump]\n");
+        for (int index = 0; index < 1000; ++index)
+            assert(memory.record_action("jump", 2.0 + index / 3.0).empty());
+        assert(!memory.record_action("release", 401).empty());
+        assert(!memory.record_action("pause", 402).empty());
+        const auto summary = memory.render(800);
+        assert(summary.find("left -> right") == std::string::npos);
+        assert(summary.find("release -> pause") < summary.find("jump -> release"));
+        assert(memory.render_anchors(200).find("release -> pause") != std::string::npos);
+        assert(memory.add_user_directive("save this"));
+        assert(memory.add_landmark("blue rock"));
+        const auto short_summary = memory.render(200);
+        assert(eh::utf8_codepoints(short_summary).size() <= 200);
+        assert(short_summary.find("save this") != std::string::npos);
+        assert(short_summary.find("blue rock") != std::string::npos);
+    }
+    {
         eh::MemoryWriteClock clock(3.0), transient(0);
         int writes = 0;
         for (int tick = 0; tick < 60; ++tick) {
@@ -175,6 +231,7 @@ int main() {
         assert(p.inference.memory_write_hz == 3 && p.inference.vision_eviction == "auto");
         eh::Profile dual;
         assert(eh::load_profile("profiles/hollow_knight_dual", dual, err));
+        assert(dual.inference.action_keep == 6 && !p.inference.action_keep);
         assert(dual.inference.token_watermark == 0 && dual.inference.reset_mode == "compact");
         assert(p.capture.fast_max_side == 480 && p.capture.max_side == 896 && p.capture.detail_max_side == 1024);
         assert(p.system_manual.find("严禁盲猜地名") != std::string::npos);

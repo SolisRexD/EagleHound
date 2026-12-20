@@ -78,6 +78,7 @@ bool set_session_option(InferenceConfig& cfg, const std::string& key, const std:
     if (key == "token_watermark" && number(cfg.token_watermark, 0)) return true;
     if (key == "memory_write_hz" && number(cfg.memory_write_hz, 0) && cfg.memory_write_hz <= 1000) return true;
     if (key == "vision_keep" && number(cfg.vision_keep, 1)) return true;
+    if (key == "action_keep" && number(cfg.action_keep, 0)) return true;
     if (key == "max_new" && number(cfg.max_new, 1)) return true;
     if (key == "vision_eviction" && (value == "auto" || value == "on" || value == "off")) {
         cfg.vision_eviction = value;
@@ -150,7 +151,7 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
         } else if (section == "inference") {
             if (key == "context_tokens" || key == "token_watermark" || key == "max_new" ||
                 key == "memory_write_hz" || key == "vision_keep" || key == "vision_eviction" ||
-                key == "reset_mode" || key == "compact_every") {
+                key == "action_keep" || key == "reset_mode" || key == "compact_every") {
                 if (!set_session_option(out.inference, key, unquote(val), err)) return false;
             }
             else if (key == "effort") out.inference.effort = unquote(val);
