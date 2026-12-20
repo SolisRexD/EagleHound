@@ -1,0 +1,1244 @@
+From 0a57aeba5f16db2c2d07d333febe6ab87b059b92 Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Mon, 21 Dec 2026 02:30:07 +0800
+Subject: [PATCH] serve: evict stale action blocks and retain action
+ transitions
+
+---
+ cmake/tests_host.cmake                   |   6 +
+ serve/engine/process_sess.py             |  23 +-
+ serve/stream.py                          |  18 +-
+ serve/tests/test_sess_client.py          |  33 +++
+ serve/tests/test_stream_gateway.py       |  37 +++
+ src/program/serve/action_memory.hpp      |  76 +++++
+ src/program/serve/decode_loop.hpp        |   2 +-
+ src/program/serve/request.hpp            |   6 +
+ src/program/serve/session_request.cpp    |  37 ++-
+ src/program/serve/state.hpp              |   4 +
+ src/program/serve/vision_memory.hpp      |  61 +++-
+ tests/program/anti_collapse_test.py      | 353 +++++++++++++++++++++++
+ tests/program/anti_collapse_unit_test.py | 144 +++++++++
+ tests/program/vision_memory_test.cpp     | 116 +++++++-
+ 14 files changed, 889 insertions(+), 27 deletions(-)
+ create mode 100644 src/program/serve/action_memory.hpp
+ create mode 100644 tests/program/anti_collapse_test.py
+ create mode 100644 tests/program/anti_collapse_unit_test.py
+
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index 0b3f60b..0b1070c 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -286,6 +286,12 @@ target_link_libraries(reply_rows_test PRIVATE warnings)
+ basalt_embed_manifest(reply_rows_test)
+ basalt_cpu_test(NAME reply_rows_test COMMAND reply_rows_test)
+ set_tests_properties(reply_rows_test PROPERTIES TIMEOUT 60)
++add_executable(vision_memory_test tests/program/vision_memory_test.cpp)
++target_include_directories(vision_memory_test PRIVATE src/program/serve)
++target_link_libraries(vision_memory_test PRIVATE warnings)
++basalt_embed_manifest(vision_memory_test)
++basalt_cpu_test(NAME vision_memory_test COMMAND vision_memory_test)
++set_tests_properties(vision_memory_test PROPERTIES TIMEOUT 60)
+ # the console's per-slot counts and the expert map's sample (CPU only)
+ add_executable(console_stats_test tests/program/console_stats_test.cpp)
+ target_include_directories(console_stats_test PRIVATE src/program/serve include)
+diff --git a/serve/engine/process_sess.py b/serve/engine/process_sess.py
+index 76b5e7b..9121a6f 100644
+--- a/serve/engine/process_sess.py
++++ b/serve/engine/process_sess.py
+@@ -6,6 +6,7 @@ bytes (the GENT framing). Text payloads carry ``plain`` spans so user data canno
+ """
+ from __future__ import annotations
+ 
++import math
+ import queue
+ import threading
+ import time
+@@ -109,7 +110,7 @@ class SessClient:
+             if f[0] == "SESS_READY":
+                 if len(f) < 3 or f[1] != "0":
+                     raise SessError("unexpected SESS_READY reply: " + " ".join(f))
+-                self.capabilities = [name for name in ("evict_vision", "soft_reset") if name in f[3:]]
++                self.capabilities = [name for name in ("evict_vision", "soft_reset", "evict_actions") if name in f[3:]]
+                 return int(f[2])
+             if f[0] == "SESS_DONE":
+                 self.start_pos = int(f[3]) + int(f[2])
+@@ -176,9 +177,14 @@ class SessClient:
+         """SESS_STEP without reading: the gateway reads replies line by line (step_line) to stream deltas."""
+         parts = [f"SESS_STEP {max_new}"]
+         for key in ("temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_present",
+-                    "penalty_freq", "penalty_last_n"):
++                    "penalty_freq", "penalty_last_n", "seed"):
+             val = sampling.get(key)
+             if val is not None:
++                if key == "seed":
++                    if type(val) is not int or not 0 <= val < 2**64:
++                        raise SessError("seed requires an unsigned 64-bit integer")
++                elif type(val) not in (int, float) or not math.isfinite(val):
++                    raise SessError(f"{key} requires a finite number")
+                 parts.append(f"{key}={val}")
+         self._send(" ".join(parts))
+ 
+@@ -200,11 +206,18 @@ class SessClient:
+             raise SessError(f"unexpected {command} reply: " + " ".join(fields))
+         return tuple(map(int, fields[2:]))
+ 
+-    def evict_vision(self, keep: int, retain_latest: bool) -> tuple[int, int, int, int]:
++    def evict_vision(self, keep: int, retain_latest: bool, *, action_keep: int | None = None) -> tuple[int, ...]:
+         if type(keep) is not int or not 1 <= keep <= 2**31 - 1 or type(retain_latest) is not bool:
+             raise SessError("evict_vision requires a positive integer keep and boolean retain_latest")
+-        self._send(f"SESS_EVICT_VISION {keep} {int(retain_latest)}")
+-        return self._result("SESS_EVICT_VISION", 4)
++        command = f"SESS_EVICT_VISION {keep} {int(retain_latest)}"
++        if action_keep is not None:
++            if type(action_keep) is not int or not 1 <= action_keep <= 2**31 - 1:
++                raise SessError("action_keep requires a positive integer")
++            if self.started and "evict_actions" not in self.capabilities:
++                raise SessError("engine did not advertise evict_actions")
++            command += f" action_keep={action_keep}"
++        self._send(command)
++        return self._result("SESS_EVICT_VISION", 4 if action_keep is None else 7)
+ 
+     def compact(self, summary: str, *, plain: bool = True) -> tuple[int, int]:
+         self._payload("SESS_COMPACT", summary, plain=plain)
+diff --git a/serve/stream.py b/serve/stream.py
+index 50ab369..3b51451 100644
+--- a/serve/stream.py
++++ b/serve/stream.py
+@@ -214,10 +214,18 @@ class StreamSession:
+                 elif kind == "evict_vision":
+                     if not self.session_ready:
+                         raise SessError("evict_vision requires start")
+-                    retained, evicted, pos, dead_blocks = self.sess.evict_vision(
+-                        arg.get("keep"), arg.get("retain_latest"))
+-                    self.emit({"type": "vision_evicted", "retained": retained, "evicted": evicted,
+-                               "pos": pos, "dead_blocks": dead_blocks})
++                    if "action_keep" in arg and "evict_actions" not in self.sess.capabilities:
++                        self.emit({"type": "error", "message": "engine did not advertise evict_actions"})
++                        continue
++                    if "action_keep" in arg and arg["action_keep"] is None:
++                        raise SessError("action_keep requires a positive integer")
++                    retained, evicted, pos, dead_blocks, *actions = self.sess.evict_vision(
++                        arg.get("keep"), arg.get("retain_latest"), action_keep=arg.get("action_keep"))
++                    response = {"type": "vision_evicted", "retained": retained, "evicted": evicted,
++                                "pos": pos, "dead_blocks": dead_blocks}
++                    if actions:
++                        response["actions_retained"], response["actions_evicted"], response["action_dead_blocks"] = actions
++                    self.emit(response)
+                 elif kind in ("compact", "soft_reset"):
+                     from serve.models.qwen4_encoding import IM_START
+                     summary = arg.get("summary", "")
+@@ -373,7 +381,7 @@ class StreamSession:
+                                                     stream_tools=True, grammar=self.grammar)
+         sampling = {}
+         for key in ("temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_present",
+-                    "penalty_freq", "penalty_last_n"):
++                    "penalty_freq", "penalty_last_n", "seed"):
+             if msg.get(key) is not None:
+                 sampling[key] = msg[key]
+         self.sess.step_send(int(msg.get("max_new", 48)), **sampling)
+diff --git a/serve/tests/test_sess_client.py b/serve/tests/test_sess_client.py
+index f5970ef..b330f32 100644
+--- a/serve/tests/test_sess_client.py
++++ b/serve/tests/test_sess_client.py
+@@ -81,6 +81,16 @@ class SessWire(unittest.TestCase):
+         self.assertEqual(done["finish"], "stop")
+         self.assertEqual(stdin.text_writes[-1], "SESS_STEP 8 temperature=0.2 penalty_repeat=1.1 penalty_last_n=128\n")
+ 
++    def test_seeded_repeat_penalty_step(self):
++        sess, stdin = client([])
++        sess.step_send(64, temperature=0.15, penalty_repeat=1.08, penalty_last_n=1024, seed=43)
++        self.assertEqual(stdin.text_writes, ["SESS_STEP 64 temperature=0.15 penalty_repeat=1.08 penalty_last_n=1024 seed=43\n"])
++        for invalid in ({"seed": -1}, {"seed": 2**64}, {"seed": True}, {"seed": 0.5},
++                        {"penalty_repeat": "1.08\nSESS_END"}, {"temperature": float("nan")}):
++            with self.subTest(invalid=invalid), self.assertRaises(SessError):
++                sess.step_send(64, **invalid)
++        self.assertEqual(len(stdin.text_writes), 1)
++
+     def test_frame_pair_framing(self):
+         c, stdin = client(["SESS_FRAME_OK 0 260 252 16.4\n"])
+         pos, vis, ms = c.frame_pair(b"\xff\xd8AA", b"\xff\xd8BBCC", 672, 378, "\n<|im_end|>\n",
+@@ -111,6 +121,29 @@ class SessWire(unittest.TestCase):
+                 sess.evict_vision(keep, retain)
+         self.assertEqual(stdin.text_writes, [])
+ 
++    def test_action_eviction_wire_and_legacy_reconnect(self):
++        sess, stdin = client(["SESS_READY 0 70 evict_vision soft_reset evict_actions",
++                              "SESS_EVICT_VISION_OK 0 20 1 7011 760 6 1 56",
++                              "SESS_READY 0 73 evict_vision"])
++        sess.start("control")
++        self.assertIn("evict_actions", sess.capabilities)
++        self.assertEqual(sess.evict_vision(20, False, action_keep=6), (20, 1, 7011, 760, 6, 1, 56))
++        sess.start("legacy")
++        with self.assertRaisesRegex(SessError, "evict_actions"):
++            sess.evict_vision(20, True, action_keep=6)
++        self.assertEqual(stdin.text_writes, ["SESS_EVICT_VISION 20 0 action_keep=6\n"])
++
++    def test_action_eviction_requires_strict_count_and_confirmed_extension(self):
++        sess, stdin = client([])
++        for count in (0, -1, True, 3.5, 2**31, "1\nSESS_END"):
++            with self.subTest(count=count), self.assertRaises(SessError):
++                sess.evict_vision(8, True, action_keep=count)
++        self.assertEqual(stdin.text_writes, [])
++        for suffix in ("", " 6 1", " 6 -1 18", " 6 1 18 extra"):
++            sess, _ = client(["SESS_EVICT_VISION_OK 0 3 2 1632 80" + suffix])
++            with self.subTest(suffix=suffix), self.assertRaises(SessError):
++                sess.evict_vision(8, True, action_keep=6)
++
+     def test_bad_eviction_reply(self):
+         for reply in ("SESS_EVICT_VISION_OK 1 2 0 120 0", "SESS_EVICT_VISION_OK 0 2 0 120",
+                       "SESS_EVICT_VISION_OK 0 2 -1 120 0", "SESS_EVICT_VISION_OK 0 2 0 bad 0"):
+diff --git a/serve/tests/test_stream_gateway.py b/serve/tests/test_stream_gateway.py
+index 135de61..ccbcd18 100644
+--- a/serve/tests/test_stream_gateway.py
++++ b/serve/tests/test_stream_gateway.py
+@@ -214,6 +214,43 @@ class StreamGateway(unittest.TestCase):
+             self.assertEqual(read_json(conn), {"type": "compact_ok", "root_len": 79, "pos": 82})
+             self.send_json(conn, {"type": "end"})
+ 
++    def test_action_eviction_and_seeded_sampling(self):
++        with self.connect() as conn:
++            self.send_json(conn, {"type": "start", "system": "control"})
++            self.wait_command("SESS_START")
++            self.script("SESS_READY 0 79 evict_vision evict_actions",
++                        "SESS_FRAME_OK 0 320 224 8.0", "SESS_DONE 0 15 320 1.0 2.0 stop",
++                        "SESS_EVICT_VISION_OK 0 8 1 3410 121 6 1 12", "SESS_END_OK 0")
++            self.assertIn("evict_actions", read_json(conn)["capabilities"])
++            self.send_json(conn, {"type": "frame", "fmt": "rgb", "w": 1, "h": 1, "text": "assistant"})
++            conn.sendall(mask_frame(ws.BINARY, b"rgb"))
++            self.assertEqual(read_json(conn)["type"], "frame_ok")
++            self.send_json(conn, {"type": "step", "max_new": 64, "temperature": 0.15, "penalty_repeat": 1.08,
++                                  "penalty_last_n": 1024, "seed": 43})
++            self.assertEqual(read_json(conn)["type"], "turn_finished")
++            self.assertIn("SESS_STEP 64 temperature=0.15 penalty_repeat=1.08 penalty_last_n=1024 seed=43\n",
++                          self.stdin.text)
++            self.send_json(conn, {"type": "evict_vision", "keep": 8, "retain_latest": True, "action_keep": 6})
++            self.assertEqual(read_json(conn), {"type": "vision_evicted", "retained": 8, "evicted": 1,
++                                               "pos": 3410, "dead_blocks": 121, "actions_retained": 6,
++                                               "actions_evicted": 1, "action_dead_blocks": 12})
++            self.assertIn("SESS_EVICT_VISION 8 1 action_keep=6\n", self.stdin.text)
++            self.send_json(conn, {"type": "end"})
++
++    def test_action_eviction_not_silently_downgraded_to_vision_only(self):
++        with self.connect() as conn:
++            self.send_json(conn, {"type": "start", "system": "control"})
++            self.wait_command("SESS_START")
++            self.script("SESS_READY 0 79 evict_vision", "SESS_EVICT_VISION_OK 0 1 0 340 0", "SESS_END_OK 0")
++            self.assertEqual(read_json(conn)["capabilities"], ["evict_vision"])
++            request = {"type": "evict_vision", "keep": 8, "retain_latest": False}
++            self.send_json(conn, {**request, "action_keep": 6})
++            self.assertIn("evict_actions", read_json(conn)["message"])
++            self.assertFalse(any(line.startswith("SESS_EVICT_VISION") for line in self.stdin.text))
++            self.send_json(conn, request)
++            self.assertEqual(read_json(conn)["type"], "vision_evicted")
++            self.send_json(conn, {"type": "end"})
++
+     def test_invalid_summary_does_not_reset_engine(self):
+         with self.connect() as conn:
+             self.send_json(conn, {"type": "start", "system": "obs"})
+diff --git a/src/program/serve/action_memory.hpp b/src/program/serve/action_memory.hpp
+new file mode 100644
+index 0000000..733c4ae
+--- /dev/null
++++ b/src/program/serve/action_memory.hpp
+@@ -0,0 +1,76 @@
++#pragma once
++
++#include "../grammar/json_value.hpp"
++#include "vision_memory.hpp"
++
++#include <string_view>
++
++namespace basalt::program::serve {
++
++inline bool action_json(const std::string& text) {
++    using Type = grammar::JsonValue::Type;
++    grammar::JsonValue reply;
++    std::string error;
++    if (!grammar::JsonReader::parse(text, reply, error) || !reply.is(Type::Object)) return false;
++    const auto has = [&](const char* key, Type type) {
++        const auto* value = reply.get(key);
++        return value && value->is(type);
++    };
++    for (const auto& member : reply.members)
++        if (reply.get(member.first) != &member.second) return false;
++    if (reply.contains("summary") || reply.contains("key_event") || reply.contains("landmark")) return false;
++    if (reply.contains("m")) {
++        if (reply.members.size() != 3 || !has("m", Type::String) || !has("a", Type::String) ||
++            !has("j", Type::Number)) return false;
++        const auto& move = reply.get("m")->s;
++        const auto& jump = reply.get("j")->s;
++        return (move == "L" || move == "R" || move == "U" || move == "DN" || move == "S") &&
++               (jump == "0" || jump == "1") && !reply.get("a")->s.empty();
++    }
++    const auto pair = [&](const char* first, const char* second) {
++        return has(first, Type::Number) && has(second, Type::Number);
++    };
++    const auto keys = [&](const char* key) {
++        if (!has(key, Type::Array)) return false;
++        for (const auto& item : reply.get(key)->items) if (!item.is(Type::String)) return false;
++        return true;
++    };
++    return keys("hold") || keys("tap") || keys("mouse_hold") || has("seq", Type::Array) ||
++           (has("keep", Type::Bool) && reply.get("keep")->b) ||
++           (has("mouse", Type::Object) && !reply.get("mouse")->members.empty()) ||
++           (has("gamepad", Type::Object) && !reply.get("gamepad")->members.empty()) ||
++           has("click", Type::String) || has("mb", Type::String) || has("scroll_x", Type::Number) ||
++           has("scroll_y", Type::Number) || pair("dx", "dy") || pair("rx", "ry") || pair("yaw", "pitch") ||
++           (reply.members.size() == 1 && has("yaw", Type::Number));
++}
++
++template<class Tokenizer>
++void collect_action(std::vector<ActionSpan>& actions, const std::vector<int32_t>& ids, int64_t begin,
++                    int64_t root, const Tokenizer& tokenizer) {
++    const auto eos = (int64_t) ids.size() - 1;
++    if (begin < root || begin >= eos) return;
++    const auto token = [&](int64_t index) -> std::string_view {
++        const auto id = ids[(size_t) index];
++        if (id < 0 || (size_t) id >= tokenizer.vocab_size()) return {};
++        return tokenizer.token_bytes(id);
++    };
++    std::string text;
++    for (auto index = begin; index < eos; ++index) {
++        const auto bytes = token(index);
++        if (bytes.empty() || tokenizer.is_special(ids[(size_t) index])) return;
++        text.append(bytes);
++    }
++    if (!action_json(text)) return;
++    if (!actions.empty()) {
++        auto& prior = actions.back();
++        const auto next = prior.end;
++        if (!prior.evicted && next + 4 <= begin && token(next) == "\n" && token(next + 1) == "<|im_start|>" &&
++            tokenizer.is_special(ids[(size_t) next + 1]) && token(next + 2) == "user" && token(next + 3) == "\n")
++            prior.end += 2;
++    }
++    if (begin >= root + 3 && token(begin - 3) == "<|im_start|>" && tokenizer.is_special(ids[(size_t) begin - 3]) &&
++        token(begin - 2) == "assistant" && token(begin - 1) == "\n") begin -= 3;
++    actions.push_back({begin, eos + 1});
++}
++
++}
+diff --git a/src/program/serve/decode_loop.hpp b/src/program/serve/decode_loop.hpp
+index e34d38a..c42bde7 100644
+--- a/src/program/serve/decode_loop.hpp
++++ b/src/program/serve/decode_loop.hpp
+@@ -348,6 +348,7 @@ Flow Request::decode_loop(B& b) {
+         }
+         Host::mark(Host::kObserve);
+         b.mark_loop_end();
++        x = outv[(size_t) keep - 1];
+         if (eos) { finish = "stop"; break; }
+         if (grammar_dead) { finish = "error"; break; }
+         b.shed_low();
+@@ -356,7 +357,6 @@ Flow Request::decode_loop(B& b) {
+             finish = "cancel";
+             break;
+         }
+-        x = outv[(size_t) keep - 1];
+         p += keep;
+         b.stamp_loop_end();
+     }
+diff --git a/src/program/serve/request.hpp b/src/program/serve/request.hpp
+index ef849d2..b46c472 100644
+--- a/src/program/serve/request.hpp
++++ b/src/program/serve/request.hpp
+@@ -14,6 +14,12 @@ public:
+     /// feeds, and where its root checkpoint landed
+     bool was_cancelled() const { return cancelled; }
+     int32_t pending_token() const { return x; }
++    int64_t stopped_reply_at(size_t live_size) const {
++        if (!finish || std::string_view(finish) != "stop" || produced_n < 2 || n + produced_n != (int64_t) live_size + 1)
++            return -1;
++        const auto& stops = runtime_.o.eos_ids;
++        return std::find(stops.begin(), stops.end(), x) != stops.end() ? n : -1;
++    }
+     int64_t root_boundary_at() const { return root_at; }
+ 
+ protected:
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index 220311b..7b7abc3 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -1,7 +1,7 @@
+ // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
+ // the commit, and the request flow's hooks.
+ #include "session_runtime.hpp"
+-#include "vision_memory.hpp"
++#include "action_memory.hpp"
+ #include "basalt/program/grammar/schema.hpp"
+ #include "../../vision/flow_device.hpp"
+ #include <algorithm>
+@@ -501,6 +501,9 @@ void SessionRuntime::run_vision(std::stop_token stop) {
+ Flow SessionRuntime::sess_command(const std::string& l) {
+     auto& producer = command_producer;
+     const auto reset_vision = [&] {
++        sess.actions.clear();
++        sess.pending_visual = false;
++        sess.reply_at = -1;
+         if (producer) {
+             sess_vision_worker_ = {};
+             producer.reset();
+@@ -644,6 +647,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             append(std::move(in.frame), in.is_pair || latch);
+         }
+         sess.ids.insert(sess.ids.end(), in.text.begin(), in.text.end());
++        sess.pending_visual = true;
+         if (latch) {
+             std::printf("SESS_FRAME_OK 0 %lld %d %.3f %llu %llu %d %.3f %.3f %.3f",
+                         (long long) sess.ids.size(), n_rows, in.encode_ms, (unsigned long long) packet.sequence,
+@@ -658,17 +662,19 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     }
+     if (!sess.active && l.rfind("SESSSTART ", 0) != 0) return err("SESS: no session; SESS_START first");
+     if (l.rfind("SESS_EVICT_VISION", 0) == 0) {
+-        std::istringstream input(l);
+-        std::string name, extra;
+-        int keep = 0, retain = 1;
+-        if (!(input >> name >> keep >> retain) || name != "SESS_EVICT_VISION" || input >> extra ||
+-            keep < 1 || (retain != 0 && retain != 1)) return err("SESS_EVICT_VISION: expected keep>=1 and retain=0|1");
++        EvictRequest options;
++        if (!options.parse(l))
++            return err("SESS_EVICT_VISION: expected keep>=1 and retain=0|1 [action_keep=K>=1]");
+         if (!live_ok || sess.frames.empty() || sess.ids.size() != live.size() + 1 ||
+             sess.frames.back().at + sess.frames.back().n_rows > (int64_t) live.size())
+             return err("SESS_EVICT_VISION: complete a visual step first");
+         const auto geometry = session().visual_blocks();
+         if (!geometry.width) return err("SESS_EVICT_VISION: requires a single non-ring KV slot");
+-        auto plan = plan_vision(sess.frames, sess.root_len, live.size(), geometry.width, geometry.minimum, keep, retain);
++        if (options.action_keep && sess.reply_at >= 0)
++            collect_action(sess.actions, sess.ids, sess.reply_at, sess.root_len, text_tokenizer);
++        sess.reply_at = -1;
++        auto plan = plan_vision(sess.frames, sess.root_len, live.size(), geometry.width, geometry.minimum,
++                                options.keep, options.retain, sess.actions, options.action_keep);
+         if (plan.dead != sess.dead_blocks) {
+             auto result = session().set_visual_mask(plan.words, live.size());
+             if (!result.ok()) return err(result.message);
+@@ -676,12 +682,16 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         }
+         for (size_t index = sess.frames.size(); index;) {
+             auto& frame = sess.frames[--index];
+-            frame.keep = retain != 0;
++            frame.keep = options.retain != 0;
+             if (!frame.joins_previous) break;
+         }
+         for (auto index : plan.discard) sess.frames[index].evicted = true;
+-        std::printf("SESS_EVICT_VISION_OK 0 %zu %zu %zu %lld\n", plan.retained, plan.evicted, sess.ids.size(),
++        for (auto index : plan.discard_actions) sess.actions[index].evicted = true;
++        std::printf("SESS_EVICT_VISION_OK 0 %zu %zu %zu %lld", plan.retained, plan.evicted, sess.ids.size(),
+                     (long long) sess.dead_blocks);
++        if (options.action_keep)
++            std::printf(" %zu %zu %lld", plan.actions_retained, plan.discard_actions.size(), (long long) plan.action_dead);
++        std::printf("\n");
+         std::fflush(stdout);
+         return Flow::next;
+     }
+@@ -786,6 +796,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         std::lock_guard<std::mutex> lock(sess_in_mu);
+         sess_vision_open = true;
+     }
++    sess.reply_at = -1;
+     const Flow flow = request.execute();
+     if (producer) {
+         std::lock_guard lock(in_mu);
+@@ -802,8 +813,11 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     if (request.was_cancelled() && sess.dead_blocks) {
+         if (auto reset = clear_mask(); !reset.ok()) return err(reset.message);
+         for (auto& frame : sess.frames) frame.evicted = false;
++        for (auto& action : sess.actions) action.evicted = false;
+     }
+     if (!request.was_cancelled()) {
++        if (sess.pending_visual) sess.reply_at = request.stopped_reply_at(live.size());
++        sess.pending_visual = false;
+         sess.ids = live;
+         sess.ids.push_back(request.pending_token());
+     }
+@@ -812,8 +826,9 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         if (sess.root_len > 0)
+             sess.root_ids.assign(sess.ids.begin(), sess.ids.begin() + (std::ptrdiff_t) sess.root_len);
+         const bool evictable = active_slot() == 0 && !batch_on() && session().visual_blocks().width > 0;
+-        std::printf("SESS_READY 0 %lld%s%s\n", (long long) sess.root_len,
+-                    evictable ? " evict_vision" : "", sess.root_len ? " soft_reset" : "");
++        std::printf("SESS_READY 0 %lld%s%s%s\n", (long long) sess.root_len,
++                    evictable ? " evict_vision" : "", sess.root_len ? " soft_reset" : "",
++                    evictable ? " evict_actions" : "");
+         std::fflush(stdout);
+     }
+     return Flow::next;
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index 51e0fa5..b5ee449 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -8,6 +8,7 @@
+ #include "first_token_timing.hpp"
+ #include "idle_expiry.hpp"
+ #include "stay_awake_sync.hpp"
++#include "vision_memory.hpp"
+ #include "basalt/core/checkpoint_transfer.hpp"
+ #include "basalt/core/conversation_cache.hpp"
+ #include "basalt/core/conversation_prefault.hpp"
+@@ -429,6 +430,9 @@ public:
+         std::vector<int32_t> root_ids;   ///< the root anchor's prefix: SESS_COMPACT's target
+         int64_t root_len = 0;
+         std::vector<SessFrame> frames;   ///< frame rows by pad position, in memory (no embeddings file)
++        std::vector<ActionSpan> actions;
++        bool pending_visual = false;
++        int64_t reply_at = -1;
+         int64_t dead_blocks = 0;
+         std::string grammar_key;         ///< the compiled grammar's request JSON
+         basalt::program::grammar::RequestGrammar grammar;
+diff --git a/src/program/serve/vision_memory.hpp b/src/program/serve/vision_memory.hpp
+index e0df5cf..85cd556 100644
+--- a/src/program/serve/vision_memory.hpp
++++ b/src/program/serve/vision_memory.hpp
+@@ -1,22 +1,52 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <charconv>
+ #include <cstdint>
++#include <sstream>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+ namespace basalt::program::serve {
+ 
++struct EvictRequest {
++    int keep = 0, retain = 0, action_keep = 0;
++
++    bool parse(const std::string& line) {
++        std::istringstream input(line);
++        std::string name, option;
++        if (!(input >> name >> keep >> option) || name != "SESS_EVICT_VISION" ||
++            keep < 1 || (option != "0" && option != "1")) return false;
++        retain = option == "1";
++        action_keep = 0;
++        if (!(input >> option)) return true;
++        if (!option.starts_with("action_keep=")) return false;
++        const char* end = option.data() + option.size();
++        const auto parsed = std::from_chars(option.data() + 12, end, action_keep);
++        return parsed.ec == std::errc{} && parsed.ptr == end && action_keep > 0 && !(input >> option);
++    }
++};
++
++struct ActionSpan {
++    int64_t begin, end;
++    bool evicted = false;
++};
++
+ struct VisionPlan {
+     std::vector<uint32_t> words;
+     std::vector<size_t> discard;
++    std::vector<size_t> discard_actions;
+     int64_t dead = 0;
++    int64_t action_dead = 0;
+     size_t retained = 0, evicted = 0;
++    size_t actions_retained = 0;
+ };
+ 
+ template<class Frames>
+ VisionPlan plan_vision(const Frames& frames, int64_t root, int64_t prefix, int64_t width,
+-                       int64_t minimum, size_t keep, bool retain_latest) {
++                       int64_t minimum, size_t keep, bool retain_latest,
++                       const std::vector<ActionSpan>& actions = {}, size_t action_keep = 0) {
+     VisionPlan plan;
+     const auto complete = prefix / width;
+     plan.words.assign((complete + 32) / 32, ~uint32_t{0});
+@@ -24,6 +54,10 @@ VisionPlan plan_vision(const Frames& frames, int64_t root, int64_t prefix, int64
+         return std::pair{(std::max(root, frame.at) + width - 1) / width,
+                          std::min(complete, (frame.at + frame.n_rows) / width)};
+     };
++    const auto mask = [&](int64_t begin, int64_t limit) {
++        for (auto block = begin; block < limit; ++block)
++            plan.words[block / 32] &= ~(uint32_t{1} << (block % 32));
++    };
+     std::vector<size_t> candidates;
+     size_t selected = 0;
+     for (size_t end = frames.size(); end;) {
+@@ -42,6 +76,28 @@ VisionPlan plan_vision(const Frames& frames, int64_t root, int64_t prefix, int64
+         }
+         end = first;
+     }
++    for (const auto& action : actions) {
++        if (!action.evicted) {
++            ++plan.actions_retained;
++            continue;
++        }
++        const auto begin = (action.begin + width - 1) / width, limit = action.end / width;
++        mask(begin, limit);
++        plan.action_dead += limit - begin;
++    }
++    plan.dead += plan.action_dead;
++    for (size_t index = 0; action_keep && index + action_keep < actions.size(); ++index) {
++        const auto& action = actions[index];
++        if (action.evicted) continue;
++        const auto begin = (action.begin + width - 1) / width, limit = action.end / width;
++        if (begin * width < root || limit > complete || begin >= limit ||
++            complete - plan.dead - (limit - begin) < minimum) continue;
++        mask(begin, limit);
++        plan.action_dead += limit - begin;
++        plan.dead += limit - begin;
++        --plan.actions_retained;
++        plan.discard_actions.push_back(index);
++    }
+     for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+         size_t end = *it + 1;
+         while (end < frames.size() && frames[end].joins_previous) ++end;
+@@ -61,8 +117,7 @@ VisionPlan plan_vision(const Frames& frames, int64_t root, int64_t prefix, int64
+         if (next != plan.discard.end() && *next == index) ++next;
+         else if (!frames[index].evicted) continue;
+         const auto [begin, limit] = range(frames[index]);
+-        for (auto block = begin; block < limit; ++block)
+-            plan.words[block / 32] &= ~(uint32_t{1} << (block % 32));
++        mask(begin, limit);
+     }
+     return plan;
+ }
+diff --git a/tests/program/anti_collapse_test.py b/tests/program/anti_collapse_test.py
+new file mode 100644
+index 0000000..095ce6f
+--- /dev/null
++++ b/tests/program/anti_collapse_test.py
+@@ -0,0 +1,353 @@
++"""Action-memory ablation over a shared 3 Hz, 1024x576 packed rgb24 recording.
++
++Run from the repo root, with one or two pre-checked GPU UUIDs in CUDA_VISIBLE_DEVICES:
++python tests/program/anti_collapse_test.py ENGINE MODEL FRAMES.rgb SCHEMA OUT --count 300 --long-groups 0 1
++"""
++
++import argparse
++from collections import Counter
++from hashlib import sha256
++from itertools import groupby
++import json
++import math
++import os
++from pathlib import Path
++import statistics
++import struct
++import subprocess
++import sys
++import threading
++from time import perf_counter, sleep
++
++import streaming_memory_test as memory
++from serve.engine.process_sess import SessClient
++
++WIDTH, HEIGHT, HZ = 1024, 576, 3
++STRIDE = WIDTH * 3
++FRAME_BYTES = STRIDE * HEIGHT
++THRESHOLD = 32
++WINDOW = 3
++SAMPLED = dict(temperature=0.15, penalty_repeat=1.08, penalty_last_n=1024)
++BMP_HEADER = struct.pack("<2sIHHIIiiHHIIiiII", b"BM", FRAME_BYTES + 54, 0, 0, 54, 40,
++                         WIDTH, HEIGHT, 1, 24, 0, FRAME_BYTES, 0, 0, 0, 0)
++
++
++def bmp(rgb):
++    if len(rgb) != FRAME_BYTES:
++        raise ValueError("invalid 1024x576 RGB frame length")
++    pixels = bytearray(FRAME_BYTES)
++    pixels[0::3] = rgb[2::3]
++    pixels[1::3] = rgb[1::3]
++    pixels[2::3] = rgb[0::3]
++    return BMP_HEADER + b"".join(pixels[offset:offset + STRIDE]
++                                 for offset in range(FRAME_BYTES - STRIDE, -1, -STRIDE))
++
++
++def thumbnail(rgb):
++    return b"".join(rgb[row * STRIDE + 24 + channel:(row + 1) * STRIDE:48]
++                    for row in range(8, HEIGHT, 16) for channel in range(3))
++
++
++def frame_delta(previous, current):
++    if previous is None:
++        return 0.0
++    return sum(abs(left - right) for left, right in zip(previous, current, strict=True)) / len(current)
++
++
++def parse_action(text):
++    def unique(pairs):
++        if len(dict(pairs)) != len(pairs):
++            raise ValueError("duplicate action field")
++        return dict(pairs)
++
++    cleaned = text.strip()
++    result, end = json.JSONDecoder(object_pairs_hook=unique).raw_decode(cleaned)
++    if (cleaned[end:].strip() not in ("", "<|im_end|>", "<|endoftext|>") or
++            not isinstance(result, dict) or set(result) != {"m", "j", "a"} or
++            result["m"] not in ("L", "R", "U", "DN", "S") or
++            type(result["j"]) is not int or result["j"] not in (0, 1) or
++            result["a"] not in ("N", "J", "A", "US", "PG", "D", "C", "DC", "UC", "I", "HL", "M", "ESC")):
++        raise ValueError(f"invalid action: {text!r}")
++    return result
++
++
++def describe(action):
++    special = "" if action["a"] == "N" else " a=" + action["a"]
++    return f"LATCH[m={action['m']} j={action['j']}{special}]"
++
++
++class Transitions:
++    def __init__(self):
++        self.last = None
++        self.next_turn = 0
++
++    def record(self, index, action):
++        if self.last is None:
++            self.last = action
++        if action == self.last or index < self.next_turn:
++            return ""
++        text = f"[Action change: {describe(self.last)} -> {describe(action)}]\n"
++        self.last = action
++        self.next_turn = index + HZ
++        return text
++
++
++class Recheck(Transitions):
++    def __init__(self, interval):
++        super().__init__()
++        self.interval = interval
++        self.last_observed = None
++        self.streak = 0
++
++    def record(self, index, action):
++        self.streak = self.streak + 1 if action == self.last_observed else 1
++        self.last_observed = action
++        text = super().record(index, action)
++        if not text and self.streak % self.interval == 0:
++            return ("Check the new image independently. The prior commands may not have taken effect. "
++                    "Which action fits the visible scene now? Repeating is allowed if appropriate.\n")
++        return text
++
++
++def independent(engine, args, stride, count):
++    client = SessClient(engine.p.stdin, threading.Lock(), engine.p.stdout.readline)
++    schema = json.loads(args.schema.read_text(encoding="utf-8"))
++    with args.frames.open("rb") as source, (args.out / "independent.jsonl").open("x", encoding="utf-8") as output:
++        for index in range(stride, count + 1, stride):
++            source.seek((index - 3) * FRAME_BYTES)
++            frames = [source.read(FRAME_BYTES) for _ in range(3)]
++            images = [bmp(frame) for frame in frames]
++            root = client.start(memory.START, schema, max_new=1)
++            try:
++                if root <= 0:
++                    raise RuntimeError("missing system prompt")
++                for image in images[:-1]:
++                    client.frame_send(image, WIDTH, HEIGHT, "", fmt=42)
++                    sleep(1 / HZ)
++                row = decision(client, engine.tok, images[-1], 3, False)
++                row.update(index=index, input_sha256=[sha256(frame).hexdigest() for frame in frames])
++                if row["history_rows"] != 48:
++                    print(f"independent n={index} history_rows={row['history_rows']}", flush=True)
++                output.write(json.dumps(row) + "\n")
++                output.flush()
++            finally:
++                client.end()
++
++
++def responses(actions, deltas):
++    events = []
++    controls = []
++    index = 1
++    while index + WINDOW <= len(actions):
++        if deltas[index] >= THRESHOLD:
++            events.append(index)
++        elif max(deltas[index:index + WINDOW]) < THRESHOLD:
++            controls.append(index)
++        else:
++            index += 1
++            continue
++        index += WINDOW
++
++    def score(starts):
++        hits = sum(any(item != actions[start - 1] for item in actions[start:start + WINDOW]) for start in starts)
++        return dict(hits=hits, total=len(starts), rate=hits / len(starts) if starts else None,
++                    turns=[start + 1 for start in starts])
++
++    return dict(cuts=score(events), quiet=score(controls))
++
++
++def distribution(actions):
++    counts = Counter(actions)
++    mode, peak = counts.most_common(1)[0]
++    entropy = -sum((count / len(actions)) * math.log2(count / len(actions)) for count in counts.values())
++    longest = max(sum(1 for _ in run) for _, run in groupby(actions))
++    return dict(count=len(actions), longest=longest, mode=mode, mode_count=peak,
++                mode_share=peak / len(actions), entropy_bits=entropy, histogram=dict(counts))
++
++
++def summary(rows):
++    actions = [describe(row["action"]) for row in rows]
++    stats = distribution(actions)
++    stats.update(responses(actions, [row["delta"] for row in rows]))
++    stats["per_100"] = [dict(first=start + 1, **distribution(actions[start:start + 100]))
++                        for start in range(0, len(rows), 100)]
++    stats["missing_history"] = [row["index"] for row in rows[1:] if row["history_rows"] != 48]
++    stats["summaries"] = sum(row["note"].startswith("[Action change:") for row in rows)
++    stats["rechecks"] = sum(row["note"].startswith("Check the new image") for row in rows)
++    stats["action_dead_blocks"] = rows[-1]["action_dead_blocks"]
++    stats["actions_evicted"] = sum(row["actions_evicted"] for row in rows)
++    stats["offloaded"] = sum(row["offloaded"] for row in rows)
++    stats["frame_sequence_sha256"] = sha256(b"".join(bytes.fromhex(row["sha256"]) for row in rows)).hexdigest()
++    for name in ("pp", "dec", "wall", "evict_ms"):
++        values = sorted(row[name] for row in rows)
++        stats[name] = dict(p50=statistics.median(values), p95=values[math.ceil(0.95 * len(values)) - 1])
++    return stats
++
++
++def decision(client, tokenizer, frame, index, sampled):
++    client.frame_send(frame, WIDTH, HEIGHT, "", fmt=42)
++    client.frame_send(b"", 1, 1, memory.stream.FRAME_CLOSE, fmt=44)
++    packet = client.step_line()
++    if (len(packet) not in (11, 13) or packet[:2] != ["SESS_FRAME_OK", "0"] or
++            int(packet[3]) != 224 or int(packet[5]) != index or int(packet[6]) != index):
++        raise RuntimeError(f"lost or unexpected A2 packet: {packet}")
++    if sampled:
++        options = " ".join(f"{name}={value}" for name, value in SAMPLED.items())
++        client._send(f"SESS_STEP 64 {options} seed={42 + index}")
++    else:
++        client.step_send(64, temperature=0)
++    ids = []
++    while True:
++        fields = client.step_line()
++        if fields[0] == "SESS_DONE":
++            break
++        if fields[0] != "T":
++            raise RuntimeError(fields)
++        ids.append(int(fields[1]))
++    if fields[6] != "stop" or not ids:
++        raise RuntimeError(f"unfinished action at {index}: {fields}")
++    text = tokenizer.decode(ids)
++    return dict(index=index, seq=int(packet[5]), history_rows=int(packet[7]), media=float(packet[4]),
++                prompt=int(fields[3]), reused=int(fields[9]), offloaded=int(fields[16]),
++                pp=float(fields[4]), dec=float(fields[5]), gen=int(fields[2]), text=text, action=parse_action(text))
++
++
++def measure(engine, args, group, count, output):
++    linked = group in (1, 2, 3)
++    sampled = group in (2, 4)
++    client = SessClient(engine.p.stdin, threading.Lock(), engine.p.stdout.readline)
++    root = client.start(memory.START, json.loads(args.schema.read_text(encoding="utf-8")), max_new=1)
++    rows = []
++    try:
++        required = {"evict_vision", "evict_actions"} if linked else {"evict_vision"}
++        if root <= 0 or not required <= set(client.capabilities):
++            raise RuntimeError(f"require root and {required}, got {root} {client.capabilities}")
++        transitions = Recheck(args.action_keep) if group == 3 else Transitions()
++        previous = None
++        note = ""
++        next_frame = perf_counter()
++        with args.frames.open("rb") as source:
++            for index in range(1, count + 1):
++                rgb = source.read(FRAME_BYTES)
++                image = bmp(rgb)
++                digest = sha256(rgb).hexdigest()
++                current = thumbnail(rgb)
++                delta = frame_delta(previous, current)
++                previous = current
++                sleep(max(0, next_frame - perf_counter()))
++                begin = perf_counter()
++                if index > 1:
++                    client.user(memory.OPEN, plain=False)
++                    if note:
++                        client.user(note, plain=True)
++                next_frame = perf_counter() + 1 / HZ
++                row = decision(client, engine.tok, image, index, sampled)
++                row.update(sha256=digest, delta=delta, note=note,
++                           wall=1000 * (perf_counter() - begin), source_sec=(index - 1) / HZ)
++                if rows and row["reused"] != rows[-1]["pos"] - 1:
++                    raise RuntimeError(f"unexpected KV replay at {index}: {row}")
++                monitor = index in (1, args.keep + 1, count) or index % 100 == 0
++                if monitor:
++                    before = memory.sample(client)
++                start = perf_counter()
++                if linked:
++                    result = client.evict_vision(args.keep, True, action_keep=args.action_keep)
++                    retained, evicted, pos, dead, remaining, dropped, masked = result
++                else:
++                    retained, evicted, pos, dead = client.evict_vision(args.keep, True)
++                    remaining, dropped, masked = None, 0, 0
++                row.update(evict_ms=1000 * (perf_counter() - start), retained=retained, evicted=evicted,
++                           pos=pos, dead=dead, actions_retained=remaining, actions_evicted=dropped,
++                           action_dead_blocks=masked)
++                if linked:
++                    prior = rows[-1]["actions_retained"] if rows else 0
++                    if remaining + dropped != prior + 1 or remaining < min(index, args.action_keep):
++                        raise RuntimeError(f"invalid action accounting: {row}")
++                    note = transitions.record(index, row["action"])
++                if monitor:
++                    after = memory.sample(client)
++                    if (before["digest"] != after["digest"] or before["norms"] != after["norms"] or
++                            after["dead"] != dead):
++                        raise RuntimeError(f"GDN or mask mismatch at {index}: {before} {after} {row}")
++                    row.update(state=after, fingerprint_before=before["digest"], vram=memory.gpu_memory())
++                    print(f"group={group} n={index} KV={pos} masked_actions={masked} VRAM={row['vram']}", flush=True)
++                rows.append(row)
++                output.write(json.dumps(row) + "\n")
++                output.flush()
++    finally:
++        client.end()
++    if linked and not rows[-1]["action_dead_blocks"]:
++        raise RuntimeError("no action blocks were evicted")
++    return rows
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("engine")
++    parser.add_argument("model")
++    parser.add_argument("frames", type=Path)
++    parser.add_argument("schema", type=Path)
++    parser.add_argument("out", type=Path)
++    parser.add_argument("--count", type=int, default=300)
++    parser.add_argument("--groups", type=int, choices=range(5), nargs="+", default=[0, 1, 2],
++                        help="0: original, 1: joint eviction, 2: plus sampling, 3: joint + recheck, 4: sampling only")
++    parser.add_argument("--independent-stride", type=int, default=0,
++                        help="also replay every Nth frame with the original root, two vision offers and no prior actions")
++    parser.add_argument("--long-count", type=int, default=1000)
++    parser.add_argument("--long-groups", type=int, choices=range(5), nargs="+", default=[1])
++    parser.add_argument("--context", type=int, default=262144)
++    parser.add_argument("--keep", type=int, default=32)
++    parser.add_argument("--action-keep", type=int, default=6)
++    args = parser.parse_args()
++    if not 200 <= args.count <= 500 or args.long_count and not 1000 <= args.long_count <= 2000:
++        parser.error("require 200..500 controls and 1000..2000 long turns (0 disables long run)")
++    if not 1 <= args.action_keep < args.count or not 1 <= args.keep < args.count:
++        parser.error("retention lengths must be positive and shorter than the controls")
++    if len(set(args.groups)) != len(args.groups):
++        parser.error("duplicate groups")
++    lengths = {group: args.long_count if args.long_count and group in args.long_groups else args.count
++               for group in args.groups}
++    if args.independent_stride and not 3 <= args.independent_stride <= max(lengths.values()):
++        parser.error("independent stride must be at least three frames and fit the replay")
++    size = args.frames.stat().st_size
++    if size % FRAME_BYTES or size < FRAME_BYTES * max(lengths.values()):
++        parser.error("need whole 1024x576 RGB frames covering the longest run")
++    if args.context < max(lengths.values()) * 250:
++        parser.error("context too small for uninterrupted A2 replay; increase --context")
++    cards = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
++    if len(cards) not in (1, 2) or len(set(cards)) != len(cards) or not all(card.startswith("GPU-") for card in cards):
++        parser.error("pre-check one or two GPUs, then pass their UUIDs in CUDA_VISIBLE_DEVICES")
++    gpu = subprocess.check_output(["/usr/bin/nvidia-smi", "-i", ",".join(cards),
++                                   "--query-gpu=uuid,pci.bus_id,memory.used,power.limit", "--format=csv"], text=True)
++    args.out.mkdir(parents=True, exist_ok=False)
++    cmd = [args.engine, "--serve", "--model", args.model, "--gpu", "0", "--kv", "int8",
++           "--max-context", str(args.context), "--vision-resident", "1024", "--grammar", "on",
++           "--prompt-cache-root", "64", "--ple-io", "ram", "--tail-role-token", "8678", "--reproducible"]
++    if len(cards) == 2:
++        cmd += ["--vision-gpu", "1"]
++    report = dict(argv=sys.argv, command=cmd, gpu=gpu, hz=HZ, threshold=THRESHOLD, response_turns=WINDOW,
++                  keep=args.keep, action_keep=args.action_keep, sampled=SAMPLED, sample_seed="42 + index",
++                  prompt=memory.START, schema_sha256=sha256(args.schema.read_bytes()).hexdigest(),
++                  engine_sha256=sha256(Path(args.engine).read_bytes()).hexdigest(), controls={}, long={})
++    engine = memory.stream.Engine(cmd, args.out / "engine.log", args.model)
++    try:
++        if args.independent_stride:
++            independent(engine, args, args.independent_stride, max(lengths.values()))
++        for group, count in lengths.items():
++            with (args.out / f"group{group}.jsonl").open("x", encoding="utf-8") as output:
++                rows = measure(engine, args, group, count, output)
++            stats = summary(rows[:args.count])
++            report["controls"][group] = stats
++            if count > args.count:
++                report["long"][group] = summary(rows)
++            for scope in ("controls", "long"):
++                if len({item["frame_sequence_sha256"] for item in report[scope].values()}) > 1:
++                    raise RuntimeError(f"{scope} frame mismatch")
++            print(group, stats["longest"], stats["entropy_bits"], stats["cuts"]["rate"], flush=True)
++            (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
++    finally:
++        engine.stop()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/program/anti_collapse_unit_test.py b/tests/program/anti_collapse_unit_test.py
+new file mode 100644
+index 0000000..b014aa4
+--- /dev/null
++++ b/tests/program/anti_collapse_unit_test.py
+@@ -0,0 +1,144 @@
++"""CPU checks for the exact-frame replay, action accounting and response windows."""
++
++import io
++import json
++from types import SimpleNamespace
++import unittest
++from unittest.mock import Mock, patch
++
++import anti_collapse_test as bench
++
++
++class AntiCollapseTests(unittest.TestCase):
++    def test_rgb_wrap_preserves_channels_and_top_down_coordinates(self):
++        frame = bytes((1, 2, 3)) * bench.WIDTH + bytes((7, 8, 9)) * bench.WIDTH * (bench.HEIGHT - 1)
++        image = bench.bmp(frame)
++        self.assertEqual(image[:2], b"BM")
++        self.assertEqual(image[54:57], bytes((9, 8, 7)))
++        self.assertEqual(image[-3:], bytes((3, 2, 1)))
++        self.assertEqual(len(image), len(frame) + 54)
++        self.assertEqual(len(bench.thumbnail(frame)), 64 * 36 * 3)
++        with self.assertRaises(ValueError):
++            bench.bmp(frame[:-1])
++
++    def test_action_is_semantic_not_lexical(self):
++        left = bench.parse_action('{"j":0, "a":"N","m":"L"}<|im_end|>')
++        equivalent = bench.parse_action(' {"m": "L","j":0,"a":"N"} ')
++        self.assertEqual(bench.describe(left), bench.describe(equivalent))
++        for invalid in ('{"m":"L","j":true,"a":"N"}', '{"m":"LEFT","j":0,"a":"N"}',
++                        '{"m":"L","j":0,"a":"fake"}', '{"m":"R","m":"L","j":0,"a":"N"}',
++                        '{"m":"L","j":0,"a":"N"} {}', '{"m":"L","j":0}'):
++            with self.subTest(text=invalid), self.assertRaises(ValueError):
++                bench.parse_action(invalid)
++
++    def test_turn_changes_are_coalesced(self):
++        left, right = (dict(m=move, j=0, a="N") for move in ("L", "R"))
++        turns = bench.Transitions()
++        self.assertFalse(turns.record(1, left))
++        self.assertEqual(turns.record(2, right), "[Action change: LATCH[m=L j=0] -> LATCH[m=R j=0]]\n")
++        self.assertFalse(turns.record(3, left))
++        self.assertFalse(turns.record(4, right))
++        self.assertTrue(turns.record(5, left))
++        self.assertFalse(turns.record(1000, left))
++
++    def test_threshold_cooldown_and_complete_windows(self):
++        dim = bytes(12)
++        bright = bytes([32]) * 12
++        self.assertEqual(bench.frame_delta(dim, bright), bench.THRESHOLD)
++        deltas = [0, 32, 64, 60, 0, 0, 0, 31, 32, 10, 0, 66]
++        stats = bench.responses(["L"] * 3 + ["R"] * 9, deltas)
++        self.assertEqual(stats["cuts"], dict(hits=1, total=2, rate=0.5, turns=[2, 9]))
++        self.assertEqual(stats["quiet"], dict(hits=0, total=1, rate=0, turns=[5]))
++        self.assertIsNone(bench.responses(["S"] * 10, [0] * 10)["cuts"]["rate"])
++
++    def test_neutral_recheck_never_changes_the_action(self):
++        left, right = (dict(m=move, j=0, a="N") for move in ("L", "R"))
++        turns = bench.Recheck(3)
++        notes = [turns.record(index, action) for index, action in enumerate([left] * 4 + [right] * 3, 1)]
++        self.assertEqual([index for index, note in enumerate(notes, 1) if note], [3, 5, 7])
++        self.assertIn("Repeating is allowed", notes[2])
++        self.assertEqual(notes[2], notes[6])
++        self.assertEqual(turns.last_observed, right)
++
++    def test_independent_rebuilds_vision_but_never_decodes_the_warmup(self):
++        from pathlib import Path
++        from tempfile import TemporaryDirectory
++
++        with TemporaryDirectory() as directory:
++            args = SimpleNamespace(frames=Mock(), schema=Mock(), out=Path(directory))
++            args.schema.read_text.return_value = "{}"
++            args.frames.open.return_value = io.BytesIO(bytes(bench.FRAME_BYTES * 8))
++            with patch.object(bench, "SessClient") as factory, patch.object(bench, "sleep"), \
++                 patch.object(bench, "decision", side_effect=lambda *args: dict(history_rows=48)) as decide:
++                client = factory.return_value
++                client.start.return_value = 91
++                bench.independent(Mock(), args, 4, 8)
++            rows = [json.loads(line) for line in (args.out / "independent.jsonl").read_text().splitlines()]
++            self.assertEqual([row["index"] for row in rows], [4, 8])
++            self.assertEqual(client.frame_send.call_count, 4)
++            self.assertEqual(decide.call_count, 2)
++            self.assertEqual(client.end.call_count, 2)
++
++    def test_streak_crosses_hundred_turn_windows(self):
++        rows = [dict(index=index + 1, delta=0, action=dict(m="L" if index < 637 else "R", j=0, a="N"),
++                     history_rows=48, note="", sha256="00" * 32, actions_evicted=0, action_dead_blocks=0,
++                     offloaded=0, pp=55, dec=15, wall=100, evict_ms=1) for index in range(1000)]
++        result = bench.summary(rows)
++        self.assertEqual(result["longest"], 637)
++        self.assertEqual(result["mode_share"], 0.637)
++        self.assertEqual(len(result["per_100"]), 10)
++        self.assertEqual(result["per_100"][6]["mode_count"], 63)
++        self.assertEqual(result["per_100"][7]["entropy_bits"], 0)
++
++    def test_wire_replay_all_groups(self):
++        for group in range(5):
++            with self.subTest(group=group):
++                self.run_wire(group)
++
++    def run_wire(self, group):
++        linked = group in (1, 2, 3)
++        sampled = group in (2, 4)
++        lines = ["SESS_READY 0 91 evict_vision evict_actions"]
++        for index in range(1, 5):
++            if index > 1:
++                lines.append("SESS_USER_OK 0 300")
++            if (linked and index == 3) or (group == 3 and index == 4):
++                lines.append("SESS_USER_OK 0 320")
++            pos = 100 + 250 * index
++            reused = pos - 251
++            lines.extend([f"SESS_FRAME_OK 0 {pos-12} 224 1 {index} {index} 48 1 1 0",
++                          f"T {index}",
++                          f"SESS_DONE 0 12 {pos-12} 55 15 stop 0 0 {reused} 100 100 0 0 0 240 0 4 55"])
++            monitored = index in (1, 3, 4)
++            dead = max(0, index - 2) * (58 if linked else 55)
++            state = "SESS_MEMORY_OK 0 200 {} 4096 0 digest" + " 0.5" * 30
++            if monitored:
++                lines.append(state.format(max(0, index - 3) * (58 if linked else 55)))
++            counts = f" {min(2, index)} {int(index > 2)} {max(0, index - 2) * 3}" if linked else ""
++            lines.append(f"SESS_EVICT_VISION_OK 0 {min(2, index)} {int(index > 2)} {pos} {dead}{counts}")
++            if monitored:
++                lines.append(state.format(dead))
++        lines.append("SESS_END_OK 0")
++        output = io.BytesIO()
++        process = SimpleNamespace(stdin=io.TextIOWrapper(output, encoding="utf-8", newline="\n"),
++                                  stdout=io.StringIO("\n".join(lines) + "\n"))
++        tokenizer = Mock()
++        tokenizer.decode.side_effect = lambda ids: json.dumps(dict(m="L" if ids == [1] else "R", j=0, a="N"))
++        engine = SimpleNamespace(p=process, tok=tokenizer)
++        args = SimpleNamespace(frames=Mock(), keep=2, action_keep=2, schema=Mock())
++        args.schema.read_text.return_value = "{}"
++        args.frames.open.return_value = io.BytesIO(bytes(bench.FRAME_BYTES * 4))
++        with patch.object(bench, "sleep"), patch.object(bench.memory, "gpu_memory", return_value=[]), patch("builtins.print"):
++            rows = bench.measure(engine, args, group, 4, io.StringIO())
++        wire = output.getvalue()
++        self.assertTrue(wire.endswith(b"SESS_END\n"))
++        self.assertEqual(wire.count(b"action_keep=2"), 4 if linked else 0)
++        self.assertEqual(wire.count(b"temperature=0.15 penalty_repeat=1.08 penalty_last_n=1024 seed="),
++                         4 if sampled else 0)
++        self.assertEqual(wire.count(b"SESS_STEP 64 temperature=0\n"), 0 if sampled else 4)
++        self.assertEqual(wire.count(b"plain=0:"), (0, 1, 1, 2, 0)[group])
++        self.assertEqual(bench.summary(rows)["actions_evicted"], 2 if linked else 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/program/vision_memory_test.cpp b/tests/program/vision_memory_test.cpp
+index 28b71c5..cc65f63 100644
+--- a/tests/program/vision_memory_test.cpp
++++ b/tests/program/vision_memory_test.cpp
+@@ -1,8 +1,14 @@
+-#include "../../src/program/serve/vision_memory.hpp"
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++
++#include "../../src/program/serve/action_memory.hpp"
+ 
+ #include <cassert>
+ 
+ namespace {
++using namespace basalt::program::serve;
++
+ struct Frame {
+     int64_t at, n_rows;
+     bool keep = true;
+@@ -13,10 +19,116 @@ struct Frame {
+ bool alive(const basalt::program::serve::VisionPlan& plan, int64_t token) {
+     return (plan.words[token / 128] >> (token / 4 % 32)) & 1u;
+ }
++
++void protocol() {
++    EvictRequest options;
++    assert(options.parse("SESS_EVICT_VISION 20 1 action_keep=6"));
++    assert(options.keep == 20 && options.retain == 1 && options.action_keep == 6);
++    assert(options.parse("SESS_EVICT_VISION 10 0"));
++    assert(options.keep == 10 && options.retain == 0 && options.action_keep == 0);
++    for (const auto* bad : {"0 1", "1 2", "2", "1 1action_keep=4", "1 1 other=2", "1 1 action_keep=",
++                            "1 0 action_keep=0", "1 0 action_keep=-1", "1 0 action_keep=2147483648",
++                            "1 0 action_keep=2.5", "1 1 action_keep=4 extra", "1 1 action_keep=1 action_keep=2"})
++        assert(!options.parse(std::string("SESS_EVICT_VISION ") + bad));
++}
++
++void classification() {
++    for (const auto* valid : {R"({"m":"DN","j":1,"a":"N"})", R"({"a":"PG","j":0,"m":"L"})",
++                              R"({"step":"jump","tap":["space"]})", R"({"hold":[],"rx":0,"ry":0.5})",
++                              R"({"yaw":0.1,"pitch":-0.1})", R"({"yaw":0.5})", R"({"seq":["J:80"]})", R"({"mb":"L"})",
++                              R"({"mouse":{"click":"right"}})", R"({"gamepad":{"buttons":["A"]}})"})
++        assert(action_json(valid));
++    for (const auto* invalid : {"", "{}", "a narrative", R"({"summary":"{\"tap\":[]}"})", R"({"hold":)",
++                                R"({"j":1})", R"({"a":"N","j":true,"m":"S"})", R"({"m":"hello","j":0,"a":"N"})",
++                                R"({"m":"R","j":0,"a":"N"} then stop)", R"({"tap":false})", R"({"hold":[42]})",
++                                R"({"tap":[],"tap":[]})", R"({"mouse":{}})", R"({"summary":"door","tap":[]})",
++                                R"({"rx":0})", R"({"action":"jump"})", R"({"key_event":"jump","hold":[]})"})
++        assert(!action_json(invalid));
++}
++
++struct Tokens {
++    std::vector<std::string> words;
++    std::vector<int32_t> ids;
++    size_t vocab_size() const { return words.size(); }
++    const std::string& token_bytes(int32_t id) const { return words[id]; }
++    bool is_special(int32_t id) const { return words[id] == "<|im_start|>" || words[id] == "<|im_end|>"; }
++    void append(const std::string& word) {
++        ids.push_back((int32_t) words.size());
++        words.push_back(word);
++    }
++    int64_t size() const { return (int64_t) ids.size(); }
++    void header() {
++        append("<|im_start|>");
++        append("assistant");
++        append("\n");
++    }
++};
++
++void aligned_actions() {
++    for (int offset = 0; offset < 4; ++offset) {
++        for (int suffix = 0; suffix < 4; ++suffix) {
++            Tokens stream;
++            std::vector<ActionSpan> actions;
++            const std::vector<Frame> frames{{112, 224}, {400, 224}};
++            while (stream.size() < 341 + offset) stream.append("prefix");
++            stream.header();
++            const auto begin = stream.size();
++            for (const auto* piece : {"{", "\"m\"", ":", "\"R\"", ",", "\"j\"", ":", "1", ",", "\"a\"", ":", "\"N\"", "}"})
++                stream.append(piece);
++            while (stream.size() % 4 != suffix) stream.append(" ");
++            const auto eos = stream.size();
++            stream.append("<|im_end|>");
++            collect_action(actions, stream.ids, begin, 101, stream);
++            stream.append("\n");
++            stream.append("<|im_start|>");
++            const auto user = stream.size();
++            stream.append("user");
++            stream.append("\n");
++            stream.append(R"({"m":"L","j":0,"a":"A"})");
++            stream.append("landmark summary");
++            while (stream.size() < 2700) stream.append("plain");
++            stream.header();
++            const auto recent = stream.size();
++            stream.append(R"({"tap":["up"]})");
++            stream.append("<|im_end|>");
++            collect_action(actions, stream.ids, recent, 101, stream);
++            assert(actions.size() == 2);
++            const auto plan = plan_vision(frames, 101, stream.size() - 1, 4, 513, 1, true, actions, 1);
++            assert(plan.evicted == 1 && plan.actions_retained == 1 && plan.discard_actions == std::vector<size_t>{0});
++            assert(plan.action_dead == (eos + 3) / 4 - begin / 4 && plan.dead == 56 + plan.action_dead);
++            for (auto token = begin; token < eos; ++token) assert(!alive(plan, token));
++            for (auto token = user; token <= recent; ++token) assert(alive(plan, token));
++            assert(alive(plan, 100) && alive(plan, begin - 4));
++        }
++    }
++}
++
++void budget() {
++    std::vector<Frame> frames{{120, 224}, {680, 224}};
++    std::vector<ActionSpan> actions{{353, 375}, {925, 945}, {1216, 1231}};
++    const auto early = plan_vision(frames, 100, 516 * 4, 4, 513, 1, true, actions, 2);
++    assert(early.dead == 0 && early.actions_retained == 3 && early.evicted == 0);
++    const auto limited = plan_vision(frames, 100, 517 * 4, 4, 513, 1, true, actions, 2);
++    assert(limited.dead == 4 && limited.action_dead == 4 && limited.actions_retained == 2);
++    assert(alive(limited, 352) && !alive(limited, 356) && !alive(limited, 371) && alive(limited, 372));
++    assert(alive(limited, 929) && alive(limited, 1220));
++    actions[0].evicted = true;
++    const auto legacy = plan_vision(frames, 100, 517 * 4, 4, 513, 1, true, actions);
++    assert(legacy.words == limited.words && legacy.discard_actions.empty());
++    const auto grow = plan_vision(frames, 100, 4096, 4, 513, 1, true, actions, 1);
++    assert(grow.dead == 64 && grow.action_dead == 8 && grow.evicted == 1 && grow.actions_retained == 1);
++    actions[1].evicted = true;
++    frames[0].evicted = true;
++    const auto pinned = plan_vision(frames, 100, 4096, 4, 513, 10, true, actions, 8);
++    assert(pinned.words == grow.words && pinned.discard_actions.empty() && pinned.discard.empty());
++}
+ }
+ 
+ int main() {
+-    using basalt::program::serve::plan_vision;
++    protocol();
++    classification();
++    aligned_actions();
++    budget();
+     std::vector<Frame> frames{{101, 224}, {335, 224}, {568, 224}};
+     auto early = plan_vision(frames, 100, 800, 4, 513, 1, true);
+     assert(early.dead == 0 && early.evicted == 0);
+-- 
+2.54.0.windows.1
+

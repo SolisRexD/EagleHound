@@ -1,5 +1,11 @@
 # EagleHound 工程状态（2026-12-21）
 
+## 已验收：联动驱逐、双卡常驻底座与扩容
+
+- Basalt `0a57aeb`，补丁栈 `68de86b..0a57aeb` 共 13 份；客户端 `b3257a4`；FlowTrainer `ba03147`、`8206ec5`。均仅本地提交。
+- 证据见 `benchmarks/{anti_collapse_memory,backbone_alignment,route_b_pilot_v2}.md`。3,723 窗已提取，尚未试训。动作联动驱逐需用同域 MC 回放验证，不能将跨域多样性等同动作正确率。
+- 用户批准常驻 W8A16 用于冻结反传：HF 适配零误差、M-RoPE/PLE 检查、与 FP16 KV 同量级、ScreenSpot 至少 53/64 且中位误差容差 0.002。此决定取代上轮旧闸，保留旧报告。最终以真实 Basalt NVFP4 + INT8 KV 的冻结 v1/v2 成绩为准。
+
 ## 已验收：时序诊断、流式记忆与路线 B 试训前置
 
 - Basalt `d34c8dd`，补丁栈 `68de86b..d34c8dd` 共 12 份；FlowTrainer `1ee7521`（v2 轮换评测）和 `fd86e02`（特征、模型与反传）；FlowDataKit `79c47b3`。均未推送。
