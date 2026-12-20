@@ -1,26 +1,78 @@
 {
   "kind": "json_schema",
+  "think": false,
   "schema": {
-    "type": "object",
-    "properties": {
-      "step": { "type": "string" },
-      "hold": {
-        "type": "array",
-        "items": { "type": "string", "enum": ["w", "s", "a", "d", "space", "lshift", "lctrl"] }
-      },
-      "tap": {
-        "type": "array",
-        "items": { "type": "string", "enum": ["space", "e", "1", "2", "3", "4", "5", "6", "7", "8", "9", "q", "esc"] }
-      },
-      "rx": { "type": "number" },
-      "ry": { "type": "number" },
-      "yaw": { "type": "number" },
-      "pitch": { "type": "number" },
-      "mb": { "type": "string", "enum": ["N", "L", "R"] },
-      "click": { "type": "string", "enum": ["", "left", "right"] },
-      "view": { "type": "string", "enum": ["fast", "normal", "detail_once"] }
+    "$defs": {
+      "step": { "type": "string", "minLength": 1, "maxLength": 10 },
+      "view": { "type": "string", "enum": ["fast", "normal", "detail_once"] },
+      "offset": { "type": "number", "minimum": -0.5, "maximum": 0.5 },
+      "rate": { "type": "number", "minimum": -1, "maximum": 1 }
     },
-    "required": ["step", "hold", "tap", "rx", "ry", "yaw", "pitch", "mb", "click", "view"],
-    "additionalProperties": false
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "step": { "$ref": "#/$defs/step" },
+          "view": { "$ref": "#/$defs/view" },
+          "hold": {
+            "type": "array",
+            "enum": [
+              [], ["fwd"], ["back"], ["left"], ["right"], ["sneak"],
+              ["fwd","left"], ["fwd","right"], ["fwd","jump"], ["fwd","sneak"], ["fwd","sprint"]
+            ]
+          },
+          "rx": { "$ref": "#/$defs/offset" },
+          "ry": { "$ref": "#/$defs/offset" }
+        },
+        "required": ["step", "view", "hold", "rx", "ry"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "step": { "$ref": "#/$defs/step" },
+          "view": { "$ref": "#/$defs/view" },
+          "yaw": { "$ref": "#/$defs/rate" },
+          "pitch": { "$ref": "#/$defs/rate" }
+        },
+        "required": ["step", "view", "yaw", "pitch"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "step": { "$ref": "#/$defs/step" },
+          "view": { "$ref": "#/$defs/view" },
+          "tap": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": { "type": "string", "enum": ["jump", "inv", "1", "2", "3", "4", "5", "6", "7", "8", "9"] }
+          }
+        },
+        "required": ["step", "view", "tap"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "step": { "$ref": "#/$defs/step" },
+          "view": { "$ref": "#/$defs/view" },
+          "mb": { "type": "string", "enum": ["N", "L", "R"] }
+        },
+        "required": ["step", "view", "mb"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "step": { "$ref": "#/$defs/step" },
+          "view": { "$ref": "#/$defs/view" },
+          "click": { "const": "right" }
+        },
+        "required": ["step", "view", "click"],
+        "additionalProperties": false
+      }
+    ]
   }
 }

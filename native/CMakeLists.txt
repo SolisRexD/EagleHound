@@ -25,6 +25,8 @@ target_link_libraries(eaglehound_flow PRIVATE
     d3d11
     dxgi
     d3dcompiler
+    dwmapi
+    windowsapp
     windowscodecs
     winhttp
     ole32

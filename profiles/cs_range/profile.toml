@@ -1,15 +1,13 @@
 # ==============================================================================
-# WARNING: OFFLINE PRACTICE / WORKSHOP AIM RANGE ONLY!
-# ALWAYS launch Counter-Strike 2 with `-insecure` launch option and ONLY test
-# in local offline practice / Aim Botz workshop maps.
-# NEVER run automated OS input injection on VAC-secured online servers!
+# Only for a confirmed -insecure local offline practice range with static targets.
+# A title match cannot verify the launch mode. Never use online or in a match.
 # ==============================================================================
 name = "cs_range"
 mode = "control"
-description = "CS2 offline -insecure aim range: high-Hz calibrated micro-step relative aiming, continuous yaw scan, and tap/burst firing"
+description = "CS2 -insecure local offline range only, static practice targets and single clicks"
 manual_file = "manual.md"
 schema_file = "schema.json"
-focus_guard = "Counter-Strike"
+focus_guard = "Counter-Strike 2"
 default_lease_ms = 260
 
 [capture]
@@ -42,8 +40,7 @@ penalty_present = 0.0
 penalty_last_n = 128
 
 [mouse]
-# Calibrate in CS2 offline (-insecure) via: eaglehound_flow.exe --calibrate-mouse 700
-# If dx=700 moves crosshair across fraction f of screen width, set counts_per_screen_x = 700 / f
+# Starting values only. The center crosshair stays fixed as the scene moves.
 counts_per_screen_x = 1400
 counts_per_screen_y = 788
 yaw_counts_per_sec = 900

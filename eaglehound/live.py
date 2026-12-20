@@ -19,6 +19,7 @@ class LiveSettings(Record):
     fps: int = Field(default=24, ge=1, le=60)
     speed: float = Field(default=1.0, gt=0, le=20)
     images: int = Field(default=7, ge=1, le=16)
+    incremental: bool = False
     max_age_s: float = Field(default=30.0, gt=0)
     watch_after_s: float | None = Field(default=None, gt=0)
 
@@ -35,10 +36,12 @@ class Sample:
     elapsed: float
 
 
-def select_frames(samples, count):
-    """Uniform sampling including both ends. Selection never reads evaluation data."""
+def select_frames(samples, count, *, latest=False):
+    """Select either the latest samples or uniform samples including both ends."""
     if count == 1:
         return [samples[-1]]
+    if latest:
+        return list(samples)[-count:]
     if len(samples) <= count:
         return list(samples)
     return [samples[round(i * (len(samples) - 1) / (count - 1))] for i in range(count)]
@@ -108,7 +111,9 @@ async def discard(pending):
 
 async def decide(camera, model, prompt, event, deadline):
     anchor = camera.last
-    frames = select_frames(camera.buffer, camera.settings.images)
+    frames = select_frames(
+        camera.buffer, camera.settings.images, latest=camera.settings.incremental
+    )
     pending = asyncio.create_task(request(model, prompt, event, frames, deadline))
     try:
         while not pending.done():
@@ -172,7 +177,10 @@ async def move(camera, model, watch_prompt, task, decision, event, deadline):
                         if verdict.action == "pause":
                             result = env.cancel_motion()
                             event["pause"] = "watch"
-                except ModelError:
+                except ModelError as exc:
+                    if settings.incremental:
+                        event.update(error=str(exc), error_kind=exc.kind)
+                        raise
                     interval = None  # No repeated failed requests during this motion.
                 except ValueError:
                     check["error"] = "Invalid monitor response"
@@ -195,7 +203,7 @@ async def move(camera, model, watch_prompt, task, decision, event, deadline):
                 # frames rather than queueing calls when the model is slower than RGB.
                 fresh = list(camera.buffer)[-(ticks - last_check) :]
                 # Keep the monitor's vision prefill small: a pair gives change and direction.
-                frames = select_frames(fresh, min(2, settings.images))
+                frames = select_frames(fresh, min(2, settings.images), latest=settings.incremental)
                 monitor = asyncio.create_task(request(model, watch_prompt, check, frames, deadline))
                 last_check = ticks
     finally:
@@ -266,7 +274,8 @@ async def run_live(
                 raise TimeoutError
             obs = camera.last.obs
             experiment.observe(obs.frame_id, obs.rgb_png)
-            context = context_for(task, caps, obs, history, journal, spatial)
+            recent = history[-1:] if settings.incremental else history
+            context = context_for(task, caps, obs, recent, journal, spatial)
             event = {"frame_id": obs.frame_id, "context": context, "state": obs.state.model_dump()}
             entry = history_entry(obs, journal, spatial)
             try:

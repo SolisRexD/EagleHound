@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -9,6 +10,28 @@
 #include <vector>
 
 namespace eh {
+
+struct PrefetchClock {
+    using Time = std::chrono::steady_clock::time_point;
+    Time deadline = Time::max();
+    double previous_pp = 0.0;
+
+    void finish(double pp_ms = 0, double dec_ms = 0) {
+        deadline = Time::max();
+        previous_pp = dec_ms > 0 && dec_ms <= pp_ms ? pp_ms : 0.0;
+    }
+
+    void frame_ready(Time now) {
+        if (previous_pp > 0)
+            deadline = now + std::chrono::microseconds((int64_t)(std::min(40.0, previous_pp / 2) * 1000));
+    }
+
+    bool take(Time now) {
+        if (now < deadline) return false;
+        deadline = Time::max();
+        return true;
+    }
+};
 
 // 16x9 coarse luminance grid for fast, particle-noise-resistant motion gating.
 struct GridSummary {

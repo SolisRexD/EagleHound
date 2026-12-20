@@ -1,6 +1,12 @@
-# EagleHound 工程状态（2026-12-18 下午）
+# EagleHound 工程状态（2026-12-20）
 
-## 当前阶段
+## 当前工作树：Phase 4 双流联调
+
+- EagleHound `3a14014`、Basalt `f58aa05` 均在 `basalt2flow`，新增改动尚未提交。详见 `docs/basalt2flow/benchmarks/dualstream.md`。8 份旧补丁不含本次改动。
+- lab-09 按用户最新要求不使用浏览器工具。每次按命令行低显存、UUID 和进程核对后使用单卡，不假定某张卡永久空闲。隔离构建目录 `/root/basalt2flow/dualstream`，原 `/root/basalt` 未覆盖。测试服务、临时隧道和共享内存权重已释放。
+- 当前短动作按上轮 prefill 中点调度；吞吐提升不等于画面更新鲜。MuJoCo 真模型已能识别目标，但距离误判，私有判分未通过。后续关注实际画面年龄和距离校准，勿把脚本回放当真模型成绩。
+
+## 历史记录（从 2026-12-18 起）
 
 MiniCPM 路线已到应用层边界，转入 basalt + Qwen4-35B-A3B 改造路线。
 方案见 docs/engine-modification-plan.md（含源码级调研结论与 M1a/M1b 拆分）。

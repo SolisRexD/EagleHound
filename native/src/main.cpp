@@ -5,9 +5,12 @@
 #include "memory.hpp"
 #include "profile.hpp"
 #include "ring_buffer.hpp"
+#include "window_target.hpp"
 #include "ws_client.hpp"
 
 #include <windows.h>
+#include <objbase.h>
+#include <winrt/base.h>
 
 #include <atomic>
 #include <chrono>
@@ -69,8 +72,8 @@ constexpr const char* kToolFrameCloseText = "\n<|im_end|>\n";
 struct CliArgs {
     std::string url = "ws://127.0.0.1:18093/v1/stream/session";
     std::string api_key;
-    std::string profile_path = "profiles/hollow_knight";
-    std::string run_dir;
+    std::filesystem::path profile_path;
+    std::filesystem::path run_dir;
     int monitor_override = -1;
     int max_side_override = 0;
     int max_new_override = 0;
@@ -106,7 +109,10 @@ void print_usage() {
         << "  --url <ws://...>          Basalt stream WS endpoint (default ws://127.0.0.1:18093/v1/stream/session)\n"
         << "  --profile <dir>           Profile dir (profiles/hollow_knight, hollow_knight_dual, hollow_knight_play, desktop_control...)\n"
         << "  --monitor <index>         DXGI monitor index override (0 = primary)\n"
-        << "  --window <title>          Target window title substring (uses DPI-aware GDI)\n"
+        << "  --window <substring>      Unique visible window, case-insensitive (WGC client area, Win10 2004+)\n"
+        << "                            Shadow only. No desktop fallback. Occlusion/spanning displays OK.\n"
+        << "                            Ignores --monitor. Rejects --live-input, --calibrate-mouse and --synthetic.\n"
+        << "                            Stops on minimize, hide, close, title mismatch or crop/size change.\n"
         << "  --max-side <px>           Override normal tier max side\n"
         << "  --max-new <tokens>        Override max generated tokens per turn\n"
         << "  --compact-every <N>       Override auto-compact frame interval\n"
@@ -123,18 +129,33 @@ void print_usage() {
         << "  --run-dir <path>          Custom transcript output directory\n";
 }
 
-bool parse_args(int argc, char** argv, CliArgs& a) {
+bool parse_args(int argc, wchar_t** argv, CliArgs& a) {
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        auto next = [&]() -> std::string {
-            return (i + 1 < argc) ? std::string(argv[++i]) : std::string();
+        const auto arg = winrt::to_string(argv[i]);
+        auto next_wide = [&]() -> const wchar_t* {
+            if (i + 1 >= argc || std::wstring_view(argv[i + 1]).starts_with(L"--")) return L"";
+            return argv[++i];
         };
-        if (arg == "--help" || arg == "-h") { print_usage(); return false; }
+        auto next = [&]() { return winrt::to_string(next_wide()); };
+        if (arg == "--help" || arg == "-h") { print_usage(); std::exit(0); }
         else if (arg == "--url") a.url = next();
         else if (arg == "--api-key") a.api_key = next();
-        else if (arg == "--profile") a.profile_path = next();
+        else if (arg == "--profile") {
+            a.profile_path = next_wide();
+            if (a.profile_path.empty()) {
+                std::cerr << "[ERROR] --profile requires a profile directory\n";
+                return false;
+            }
+        }
         else if (arg == "--monitor") a.monitor_override = std::atoi(next().c_str());
-        else if (arg == "--window") a.window_override = next();
+        else if (arg == "--window" || arg.starts_with("--window=")) {
+            const auto title = arg == "--window" ? next() : arg.substr(9);
+            if (!a.window_override.empty() || !eh::window::valid_title(title)) {
+                std::cerr << "[ERROR] specify --window once with a non-empty title substring\n";
+                return false;
+            }
+            a.window_override = title;
+        }
         else if (arg == "--max-side") a.max_side_override = std::atoi(next().c_str());
         else if (arg == "--max-new") a.max_new_override = std::atoi(next().c_str());
         else if (arg == "--compact-every") a.compact_every_override = std::atoi(next().c_str());
@@ -150,7 +171,11 @@ bool parse_args(int argc, char** argv, CliArgs& a) {
         else if (arg == "--brain-model") a.brain_model_override = next();
         else if (arg == "--synthetic") a.synthetic_turns = std::atoi(next().c_str());
         else if (arg == "--calibrate-mouse") a.calibrate_mouse_dx = std::atoi(next().c_str());
-        else if (arg == "--run-dir") a.run_dir = next();
+        else if (arg == "--run-dir") a.run_dir = next_wide();
+        else {
+            std::cerr << "[ERROR] unrecognized argument; see --help\n";
+            return false;
+        }
     }
     return true;
 }
@@ -236,14 +261,31 @@ const char* tier_name(eh::ViewTier t) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     std::signal(SIGINT, handle_sigint);
     eh::enable_per_monitor_dpi_awareness();
 
     CliArgs args;
-    if (!parse_args(argc, argv, args)) return 0;
+    if (!parse_args(argc, argv, args)) return 1;
+
+    eh::Profile profile;
+    std::string err;
+    if (args.calibrate_mouse_dx == 0 || !args.profile_path.empty()) {
+        if (args.profile_path.empty()) args.profile_path = "profiles/hollow_knight";
+        if (!eh::load_profile(args.profile_path, profile, err)) {
+            std::cerr << "[ERROR] " << err << "\n";
+            return 1;
+        }
+    }
+    if (!args.window_override.empty()) profile.capture.window_title = args.window_override;
+    const bool window_mode = !profile.capture.window_title.empty();
+    if (const char* reason = eh::window::mode_error(profile.capture.window_title, args.live_input,
+                                                     args.calibrate_mouse_dx, args.synthetic_turns)) {
+        std::cerr << "[ERROR] " << reason << "\n";
+        return 1;
+    }
 
     if (args.calibrate_mouse_dx != 0) {
         eh::InputController calib_ctrl;
@@ -270,14 +312,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    eh::Profile profile;
-    std::string err;
-    if (!eh::load_profile(args.profile_path, profile, err)) {
-        std::cerr << "[ERROR] " << err << "\n";
-        return 1;
-    }
     if (args.monitor_override >= 0) profile.capture.monitor_index = args.monitor_override;
-    if (!args.window_override.empty()) profile.capture.window_title = args.window_override;
     if (args.max_side_override > 0) profile.capture.max_side = args.max_side_override;
     if (args.max_new_override > 0) profile.inference.max_new = args.max_new_override;
     if (args.compact_every_override >= 0) profile.inference.compact_every = args.compact_every_override;
@@ -298,25 +333,33 @@ int main(int argc, char** argv) {
                                          ? profile.grammar_json
                                          : (is_control_mode ? kControlGrammarJson : kObserverGrammarJson);
 
+    eh::WicJpegEncoder jpeg_enc;
+    if (!jpeg_enc.init(err)) {
+        std::cerr << "[ERROR] WIC JPEG init failed: " << err << "\n";
+        return 1;
+    }
+    eh::ScreenCapturer capturer;
+    if (args.synthetic_turns <= 0 &&
+        !capturer.init(profile.capture.monitor_index, profile.capture.fast_max_side,
+                       profile.capture.max_side, profile.capture.detail_max_side,
+                       profile.capture.window_title, err)) {
+        std::cerr << "[ERROR] capture init failed: " << err << "\n";
+        return 1;
+    }
+
     const std::filesystem::path run_dir =
-        args.run_dir.empty() ? (std::filesystem::path("runs") / ("native_" + now_stamp())) : std::filesystem::path(args.run_dir);
+        args.run_dir.empty() ? (std::filesystem::path("runs") / ("native_" + now_stamp())) : args.run_dir;
     std::filesystem::create_directories(run_dir);
     std::ofstream jsonl_out(run_dir / "transcript.jsonl", std::ios::binary);
     std::ofstream md_out(run_dir / "transcript.md", std::ios::binary);
     md_out << "# EagleHound Native Transcript (" << profile.name << " | mode=" << profile.mode << " | " << now_hms() << ")\n\n";
     md_out.flush();
 
-    eh::WicJpegEncoder jpeg_enc;
-    if (!jpeg_enc.init(err)) {
-        std::cerr << "[ERROR] WIC JPEG init failed: " << err << "\n";
-        return 1;
-    }
-
     eh::InputController input_ctrl;
     if (is_control_mode) {
         eh::InputSafetyConfig scfg;
-        scfg.dry_run = !args.live_input;
-        scfg.enable_gamepad = !args.no_gamepad;
+        scfg.dry_run = window_mode || !args.live_input;
+        scfg.enable_gamepad = !window_mode && !args.no_gamepad;
         scfg.focus_guard = profile.focus_guard;
         scfg.default_lease_ms = profile.default_lease_ms;
         std::string istatus;
@@ -402,7 +445,7 @@ int main(int argc, char** argv) {
     std::condition_variable state_cv;
     bool turn_in_flight = false;
     bool prefetched_in_pipe = false;     // true when next frame_pair was already sent during current decode!
-    bool prefetch_requested = false;     // set on first text_delta/tool_call to wake scheduler for 1-step prefetch
+    eh::PrefetchClock prefetch;
     int aborted_finishes = 0;
     int frames_since_compact = 0;
     int turn_counter = 0;
@@ -418,12 +461,39 @@ int main(int argc, char** argv) {
     double last_encode_ms = 0.0;
     double last_jpeg_ms = 0.0;
     size_t last_payload_bytes = 0;
+    double sent_jpeg_ms = 0.0;
+    size_t sent_payload_bytes = 0;
     int last_vis_tokens = 0;
     int64_t last_prompt_tokens = 0;
     SteadyClock::time_point step_sent_at = SteadyClock::now();
     SteadyClock::time_point last_turn_finished_at = SteadyClock::now();
+    double frame_ack_ms = 0.0;
     std::atomic<int> completed_turns{0};
     std::map<std::string, int> recent_act_counts;
+
+    auto can_prefetch_locked = [&]() {
+        const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
+                                  (turn_counter + 1) % profile.planner.plan_every == 0;
+        const auto& cfg = profile.inference;
+        return profile.capture.prefetch && profile.capture.pair_mode && turn_in_flight &&
+               !prefetched_in_pipe && pending_user_msgs.empty() && !expect_user_reply &&
+               !aborted_finishes && !next_is_plan &&
+               (cfg.compact_every <= 0 || frames_since_compact < cfg.compact_every) &&
+               (cfg.token_watermark <= 0 || last_prompt_tokens < std::max(1024, cfg.token_watermark - 1500));
+    };
+    auto request_prefetch_locked = [&]() {
+        if (!can_prefetch_locked()) return;
+        prefetch.deadline = SteadyClock::now();
+        state_cv.notify_one();
+    };
+    auto wait_for_frame_slot = [&](std::unique_lock<std::mutex>& lock) {
+        while (turn_in_flight && !g_stop.load()) {
+            const auto now = SteadyClock::now();
+            if (prefetch.take(now) && can_prefetch_locked()) return true;
+            state_cv.wait_until(lock, std::min(prefetch.deadline, now + std::chrono::milliseconds(10)));
+        }
+        return false;
+    };
 
     auto drain_recent_actions_locked = [&]() -> std::string {
         if (recent_act_counts.empty()) return "无";
@@ -453,42 +523,39 @@ int main(int argc, char** argv) {
 
     // Background 60Hz capture thread (live mode only)
     std::thread capture_thread;
+    std::atomic<bool> capture_failed{false};
     if (args.synthetic_turns <= 0) {
-        eh::ScreenCapturer probe_cap;
-        if (!probe_cap.init(profile.capture.monitor_index, profile.capture.fast_max_side,
-                            profile.capture.max_side, profile.capture.detail_max_side,
-                            profile.capture.window_title, err)) {
-            std::cerr << "[ERROR] capture init failed: " << err << "\n";
-            return 1;
-        }
-        if (is_control_mode) input_ctrl.update_bounds(probe_cap.capture_bounds());
-        std::cout << "[CAPTURE] backend=" << probe_cap.backend_name()
-                  << " | src=" << probe_cap.source_width() << "x" << probe_cap.source_height()
-                  << " -> fast=" << probe_cap.target_width(eh::ViewTier::Fast) << "x" << probe_cap.target_height(eh::ViewTier::Fast)
-                  << " normal=" << probe_cap.target_width(eh::ViewTier::Normal) << "x" << probe_cap.target_height(eh::ViewTier::Normal)
-                  << " detail=" << probe_cap.target_width(eh::ViewTier::Detail) << "x" << probe_cap.target_height(eh::ViewTier::Detail)
+        if (is_control_mode) input_ctrl.update_bounds(capturer.capture_bounds());
+        std::cout << "[CAPTURE] backend=" << capturer.backend_name()
+                  << " | src=" << capturer.source_width() << "x" << capturer.source_height()
+                  << " -> fast=" << capturer.target_width(eh::ViewTier::Fast) << "x" << capturer.target_height(eh::ViewTier::Fast)
+                  << " normal=" << capturer.target_width(eh::ViewTier::Normal) << "x" << capturer.target_height(eh::ViewTier::Normal)
+                  << " detail=" << capturer.target_width(eh::ViewTier::Detail) << "x" << capturer.target_height(eh::ViewTier::Detail)
                   << " @ " << profile.capture.capture_fps << "Hz\n";
         std::cout << "[TIP] 终端输入中文回车可随时实时插话打断；F12 急停输入；Ctrl+C 安全退出。\n\n";
 
         capture_thread = std::thread([&]() {
-            eh::ScreenCapturer local_cap;
             std::string cerr;
-            if (!local_cap.init(profile.capture.monitor_index, profile.capture.fast_max_side,
-                                profile.capture.max_side, profile.capture.detail_max_side,
-                                profile.capture.window_title, cerr)) {
+            auto fail_capture = [&]() {
                 std::cerr << "[CAPTURE ERROR] " << cerr << "\n";
+                capture_failed.store(true);
                 g_stop.store(true);
+                state_cv.notify_all();
+            };
+            if (window_mode && FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+                cerr = "window capture thread COM initialization failed";
+                fail_capture();
                 return;
             }
             const int frame_period_ms = std::max(8, 1000 / profile.capture.capture_fps);
             std::vector<uint8_t> bgra;
             int w = 0, h = 0;
             while (!g_stop.load()) {
-                local_cap.set_tier((eh::ViewTier)desired_tier.load());
+                capturer.set_tier((eh::ViewTier)desired_tier.load());
                 const auto t_start = SteadyClock::now();
-                int rc = local_cap.capture(frame_period_ms, bgra, w, h, cerr);
+                int rc = capturer.capture(frame_period_ms, bgra, w, h, cerr);
                 if (rc == 1) {
-                    if (is_control_mode) input_ctrl.update_bounds(local_cap.capture_bounds());
+                    if (is_control_mode) input_ctrl.update_bounds(capturer.capture_bounds());
                     eh::CapturedFrame f;
                     f.frame_id = ++captured_count;
                     f.t_sec = elapsed_sec();
@@ -499,6 +566,10 @@ int main(int argc, char** argv) {
                     ring.push(std::move(f));
                     state_cv.notify_one();
                 } else if (rc < 0) {
+                    if (window_mode) {
+                        fail_capture();
+                        break;
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
                 const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(SteadyClock::now() - t_start).count();
@@ -506,6 +577,7 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(frame_period_ms - spent));
                 }
             }
+            if (window_mode) CoUninitialize();
         });
     }
 
@@ -525,6 +597,7 @@ int main(int argc, char** argv) {
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
                     pending_user_msgs.push(line);
+                    prefetch.finish();
                     if (turn_in_flight) {
                         ++aborted_finishes;
                         turn_in_flight = false;
@@ -555,6 +628,14 @@ int main(int argc, char** argv) {
             const std::string kind = eh::json::get_string(msg, "type").value_or("");
             if (kind == "frame_ok") {
                 std::lock_guard<std::mutex> lk(state_mu);
+                const auto now = SteadyClock::now();
+                frame_ack_ms = std::chrono::duration<double, std::milli>(now - last_turn_finished_at).count();
+                last_jpeg_ms = sent_jpeg_ms;
+                last_payload_bytes = sent_payload_bytes;
+                if (!profile.planner.enabled && profile.inference.effort == "off" && !expect_user_reply) {
+                    prefetch.frame_ready(now);
+                    state_cv.notify_one();
+                }
                 last_encode_ms = eh::json::get_double(msg, "encode_ms").value_or(0.0);
                 last_vis_tokens = (int)eh::json::get_int(msg, "vis_tokens").value_or(0);
                 continue;
@@ -566,32 +647,12 @@ int main(int argc, char** argv) {
                 current_turn_reasoning += eh::json::get_string(msg, "text").value_or("");
                 continue;
             }
-            auto compact_due_locked = [&]() -> bool {
-                const bool by_frames = profile.inference.compact_every > 0 &&
-                                       frames_since_compact >= profile.inference.compact_every;
-                const bool by_tokens = profile.inference.token_watermark > 0 &&
-                                       last_prompt_tokens >= (int64_t)std::max(1024, profile.inference.token_watermark - 1500);
-                return by_frames || by_tokens;
-            };
             if (kind == "tool_start") {
-                bool wake_prefetch = false;
-                {
-                    std::lock_guard<std::mutex> lk(state_mu);
-                    if (aborted_finishes > 0 || !turn_in_flight) continue;
-                    const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
-                                              ((turn_counter + 1) % profile.planner.plan_every == 0);
-                    if (profile.capture.prefetch && profile.capture.pair_mode &&
-                        !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
-                        !compact_due_locked()) {
-                        prefetch_requested = true;
-                        wake_prefetch = true;
-                    }
-                }
-                if (wake_prefetch) state_cv.notify_one();
+                std::lock_guard<std::mutex> lk(state_mu);
+                request_prefetch_locked();
                 continue;
             }
             if (kind == "tool_call") {
-                bool wake_prefetch = false;
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
                     if (aborted_finishes > 0 || !turn_in_flight) continue;
@@ -608,35 +669,18 @@ int main(int argc, char** argv) {
                             current_tool_args = std::string(sv);
                         }
                     }
-                    const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
-                                              ((turn_counter + 1) % profile.planner.plan_every == 0);
-                    if (first_tool && profile.capture.prefetch && profile.capture.pair_mode &&
-                        !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
-                        !compact_due_locked()) {
-                        prefetch_requested = true;
-                        wake_prefetch = true;
-                    }
+                    if (first_tool) request_prefetch_locked();
                 }
-                if (wake_prefetch) state_cv.notify_one();
                 continue;
             }
             if (kind == "text_delta") {
-                bool wake_prefetch = false;
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
                     if (aborted_finishes > 0 || !turn_in_flight) continue;
                     const bool first_delta = current_turn_text.empty();
                     current_turn_text += eh::json::get_string(msg, "text").value_or("");
-                    const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
-                                              ((turn_counter + 1) % profile.planner.plan_every == 0);
-                    if (first_delta && !use_native_tools && profile.capture.prefetch && profile.capture.pair_mode &&
-                        !prefetched_in_pipe && pending_user_msgs.empty() && !next_is_plan &&
-                        !compact_due_locked()) {
-                        prefetch_requested = true;
-                        wake_prefetch = true;
-                    }
+                    if (first_delta && !use_native_tools) request_prefetch_locked();
                 }
-                if (wake_prefetch) state_cv.notify_one();
                 continue;
             }
             if (kind == "error") {
@@ -644,7 +688,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(state_mu);
                 turn_in_flight = false;
                 prefetched_in_pipe = false;
-                prefetch_requested = false;
+                prefetch.finish();
                 current_turn_text.clear();
                 current_turn_reasoning.clear();
                 current_tool_name.clear();
@@ -678,7 +722,6 @@ int main(int argc, char** argv) {
                 current_tool_name.clear();
                 current_tool_args.clear();
                 turn_in_flight = false;
-                prefetch_requested = false;
                 user_turn_open = false;
                 const int tid = turn_counter;
 
@@ -694,6 +737,7 @@ int main(int argc, char** argv) {
                     gen_tokens = eh::json::get_int(*metrics_raw, "gen").value_or(0);
                 }
                 if (prompt_tokens > 0) last_prompt_tokens = prompt_tokens;
+                prefetch.finish(pp_ms, dec_ms);
 
                 const eh::ParsedReply rep = eh::parse_observer_reply(raw);
                 memory.record_turn(rep);
@@ -747,6 +791,7 @@ int main(int argc, char** argv) {
                           << ",\"reason\":" << eh::json::quote(finish)
                           << ",\"e2e_ms\":" << e2e_ms
                           << ",\"wall_ms\":" << wall_delta_ms
+                          << ",\"frame_ack_ms\":" << frame_ack_ms
                           << ",\"enc_ms\":" << last_encode_ms
                           << ",\"vis_tokens\":" << last_vis_tokens
                           << ",\"pp_ms\":" << pp_ms
@@ -758,6 +803,7 @@ int main(int argc, char** argv) {
                           << ",\"payload_bytes\":" << last_payload_bytes
                           << "}\n";
                 jsonl_out.flush();
+                frame_ack_ms = 0.0;
 
                 md_out << "- **[" << ts << " | T" << tid << " | " << tag << "]** ";
                 if (is_control_mode) {
@@ -857,6 +903,7 @@ int main(int argc, char** argv) {
                                   const std::string& extra_note = "",
                                   bool feed_brain_urgent = false,
                                   const std::string& brain_status = "") -> bool {
+        err.clear();
         const auto tj0 = SteadyClock::now();
         std::vector<uint8_t> jpg_a, jpg_b;
         if (profile.capture.pair_mode) {
@@ -870,6 +917,10 @@ int main(int argc, char** argv) {
             }
         }
         const double jms = std::chrono::duration<double, std::milli>(SteadyClock::now() - tj0).count();
+        if (capture_failed.load()) {
+            err = "capture stopped";
+            return false;
+        }
 
         // Non-blocking feed to AsyncBrain (0ms impact on Cerebellum hot path!)
         if (is_dual_brain && brain.is_api_active()) {
@@ -899,12 +950,6 @@ int main(int argc, char** argv) {
             bin = std::move(jpg_b);
         }
 
-        {
-            std::lock_guard<std::mutex> lk(state_mu);
-            last_jpeg_ms = jms;
-            last_payload_bytes = bin.size();
-        }
-
         std::string pre_text;
         {
             char tbuf[64];
@@ -924,7 +969,14 @@ int main(int argc, char** argv) {
                   << ",\"bytes\":" << bin.size()
                   << ",\"text\":" << eh::json::quote(frame_close_text) << "}";
         }
-        if (!ws.send_text(fmeta.str(), err) || !ws.send_binary(bin.data(), bin.size(), err)) return false;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            if (is_prefetch && args.synthetic_turns <= 0 && !can_prefetch_locked()) return false;
+            if (!ws.send_text(fmeta.str(), err) || !ws.send_binary(bin.data(), bin.size(), err)) return false;
+            sent_jpeg_ms = jms;
+            sent_payload_bytes = bin.size();
+            if (is_prefetch) prefetched_in_pipe = true;
+        }
 
         // If this was a one-shot detail pulse, immediately revert tier for subsequent frames.
         const int rev = revert_after_detail.exchange(-1);
@@ -964,10 +1016,9 @@ int main(int argc, char** argv) {
                 std::unique_lock<std::mutex> lk(state_mu);
                 if (!is_plan_turn && profile.capture.prefetch && turn_in_flight && !prefetched_in_pipe &&
                     !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
-                    state_cv.wait(lk, [&]() { return g_stop.load() || prefetch_requested || !turn_in_flight; });
+                    const bool ready = wait_for_frame_slot(lk);
                     if (g_stop.load()) break;
-                    if (turn_in_flight && prefetch_requested) {
-                        prefetch_requested = false;
+                    if (ready) {
                         prefetched_in_pipe = true;
                         fsc = frames_since_compact;
                         plan_hint = is_dual_brain ? build_cerebellum_note(fsc == 0) : memory.render_plan_hint();
@@ -1020,20 +1071,12 @@ int main(int argc, char** argv) {
             bool start_prefetched_step = false;
             {
                 std::unique_lock<std::mutex> lk(state_mu);
-                state_cv.wait_for(lk, std::chrono::milliseconds(10), [&]() {
-                    return g_stop.load() ||
-                           (turn_in_flight && prefetch_requested && !prefetched_in_pipe) ||
-                           (!turn_in_flight && (prefetched_in_pipe || !pending_user_msgs.empty() || !ring.empty()));
-                });
+                if (turn_in_flight) do_prefetch = wait_for_frame_slot(lk);
+                if (!do_prefetch && !prefetched_in_pipe && pending_user_msgs.empty() && ring.empty())
+                    state_cv.wait_for(lk, std::chrono::milliseconds(10));
                 if (g_stop.load()) break;
-                if (turn_in_flight) {
-                    if (prefetch_requested && !prefetched_in_pipe && pending_user_msgs.empty()) {
-                        prefetch_requested = false;
-                        do_prefetch = true;
-                    } else {
-                        continue;
-                    }
-                } else if (prefetched_in_pipe) {
+                if (!pending_user_msgs.empty() && !is_dual_brain) prefetched_in_pipe = false;
+                if (!do_prefetch && prefetched_in_pipe) {
                     prefetched_in_pipe = false;
                     turn_in_flight = true;
                     user_turn_open = false;
@@ -1044,7 +1087,7 @@ int main(int argc, char** argv) {
                     current_tool_args.clear();
                     step_sent_at = SteadyClock::now();
                     start_prefetched_step = true;
-                } else if (!pending_user_msgs.empty()) {
+                } else if (!do_prefetch && !pending_user_msgs.empty()) {
                     user_msg = std::move(pending_user_msgs.front());
                     pending_user_msgs.pop();
                     memory.add_user_directive(user_msg);
@@ -1168,12 +1211,13 @@ int main(int argc, char** argv) {
                     plan_hint = is_dual_brain ? build_cerebellum_note(frames_since_compact == 0) : memory.render_plan_hint();
                 }
                 if (pack_and_send_pair(fa, fb, true, true, plan_hint)) {
-                    std::lock_guard<std::mutex> lk(state_mu);
-                    prefetched_in_pipe = true;
                     last_sent_grid = fb.grid;
                     last_sent_frame_id = fb.frame_id;
                     last_sent_time = now_tp;
                     has_last_sent = true;
+                } else if (!err.empty()) {
+                    std::cerr << "[ERROR] prefetch failed: " << err << "\n";
+                    break;
                 }
                 continue;
             }
@@ -1227,13 +1271,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (is_dual_brain) brain.stop();
+    g_stop.store(true);
     if (is_control_mode) input_ctrl.shutdown();
+    if (capture_thread.joinable()) capture_thread.join();
+    if (is_dual_brain) brain.stop();
     std::string eerr;
     ws.send_text("{\"type\":\"end\"}", eerr);
     ws.close();
-    if (capture_thread.joinable()) capture_thread.join();
     if (reader_thread.joinable()) reader_thread.join();
     std::cout << "[DONE] Completed " << completed_turns.load() << " turns. Log: " << (run_dir / "transcript.md").string() << "\n";
-    return 0;
+    return capture_failed.load() ? 1 : 0;
 }

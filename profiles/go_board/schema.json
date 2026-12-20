@@ -1,22 +1,23 @@
 {
   "kind": "json_schema",
+  "think": false,
   "schema": {
     "type": "object",
     "properties": {
-      "summary": { "type": "string" },
+      "summary": { "type": "string", "minLength": 1, "maxLength": 40 },
+      "view": { "type": "string", "enum": ["normal", "detail"] },
       "mouse": {
         "type": "object",
         "properties": {
-          "x": { "type": "number" },
-          "y": { "type": "number" },
-          "click": { "type": "string", "enum": ["", "left"] }
+          "x": { "type": "number", "minimum": 0, "maximum": 1 },
+          "y": { "type": "number", "minimum": 0, "maximum": 1 },
+          "click": { "const": "left" }
         },
         "required": ["x", "y", "click"],
         "additionalProperties": false
-      },
-      "view": { "type": "string", "enum": ["normal", "detail"] }
+      }
     },
-    "required": ["summary", "mouse", "view"],
+    "required": ["summary", "view"],
     "additionalProperties": false
   }
 }

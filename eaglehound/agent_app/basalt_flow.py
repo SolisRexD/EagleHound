@@ -211,6 +211,8 @@ class BasaltFlowSession:
         min_changed_ratio: float = 0.004,
         idle_heartbeat_s: float = 2.0,
         grammar: Mapping[str, Any] | None = None,
+        system_prompt: str = OBSERVER_INSTRUCTIONS,
+        reconnect: bool = True,
         websocket: Any | None = None,
     ):
         self.url = _session_url(url)
@@ -226,6 +228,7 @@ class BasaltFlowSession:
         self.min_changed_ratio = max(0.0, float(min_changed_ratio))
         self.idle_heartbeat_s = max(0.0, float(idle_heartbeat_s))
         self.grammar = _normalize_grammar(grammar)
+        self.reconnect = reconnect
         self._websocket = websocket
         self._reader_task: asyncio.Task[None] | None = None
         self._send_lock = asyncio.Lock()
@@ -249,7 +252,7 @@ class BasaltFlowSession:
         self._last_frame_rgb: bytes | None = None
         self._last_frame_sent_at = 0.0
         self._tool_call_count = 0
-        self._system_text = OBSERVER_INSTRUCTIONS
+        self._system_text = system_prompt
         self._tools_payload: list = []
 
     async def start(self, task: str, tools: Sequence[ToolDefinition]) -> None:
@@ -269,7 +272,7 @@ class BasaltFlowSession:
         self._started = True
         self._ready.clear()
         self._start_error = None
-        system = OBSERVER_INSTRUCTIONS
+        system = self._system_text
         if task.strip():
             system += f"\nCurrent task: {task.strip()}"
         self._system_text = system
@@ -303,6 +306,28 @@ class BasaltFlowSession:
     async def commit_observation(self) -> None:
         self._ensure_started()
         await self._flush_pending()
+
+    async def step_frames(self, frames: Sequence[Observation], *, context: str) -> int:
+        """Submit one decision with plain user context and one image or a temporal pair."""
+        self._ensure_started()
+        if not context.strip() or len(frames) not in (1, 2):
+            raise ValueError("A frame decision requires context and one or two images")
+        fmt, width, height, data = _observation_payload(frames[-1])
+        if not data:
+            raise ValueError("Missing decision image")
+        kind = "frame"
+        if len(frames) == 2:
+            first_fmt, first_width, first_height, first_data = _observation_payload(frames[0])
+            if not first_data or (first_fmt, first_width, first_height) != (fmt, width, height):
+                raise ValueError("Frame pair must have matching formats and dimensions")
+            kind = "frame_pair"
+            data = struct.pack("<I", len(first_data)) + first_data + data
+        async with self._state_lock:
+            if self._turn_in_flight or self._pending_obs is not None:
+                raise RuntimeError("A frame decision cannot be queued behind another turn")
+            await self._send({"type": "user", "text": context})
+            await self._send_frame_locked(kind, fmt, width, height, data)
+            return self._turn_id
 
     async def push_tool_result(self, result: ToolResult) -> None:
         await self.push_user_message(f"[tool {result.name}] {result.output}")
@@ -365,13 +390,20 @@ class BasaltFlowSession:
         self._current_turn_text = ""
         await self._send({"type": "interrupt"})
 
-    async def _start_step_locked(self) -> None:
+    async def _start_step_locked(self, frame: tuple[dict, bytes] | None = None) -> None:
         self._turn_id += 1
         self._active_turn_id = self._turn_id
         self._turn_in_flight = True
         self._current_turn_text = ""
         try:
-            await self._send({"type": "step", "max_new": self.max_new, "effort": self.step_effort})
+            async with self._send_lock:
+                if frame is not None:
+                    header, data = frame
+                    await self._websocket.send(json.dumps(header, ensure_ascii=False))
+                    await self._websocket.send(data)
+                await self._websocket.send(json.dumps({
+                    "type": "step", "max_new": self.max_new, "effort": self.step_effort
+                }))
         except Exception:
             self._turn_in_flight = False
             self._active_turn_id = None
@@ -407,37 +439,16 @@ class BasaltFlowSession:
         if fmt == "rgb":
             self._last_frame_rgb = data
         self._last_frame_sent_at = now
-        # Claim turn ownership BEFORE awaiting socket writes so concurrent observers cannot pipeline a second step.
-        self._turn_id += 1
-        self._active_turn_id = self._turn_id
-        self._turn_in_flight = True
-        self._current_turn_text = ""
-        try:
-            async with self._send_lock:
-                await self._websocket.send(
-                    json.dumps(
-                        {
-                            "type": "frame",
-                            "fmt": fmt,
-                            "w": width,
-                            "h": height,
-                            "text": FRAME_CLOSE_TEXT,
-                            "bytes": len(data),
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-                await self._websocket.send(data)
-                await self._websocket.send(
-                    json.dumps(
-                        {"type": "step", "max_new": self.max_new, "effort": self.step_effort},
-                        ensure_ascii=False,
-                    )
-                )
-        except Exception:
-            self._turn_in_flight = False
-            self._active_turn_id = None
-            raise
+        await self._send_frame_locked("frame", fmt, width, height, data)
+
+    async def _send_frame_locked(
+        self, kind: str, fmt: str, width: int, height: int, data: bytes
+    ) -> None:
+        header = {
+            "type": kind, "fmt": fmt, "w": width, "h": height,
+            "text": FRAME_CLOSE_TEXT, "bytes": len(data),
+        }
+        await self._start_step_locked((header, data))
         self._frame_count += 1
 
     async def _send(self, payload: Mapping[str, Any]) -> None:
@@ -454,6 +465,8 @@ class BasaltFlowSession:
             if not self._closed and not self._ready.is_set():
                 self._start_error = self._start_error or "connection closed before ready"
                 self._ready.set()
+            elif not self._closed:
+                await self._events.put(SessionError("basalt flow connection closed", self._active_turn_id))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - any reader failure must surface and reconnect, never die silently
@@ -468,7 +481,8 @@ class BasaltFlowSession:
             self._turn_in_flight = False
             self._active_turn_id = None
             self._current_turn_text = ""
-            await self._reconnect()
+            if self.reconnect:
+                await self._reconnect()
 
     async def _reconnect(self) -> None:
         """Re-open the session after a drop: the engine side already tore it down, so start fresh."""
@@ -511,13 +525,9 @@ class BasaltFlowSession:
                 continue
 
     async def _handle_message(self, raw: str | bytes) -> None:
-        try:
-            payload = json.loads(raw)
-        except (TypeError, json.JSONDecodeError) as exc:
-            await self._events.put(SessionError(f"Malformed basalt flow event: {exc}"))
-            return
-        if not isinstance(payload, Mapping):
-            return
+        payload = json.loads(raw)
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("type"), str):
+            raise TypeError("Malformed basalt flow event")
         event_type = str(payload.get("type", ""))
         if event_type == "ready":
             self._ready.set()
@@ -527,7 +537,11 @@ class BasaltFlowSession:
         if event_type in {"text_delta", "reasoning_delta"}:
             if self._aborted_finishes > 0 or self._active_turn_id is None:
                 return
-            text = str(payload.get("text", ""))
+            if event_type == "reasoning_delta" and self.step_effort == "off":
+                return
+            text = payload.get("text")
+            if not isinstance(text, str):
+                raise ValueError("Malformed basalt flow delta")
             if not text:
                 return
             if event_type == "text_delta":
@@ -568,12 +582,11 @@ class BasaltFlowSession:
                 self._turn_in_flight = False
                 self._active_turn_id = None
                 self._memory.record_turn(raw_turn)
-                metrics = payload.get("metrics")
-                reason = "completed"
-                prompt_tokens = 0
-                if isinstance(metrics, Mapping):
-                    reason = str(metrics.get("finish") or "completed")
-                    prompt_tokens = int(metrics.get("prompt_tokens") or 0)
+                metrics = payload.get("metrics", {})
+                if not isinstance(metrics, Mapping):
+                    raise TypeError("Malformed basalt flow metrics")
+                reason = str(metrics.get("finish") or "completed")
+                prompt_tokens = int(metrics.get("prompt_tokens") or 0)
                 if (self.compact_every and self._frame_count >= self.compact_every) or (
                     self.token_watermark and prompt_tokens >= self.token_watermark
                 ):
@@ -592,6 +605,9 @@ class BasaltFlowSession:
                     self._start_error = message
                     self._ready.set()
                 await self._events.put(SessionError(message, turn_id))
+            return
+        if event_type != "tool_start":
+            raise ValueError("Unexpected basalt flow event")
 
     def _ensure_started(self) -> None:
         if not self._started or self._closed or self._websocket is None:

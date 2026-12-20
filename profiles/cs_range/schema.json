@@ -1,16 +1,28 @@
 {
   "kind": "json_schema",
+  "think": false,
   "schema": {
-    "type": "object",
-    "properties": {
-      "rx": { "type": "number" },
-      "ry": { "type": "number" },
-      "yaw": { "type": "number" },
-      "mb": { "type": "string", "enum": ["N", "L", "R"] },
-      "click": { "type": "string", "enum": ["", "left", "right"] },
-      "tap": { "type": "array", "items": { "type": "string", "enum": ["r", "1", "2", "3"] } }
-    },
-    "required": ["rx", "ry", "yaw", "mb", "click", "tap"],
-    "additionalProperties": false
+    "oneOf": [
+      { "const": { "mb": "N" } },
+      {
+        "type": "object",
+        "properties": {
+          "rx": { "type": "number", "minimum": -0.5, "maximum": 0.5 },
+          "ry": { "type": "number", "minimum": -0.5, "maximum": 0.5 }
+        },
+        "required": ["rx", "ry"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "yaw": { "type": "number", "minimum": -1, "maximum": 1 }
+        },
+        "required": ["yaw"],
+        "additionalProperties": false
+      },
+      { "const": { "click": "left" } },
+      { "const": { "tap": ["r"] } }
+    ]
   }
 }

@@ -7,7 +7,7 @@ import json
 import math
 import os
 import subprocess
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 from importlib.metadata import version
 from pathlib import Path
 
@@ -52,15 +52,26 @@ def revision():
 
 
 async def live_session(args, env, experiment, model, settings, view, options):
-    # Reuse HTTP connections for the episode. Keys belong to individual endpoints.
-    async with httpx.AsyncClient() as client:
-        key = os.getenv("EAGLEHOUND_API_KEY", "")
-        if model is None:
+    watch_model = None
+    watch_prompt = (
+        (ROOT / "prompts/watch.md").read_text(encoding="utf8") if args.watch_after else ""
+    )
+    async with AsyncExitStack() as stack:
+        if args.basalt_url:
+            from .basalt_navigation import BasaltNavigation
+
+            options["metadata"]["mode"] = "basalt"
+            model = BasaltNavigation(
+                args.basalt_url,
+                os.getenv("EAGLEHOUND_BASALT_API_KEY", ""),
+                prompt=options["prompt"],
+                watch_prompt=watch_prompt,
+            )
+            stack.push_async_callback(model.aclose)
+        elif model is None:
+            client = await stack.enter_async_context(httpx.AsyncClient())
+            key = os.getenv("EAGLEHOUND_API_KEY", "")
             model = ResponsesModel(args.base_url, args.model, key, client=client)
-        watch_model = None
-        watch_prompt = ""
-        if args.watch_after:
-            watch_prompt = (ROOT / "prompts/watch.md").read_text(encoding="utf8")
             if args.watch_model:
                 watch_model = ResponsesModel(
                     args.watch_base_url or args.base_url,
@@ -86,11 +97,16 @@ def main() -> int:
     sources.add_argument("--demo", action="store_true", help="Run an offline scripted smoke test")
     sources.add_argument("--manual", action="store_true", help="Keyboard control in first person")
     sources.add_argument("--desktop", action="store_true", help="Open the Agent Workbench GUI")
+    sources.add_argument(
+        "--basalt-url", help="Live navigation via one Basalt WebSocket (default 2 latest images)"
+    )
     parser.add_argument("--live", action="store_true", help="Run a continuous camera clock")
     parser.add_argument("--view", action="store_true", help="Show first-person RGB in a window")
     parser.add_argument("--fps", type=int, help="Camera ticks per simulated second (default 24)")
     parser.add_argument("--speed", type=float, help="Simulation time multiplier (default 1)")
-    parser.add_argument("--images", type=int, help="Max images per decision (1 to 16, default 7)")
+    parser.add_argument(
+        "--images", type=int, help="Max images per decision (1-16, default 7; Basalt 1-2, default 2)"
+    )
     parser.add_argument(
         "--max-age", type=float, help="Discard older decisions (seconds, default 30)"
     )
@@ -139,6 +155,23 @@ def main() -> int:
             endpoint=args.stream_endpoint,
         )
     args.journal = args.journal or args.spatial
+    if args.basalt_url is not None:
+        from .basalt_navigation import validate_url
+
+        try:
+            validate_url(args.basalt_url)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.journal or args.watch_model or args.watch_base_url or args.stream:
+            parser.error(
+                "--basalt-url uses one JSON session without --journal, --spatial, "
+                "--watch-model, --watch-base-url or --stream"
+            )
+        args.live = True
+        if args.images is None:
+            args.images = 2
+        if args.images not in (1, 2):
+            parser.error("--basalt-url requires --images 1 or 2")
     if args.manual:
         args.live = args.view = True
     if args.max_turns is None:
@@ -161,7 +194,9 @@ def main() -> int:
     if args.watch_base_url is not None and (not args.watch_base_url or not args.watch_model):
         parser.error("--watch-base-url requires a nonempty URL and --watch-model")
     try:
-        settings = LiveSettings(**{k: v for k, v in params.items() if v is not None})
+        settings = LiveSettings(
+            incremental=bool(args.basalt_url), **{k: v for k, v in params.items() if v is not None}
+        )
     except ValueError as exc:
         parser.error(str(exc))
     if args.max_turns <= 0 or not math.isfinite(args.seconds) or args.seconds <= 0:
@@ -176,7 +211,7 @@ def main() -> int:
     model = None
     if args.demo:
         model = Demo(ROOT / "sim/mujoco/demo.json")
-    elif not args.manual:
+    elif not args.manual and not args.basalt_url:
         if not args.model or not args.base_url:
             parser.error("Set EAGLEHOUND_MODEL and EAGLEHOUND_BASE_URL or pass --demo")
         if not args.live:

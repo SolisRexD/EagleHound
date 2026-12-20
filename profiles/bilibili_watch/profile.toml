@@ -1,10 +1,10 @@
 # Control & Watch Profile: Bilibili Live Video Watching, Commentary & Timeline Scrubbing
 name = "bilibili_watch"
 mode = "control"
-description = "Real-time Bilibili video watching with live commentary, keyboard playback control, smooth progress-bar dragging, and instant user interruption"
+description = "Visual commentary with explicit, one-shot player shortcuts, timeline seeks or page scrolling"
 manual_file = "manual.md"
 schema_file = "schema.json"
-focus_guard = ""
+focus_guard = "bilibili"
 default_lease_ms = 400
 
 [capture]

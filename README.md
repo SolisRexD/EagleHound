@@ -103,6 +103,20 @@ uv run --frozen --extra mujoco python -m eaglehound --manual --no-odometry
 
 键盘模式下 W/S 前后、A/D 左右平移、Q/E 左右转，按住可连续运动；F 声明找到、X 声明失败。窗口中空格只暂停本段动作，Esc 结束本局。键盘默认最多 1000 段，仍受总时间限制。只需离线回放时可以不加 `--view`。
 
+### Basalt 持久会话导航
+
+本地已有 Basalt 流式网关或 SSH 隧道时，在项目根目录运行默认的 MuJoCo 桌下红箱任务。需要认证时，单独设置 `EAGLEHOUND_BASALT_API_KEY`，不会读取 HTTP 模型的密钥。
+
+```powershell
+uv run --frozen --extra realtime --extra mujoco python -m eaglehound --basalt-url ws://127.0.0.1:18093 --watch-after 0.16 --view
+```
+
+`--basalt-url` 自动启用 `--live`，根地址自动补齐 `/v1/stream/session`。去掉 `--view` 可无窗口运行。默认传最新两帧 RGB，只有一帧时传单帧，也可指定 `--images 1`。每次主决策只附带最近一轮公开反馈。标注、俯视图与距离和可见度测量留在本地判分。
+
+同一连接在静止时接受 `trajectory` 或 `finish`，运动中只接受 `pause` 或 `continue`。去掉 `--watch-after` 即关闭途中观察。可加 `--no-odometry`、`--max-age` 或 `--task-file`，不能与独立观察模型、`--stream`、`--journal` 或 `--spatial` 混用。
+
+### Responses 连续相机
+
 配置好主模型后运行（不用额外的视频接口）：
 
 ```sh

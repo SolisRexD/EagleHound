@@ -2,7 +2,7 @@
 
 ## 0. 复现 Basalt 推理引擎（首次部署或换机）
 
-若目标机器尚未构建改造版 Basalt，可从上游基线 `68de86b` 应用本仓库导出的 8 个补丁：
+若目标机器尚未构建改造版 Basalt，可从上游基线 `68de86b` 应用本仓库导出的 8 个补丁。**这只复现到 `f58aa05`**；双流实验使用 `E:\basalt` 的 `basalt2flow` 工作树，未包含在旧补丁中，详见[双流报告](benchmarks/dualstream.md)。
 
 ```bash
 git clone https://github.com/jesdga95/basalt.git
@@ -21,11 +21,12 @@ build-qwen4/bin/basalt doctor
 
 ## 1. 服务器端（RTX 5090）启动流式推理服务
 
-先确认空闲 GPU，将 `--gpu` 替换为空闲卡号：
+先用命令行核对显存、UUID 和进程，每次重新选定一张空卡；示例中的 5 不是固定分配。使用 `CUDA_VISIBLE_DEVICES` 按 UUID 选卡时，进程内用 `--gpu 0`。启动前确认所在源码目录与二进制确实是要测的版本。
 
 ```bash
 ssh -p 22009 root@10.13.0.9
-nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv
+nvidia-smi --query-gpu=index,uuid,memory.used,memory.total,utilization.gpu --format=csv
+/usr/bin/nvidia-smi -i 5 --query-compute-apps=pid,process_name,used_memory --format=csv
 cd /root/basalt
 bin/basalt serve /root/models/Qwen4-35B-A3B-Basalt/Qwen4-35B-A3B-NVFP4.basalt \
   --gpu 5 --kv int8 --ple-io ram --max-context 32768 \
@@ -73,27 +74,32 @@ cd E:\EagleHound
 
 ## 5. 启动各实时任务场景（单本地 Qwen4-35B）
 
-> 默认运行在**影子模式**（只打印动作不注入 OS 键鼠）；确认动作合理后添加 `--live-input` 接管键鼠。运行中随时按 **`F12`** 紧急急停并松开全部按键，终端输入中文回车可随时实时插话打断。
+> 以下命令使用**影子模式**。屏幕模式只有在明确授权、确认目标窗口与动作范围并设置 `--focus-guard` 后才可使用 `--live-input`。**`F12`** 紧急急停，终端输入文字回车插话。浮点坐标上下界不能仅依赖模型 Grammar。
 
 ```powershell
 cd E:\EagleHound
 
 # 1) Bilibili 实时观影 + 播控 + 平滑拖进度条
-.\native\build\eaglehound_flow.exe --profile .\profiles\bilibili_watch --monitor 0 --live-input
+.\native\build\eaglehound_flow.exe --profile .\profiles\bilibili_watch --monitor 0
 
 # 2) Minecraft 3D 第一人称开放词汇导航（OVON 桌面预演）
-.\native\build\eaglehound_flow.exe --profile .\profiles\minecraft_nav --monitor 0 --live-input --focus-guard "Minecraft"
+.\native\build\eaglehound_flow.exe --profile .\profiles\minecraft_nav --monitor 0
 
 # 3) CS2 离线靶场（必须 Steam 启动项加 -insecure，严禁连接 VAC 在线服务器！）
-.\native\build\eaglehound_flow.exe --profile .\profiles\cs_range --monitor 0 --live-input --focus-guard "Counter-Strike"
+.\native\build\eaglehound_flow.exe --profile .\profiles\cs_range --monitor 0
 
 # 4) 围棋 1280p 读盘与落子
-.\native\build\eaglehound_flow.exe --profile .\profiles\go_board --monitor 0 --live-input
+.\native\build\eaglehound_flow.exe --profile .\profiles\go_board --monitor 0
 
 # 5) 通用桌面控制 / 纯画面观察
-.\native\build\eaglehound_flow.exe --profile .\profiles\desktop_control --monitor 0 --live-input
+.\native\build\eaglehound_flow.exe --profile .\profiles\desktop_control --monitor 0
 .\native\build\eaglehound_flow.exe --profile .\profiles\hollow_knight --monitor 0
+
+# 6) Windows 10 2004+ 单窗口客户区，标题子串必须唯一
+.\native\build\eaglehound_flow.exe --profile .\profiles\minecraft_nav --window "Minecraft"
 ```
+
+`--window` 或 `[capture].window_title` 使用 Windows Graphics Capture，强制影子模式，不与校准、合成帧或真实输入混用。最小化、窗口丢失、尺寸变化或匹配不唯一时停止，不回退到全屏。双帧模式下 `prefetch = true` 自动启用单步预取；`--no-prefetch` 可关闭。首轮、长解码和规划轮保留原事件触发策略。
 
 ---
 
@@ -107,4 +113,12 @@ uv run python -m eaglehound.agent_app
 
 # 无 GUI 合成帧压测（验证 C++20 客户端与 5090 端到端帧率）
 .\native\build\eaglehound_flow.exe --profile .\profiles\minecraft_nav --synthetic 12
+
+# MuJoCo 仿真：同一 Basalt 会话处理决策和途中观察，不控制真实设备
+uv run --frozen --extra realtime --extra mujoco python -m eaglehound --basalt-url ws://127.0.0.1:18093 --watch-after 0.16 --max-turns 24 --view
+
+# 离线分析日志，排除每局前三轮
+uv run --no-sync python .agent-workbench/tools/native_metrics.py --warmup 3 --group-by run,vis_tokens,action
 ```
+
+仿真以 `result.json` 的 `success` 和私有评估为准，模型输出 `found` 不代表已达标。原生日志口径见[指标说明](benchmarks/native_metrics.md)。

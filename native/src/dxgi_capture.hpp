@@ -15,8 +15,6 @@ enum class ViewTier : int {
     Detail = 2,
 };
 
-// Hardware-accelerated DXGI Desktop Duplication + 3-tier D3D11 GPU bilinear downscale capturer
-// (0ms switching between Fast / Normal / Detail tiers), with automatic DPI-aware GDI fallback.
 class ScreenCapturer {
 public:
     ScreenCapturer();

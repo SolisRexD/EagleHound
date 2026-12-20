@@ -1,27 +1,72 @@
 {
   "kind": "json_schema",
+  "think": false,
   "schema": {
-    "type": "object",
-    "properties": {
-      "summary": { "type": "string" },
-      "tap": { "type": "array", "items": { "type": "string" } },
-      "mouse": {
+    "$defs": {
+      "summary": { "type": "string", "minLength": 1, "maxLength": 32 },
+      "view": { "type": "string", "enum": ["fast", "normal", "detail", "detail_once"] },
+      "position": { "type": "number", "minimum": 0, "maximum": 1 }
+    },
+    "oneOf": [
+      {
         "type": "object",
         "properties": {
-          "x": { "type": "number" },
-          "y": { "type": "number" },
-          "click": { "type": "string", "enum": ["", "left", "right", "double_left"] },
-          "drag_button": { "type": "string", "enum": ["", "left"] },
-          "drag_x": { "type": "number" },
-          "drag_y": { "type": "number" },
-          "scroll_y": { "type": "integer" }
+          "summary": { "$ref": "#/$defs/summary" },
+          "view": { "$ref": "#/$defs/view" },
+          "tap": {
+            "type": "array",
+            "maxItems": 1,
+            "items": { "type": "string", "enum": ["space", "left", "right", "up", "down", "f", "d", "m"] }
+          }
         },
-        "required": ["x", "y", "click", "drag_button", "drag_x", "drag_y", "scroll_y"],
+        "required": ["summary", "view", "tap"],
         "additionalProperties": false
       },
-      "view": { "type": "string", "enum": ["fast", "normal", "detail", "detail_once"] }
-    },
-    "required": ["summary", "tap", "mouse", "view"],
-    "additionalProperties": false
+      {
+        "type": "object",
+        "properties": {
+          "summary": { "$ref": "#/$defs/summary" },
+          "view": { "$ref": "#/$defs/view" },
+          "mouse": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "x": { "$ref": "#/$defs/position" },
+                  "y": { "$ref": "#/$defs/position" },
+                  "click": { "const": "left" }
+                },
+                "required": ["x", "y", "click"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "x": { "$ref": "#/$defs/position" },
+                  "y": { "$ref": "#/$defs/position" },
+                  "drag_x": { "$ref": "#/$defs/position" },
+                  "drag_y": { "$ref": "#/$defs/position" },
+                  "drag_button": { "const": "left" }
+                },
+                "required": ["x", "y", "drag_x", "drag_y", "drag_button"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "x": { "$ref": "#/$defs/position" },
+                  "y": { "$ref": "#/$defs/position" },
+                  "scroll_y": { "type": "integer", "enum": [-4, -3, -2, -1, 1, 2, 3, 4] }
+                },
+                "required": ["x", "y", "scroll_y"],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": ["summary", "view", "mouse"],
+        "additionalProperties": false
+      }
+    ]
   }
 }

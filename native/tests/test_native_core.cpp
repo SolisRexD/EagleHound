@@ -1,9 +1,14 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "async_brain.hpp"
 #include "input_controller.hpp"
 #include "json_util.hpp"
 #include "memory.hpp"
 #include "profile.hpp"
 #include "ring_buffer.hpp"
+#include "window_target.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -11,6 +16,62 @@
 #include <thread>
 
 int main() {
+    {
+        using namespace std::chrono_literals;
+        eh::PrefetchClock clock;
+        const auto now = eh::PrefetchClock::Time{};
+        clock.frame_ready(now);
+        assert(!clock.take(now + 1s));
+        clock.finish(44, 14);
+        clock.frame_ready(now);
+        assert(!clock.take(now + 21ms));
+        assert(clock.take(now + 22ms));
+        assert(!clock.take(now + 24ms));
+        clock.finish(45, 120);
+        clock.frame_ready(now);
+        assert(!clock.take(now + 1s));
+        clock.finish(650, 14);
+        clock.frame_ready(now);
+        assert(clock.take(now + 40ms));
+        clock.frame_ready(now);
+        clock.finish();
+        assert(!clock.take(now + 1s));
+    }
+    {
+        using namespace eh::window;
+        assert(!valid_title("") && !valid_title("  \t") && !valid_title("--live-input"));
+        assert(valid_title("空洞骑士"));
+        assert(!mode_error("", true, 0, 0));
+        assert(!mode_error("空洞骑士", false, 0, 0));
+        assert(mode_error("空洞骑士", true, 0, 0));
+        assert(mode_error("空洞骑士", false, -100, 0));
+        assert(mode_error("空洞骑士", false, 0, 1));
+
+        Selection target{L"空洞 knight"};
+        target.consider(HWND_BOTTOM, L"Other app");
+        assert(!target.handle && !target.ambiguous);
+        target.consider(HWND_BOTTOM, L"测试 - 空洞 KNIGHT 2");
+        assert(target.handle == HWND_BOTTOM && !target.ambiguous);
+        target.consider(HWND_TOPMOST, L"空洞 Knight");
+        assert(!target.handle && target.ambiguous);
+        assert(!Selection{L""}.matches(L"anything"));
+
+        const RECT frame{-550, -100, 250, 500};
+        const RECT client{-545, -65, 245, 495};
+        const auto crop = client_crop(frame, client, 800, 600);
+        const Crop expected{5, 35, 790, 560};
+        assert(crop == expected);
+        assert(client_crop({50, 100, 850, 700}, {55, 135, 845, 695}, 800, 600) == crop);
+        assert(client_crop(frame, {-545, -60, 245, 495}, 800, 600) != crop);
+        assert(!client_crop(frame, client, 799, 600));
+        assert(!client_crop(frame, client, 800, 601));
+        assert(!client_crop(frame, {-551, -65, 245, 495}, 800, 600));
+        assert(!client_crop(frame, {-545, -65, 245, 501}, 800, 600));
+        assert(!client_crop(frame, {10, 10, 10, 30}, 800, 600));
+        const Crop borderless{0, 0, 800, 600};
+        assert(client_crop(frame, frame, 800, 600) == borderless);
+    }
+
     // 1. JSON helpers (UTF-8 + escapes + nested object)
     {
         const std::string s = R"({"type":"turn_finished","metrics":{"finish":"stop","pp_ms":52.5,"gen":80},"text":"小骑士\"挥砍\""})";
@@ -78,6 +139,12 @@ int main() {
         eh::CapturedFrame fa, fb;
         assert(ring.pick_pair(0.05, 0.14, fa, fb));
         assert(fb.frame_id == 5 && fa.frame_id == 3);
+        auto detail = make_frame(6, 0.20, 20, 0);
+        detail.width = 128;
+        detail.bgra.resize(128 * 36 * 4, 20);
+        ring.push(std::move(detail));
+        assert(ring.pick_pair(0.05, 0.14, fa, fb));
+        assert(fa.frame_id == 6 && fb.frame_id == 6 && fa.width == fb.width);
     }
 
     // 4. RollingMemory preserves user directives, sticky control goal, & milestones across idle frames

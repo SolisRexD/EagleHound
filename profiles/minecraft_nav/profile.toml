@@ -1,7 +1,7 @@
-# Control Profile: Minecraft 3D First-Person Navigation & Interaction (1:1 OVON Rehearsal)
+# Minecraft first-person navigation and explicit block interactions
 name = "minecraft_nav"
 mode = "control"
-description = "Single-model local Qwen4-35B 3D first-person open-vocabulary navigation, smooth look scanning, calibrated aiming, and continuous hold mining/interacting"
+description = "Goal-directed navigation with remappable movement keys, relative look, stationary scanning and explicit block interaction"
 manual_file = "manual.md"
 schema_file = "schema.json"
 focus_guard = "Minecraft"
@@ -37,8 +37,7 @@ penalty_present = 0.05
 penalty_last_n = 256
 
 [mouse]
-# Calibrate in-game via: eaglehound_flow.exe --calibrate-mouse 600
-# If dx=600 moves crosshair across fraction f of screen width, set counts_per_screen_x = 600 / f
+# Starting values only. Measure landmark displacement relative to the fixed crosshair.
 counts_per_screen_x = 1200
 counts_per_screen_y = 675
 yaw_counts_per_sec = 750
