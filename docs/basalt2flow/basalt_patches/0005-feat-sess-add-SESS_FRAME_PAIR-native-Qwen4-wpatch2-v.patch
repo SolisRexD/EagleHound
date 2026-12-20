@@ -1,7 +1,7 @@
 From 3450f62f055e0c0e0687e5b030ee944930d90350 Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Sat, 19 Dec 2026 21:12:12 +0800
-Subject: [PATCH 5/8] feat(sess): add SESS_FRAME_PAIR (native Qwen4 wpatch2 +
+Subject: [PATCH 05/10] feat(sess): add SESS_FRAME_PAIR (native Qwen4 wpatch2 +
  video_pad), user turn framing, and step sampling
 
 ---

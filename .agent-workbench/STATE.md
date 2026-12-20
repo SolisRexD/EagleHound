@@ -1,9 +1,10 @@
 # EagleHound 工程状态（2026-12-20）
 
-## 当前工作树：Phase 4 双流联调
+## 当前基线：双流与路线 A 收口
 
-- EagleHound `3a14014`、Basalt `f58aa05` 均在 `basalt2flow`，新增改动尚未提交。详见 `docs/basalt2flow/benchmarks/dualstream.md`。8 份旧补丁不含本次改动。
-- lab-09 按用户最新要求不使用浏览器工具。每次按命令行低显存、UUID 和进程核对后使用单卡，不假定某张卡永久空闲。隔离构建目录 `/root/basalt2flow/dualstream`，原 `/root/basalt` 未覆盖。测试服务、临时隧道和共享内存权重已释放。
+- EagleHound `5200f47`（录制器和 FlowEpisode v1）、`a389edd`（路线 A）；Basalt `ae9e56a`，均在 `basalt2flow`。补丁栈 `68de86b..ae9e56a` 共 10 份。独立 FlowDataKit `1c62e9d` 包含清洗、事后重标和 33 项测试。
+- 详见 `docs/basalt2flow/benchmarks/{dualstream,route_a_fusion}.md`。单卡 A2 高清生产者接近 24 Hz，但 pp 从 55.9 升至 97.0 ms；不能将编码吞吐视为决策频率或时序理解质量。
+- lab-09 不使用浏览器；每次核对低显存、UUID 和进程，不假定固定卡空闲。新一轮 B/D 共用单卡，C 独占双卡实验窗口，不交叉。既有隔离构建目录 `/root/basalt2flow/dualstream`，原 `/root/basalt` 未覆盖。上一轮服务、临时隧道和内存映像已释放。
 - 当前短动作按上轮 prefill 中点调度；吞吐提升不等于画面更新鲜。MuJoCo 真模型已能识别目标，但距离误判，私有判分未通过。后续关注实际画面年龄和距离校准，勿把脚本回放当真模型成绩。
 
 ## 历史记录（从 2026-12-18 起）

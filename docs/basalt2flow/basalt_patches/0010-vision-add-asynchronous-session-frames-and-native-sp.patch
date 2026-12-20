@@ -1,0 +1,1026 @@
+From ae9e56acf51d0f476b34b8db4c1cafa3d807b737 Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sun, 20 Dec 2026 17:42:08 +0800
+Subject: [PATCH 10/10] vision: add asynchronous session frames and native
+ spatial-temporal fusion
+
+---
+ serve/stream.py                       |  46 +++++-
+ src/models/qwen4exp/serve/vision.cpp  |  21 ++-
+ src/program/serve/session_request.cpp | 204 ++++++++++++++++++++++++--
+ src/vision/encoder_cuda.cu            |  19 ++-
+ src/vision/flow_capture.hpp           |  16 ++
+ src/vision/flow_device.hpp            |  89 +++++++++++
+ src/vision/flow_selection.hpp         | 121 +++++++++++++++
+ tests/program/flow_selection_test.cpp |  48 ++++++
+ tests/program/flow_session_test.py    | 143 ++++++++++++++++++
+ tests/program/test_route_a_gateway.py |  43 ++++++
+ 10 files changed, 728 insertions(+), 22 deletions(-)
+ create mode 100644 src/vision/flow_capture.hpp
+ create mode 100644 src/vision/flow_device.hpp
+ create mode 100644 src/vision/flow_selection.hpp
+ create mode 100644 tests/program/flow_selection_test.cpp
+ create mode 100644 tests/program/flow_session_test.py
+ create mode 100644 tests/program/test_route_a_gateway.py
+
+diff --git a/serve/stream.py b/serve/stream.py
+index 0b88c84..3079395 100644
+--- a/serve/stream.py
++++ b/serve/stream.py
+@@ -89,8 +89,11 @@ class StreamSession:
+                     meta = eager_pair
+                     eager_pair = None
+                     try:
+-                        self._send_frame_pair_payload(meta, payload)
+-                        self.cmds.put(("frame_pair_wait", meta))
++                        if meta["type"] == "vision_offer":
++                            self._offer(meta, payload)
++                        else:
++                            self._send_frame_pair_payload(meta, payload)
++                            self.cmds.put(("frame_pair_wait", meta))
+                     except (SessError, OSError, ValueError) as e:
+                         self.emit({"type": "error", "message": str(e)})
+                         break
+@@ -112,7 +115,7 @@ class StreamSession:
+                     except (OSError, SessError, ValueError):
+                         pass
+                 continue
+-            if kind == "frame_pair" and msg.get("prefetch") and self.sess is not None and self.session_ready:
++            if (kind == "vision_offer" or (kind == "frame_pair" and msg.get("prefetch"))) and self.session_ready:
+                 eager_pair = msg
+                 continue
+             self.cmds.put((kind, msg))
+@@ -175,6 +178,8 @@ class StreamSession:
+                     pending = (kind, arg)
+                 elif kind == "frame_pair_wait":
+                     self._frame_pair_wait(arg)
++                elif kind == "vision_latch":
++                    self._latch(arg)
+                 elif kind == "binary":
+                     if pending is not None:
+                         pkind, parg = pending
+@@ -250,6 +255,12 @@ class StreamSession:
+         img_a = payload[4 : 4 + len_a]
+         img_b = payload[4 + len_a :]
+         fmt = 0 if meta.get("fmt", "rgb") == "rgb" else 1
++        if meta.get("fusion") == "a1":
++            if meta.get("fmt") != "jpeg":
++                raise SessError("A1 requires two JPEG views")
++            fmt = 41
++        elif meta.get("fusion") not in (None, "off"):
++            raise SessError("unknown frame_pair fusion mode")
+         pre_text = meta.get("pre_text")
+         if pre_text is None:
+             t_sec = meta.get("t_sec")
+@@ -274,6 +285,35 @@ class StreamSession:
+         self._send_frame_pair_payload(meta, payload)
+         self._frame_pair_wait(meta)
+ 
++    def _offer(self, meta: dict, payload: bytes) -> None:
++        if (meta.get("fmt"), meta.get("w"), meta.get("h")) != ("jpeg", 1024, 576) or not payload:
++            raise SessError("vision_offer requires a 1024x576 JPEG")
++        self._write_vision(f"SESS_FRAME {len(payload)} 42 1024 576 0", payload)
++
++    def _write_vision(self, header: str, payload: bytes) -> None:
++        engine = self.svc.engine
++        with engine.wlock:
++            stdin = engine.proc.stdin
++            stdin.flush()
++            stdin.buffer.write(header.encode("ascii") + b"\n" + payload)
++            stdin.buffer.flush()
++
++    def _latch(self, meta: dict) -> None:
++        if not self.user_open:
++            from serve.models.qwen4_encoding import IM_START
++            self.sess.user(f"\n{IM_START}user\n", plain=False, keep_stop=True)
++        mode = 44 if meta.get("exact") else 43
++        self._write_vision(f"SESS_FRAME 0 {mode} 1 1 1", b"\n")
++        fields = self.sess.step_line()
++        if len(fields) != 11 or fields[:2] != ["SESS_FRAME_OK", "0"]:
++            raise SessError("unexpected A2 reply: " + " ".join(fields))
++        self.user_open = True
++        self.assistant_open = False
++        self.emit({"type": "frame_ok", "fusion": "a2", "pos": int(fields[2]), "vis_tokens": int(fields[3]),
++                   "encode_ms": float(fields[4]), "source_seq": int(fields[5]), "completed": int(fields[6]),
++                   "history_rows": int(fields[7]), "age_ms": float(fields[8]), "wait_ms": float(fields[9]),
++                   "d2h_ms": float(fields[10])})
++
+     def _step(self, msg: dict) -> None:
+         from serve.models.qwen4_encoding import IM_END, IM_START, THINK_C, THINK_O, Qwen4ChatEncoder
+         effort = msg.get("effort", self.effort)
+diff --git a/src/models/qwen4exp/serve/vision.cpp b/src/models/qwen4exp/serve/vision.cpp
+index d593394..d1a0631 100644
+--- a/src/models/qwen4exp/serve/vision.cpp
++++ b/src/models/qwen4exp/serve/vision.cpp
+@@ -16,6 +16,7 @@
+ #include "basalt/vision/video.hpp"
+ #include "image_refusal.hpp"
+ #include "session.hpp"
++#include "../../../vision/flow_selection.hpp"
+ 
+ #include <cstring>
+ 
+@@ -24,6 +25,11 @@ namespace basalt::models::qwen4exp::serve {
+ using basalt::model::Result;
+ using basalt::model::Status;
+ 
++static int position_shift(const auto& image) {
++    if (image.nx < 0) return image.ny - image.n;
++    return image.grid() ? std::max(image.nx, image.ny) - image.n : 0;
++}
++
+ // ---- the table's rows
+ 
+ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
+@@ -33,7 +39,7 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
+     if (!rows || imgs.empty()) {   // the identity rows, shifted past the pictures; the range it leaves is the next read's
+         int64_t shift = 0;
+         for (const VisImg& im : imgs)
+-            if (im.grid()) shift += std::max(im.nx, im.ny) - im.n;
++            shift += position_shift(im);
+         sv.imgs = std::move(imgs);
+         sv.range = 0;
+         sv.off = (int32_t) shift;
+@@ -96,7 +102,7 @@ bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string&
+     size_t idx = 0;
+     while (idx < sv.imgs.size() && (int64_t) sv.imgs[idx].start + sv.imgs[idx].n <= from) {
+         const VisImg& im = sv.imgs[idx++];
+-        if (im.grid()) delta += std::max(im.nx, im.ny) - im.n;
++        delta += position_shift(im);
+     }
+     int64_t c = from;
+     const auto text_to = [&](int64_t end) {
+@@ -109,14 +115,23 @@ bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string&
+         if (c >= target) break;
+         const int64_t p = im.start + delta;
+         const bool grid = im.grid();
++        const auto* layout = im.nx < 0 ? basalt::vision::flow::lookup(im.nx, im.n) : nullptr;
++        if (im.nx < 0 && (!layout || layout->span() != im.ny)) {
++            e = "missing sparse frame positions for this session";
++            return false;
++        }
+         const int64_t j0 = std::max<int64_t>(0, c - im.start);
+         const int64_t j_end = std::min<int64_t>(im.n, target - im.start);
+         for (int64_t j = j0; j < j_end; ++j, ++c) {
++            if (layout) {
++                layout->write(t + c * 3, p, (size_t) j);
++                continue;
++            }
+             t[c * 3] = (int32_t) (grid ? p : p + j);
+             t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
+             t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
+         }
+-        if (c >= (int64_t) im.start + im.n && grid) delta += std::max(im.nx, im.ny) - im.n;
++        if (c >= (int64_t) im.start + im.n) delta += position_shift(im);
+     }
+     text_to(target);
+ 
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index 881bcc1..1fffc74 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -2,9 +2,11 @@
+ // the commit, and the request flow's hooks.
+ #include "session_runtime.hpp"
+ #include "basalt/program/grammar/schema.hpp"
++#include "../../vision/flow_device.hpp"
+ #include <algorithm>
+ #include <cstring>
+ #include <sstream>
++#include <utility>
+ 
+ namespace basalt::program::serve {
+ 
+@@ -313,6 +315,80 @@ Flow SessionRuntime::run_request() {
+ 
+ namespace {
+ 
++namespace fusion = basalt::vision::flow;
++constexpr int fovea_pair = 41, offer_frame = 42, latest_frame = 43, exact_frame = 44;
++
++uint64_t frame_identity() {
++    static std::atomic<uint64_t> next{1};
++    return next.fetch_add(1, std::memory_order_relaxed);
++}
++
++struct Producer {
++    std::condition_variable_any work;
++    std::condition_variable ready;
++    bool stepping = false;
++    uint64_t submitted = 0, completed = 0, consumed = 0;
++    std::string pending, error;
++    fusion::Packet latest;
++
++    void submit(Runtime::SessIn& input) {
++        if (input.is_pair || !input.text.empty() || input.img.empty() || input.w != 1024 || input.h != 576)
++            error = "invalid 1024x576 offer";
++        pending = std::move(input.img);
++        ++submitted;
++        work.notify_one();
++    }
++
++    void drain(Runtime& runtime) {
++        std::lock_guard lock(runtime.sess_in_mu);
++        while (!runtime.in_lines.empty()) {
++            const auto& line = runtime.in_lines.front();
++            if (!line.starts_with("SESSFRAME @")) break;
++            const auto found = runtime.sess_in.find(std::strtoull(line.c_str() + 11, nullptr, 10));
++            if (found == runtime.sess_in.end() || found->second->fmt != offer_frame) break;
++            submit(*found->second);
++            runtime.sess_in.erase(found);
++            runtime.in_lines.pop_front();
++        }
++        if (!runtime.in_lines.empty()) stepping = false;
++    }
++
++    void run(std::stop_token stop, SessionRuntime& runtime) {
++        const basalt::core::OnDevice device(0);
++        fusion::DeviceRing ring;
++        std::unique_lock lock(runtime.in_mu);
++        while (!stop.stop_requested()) {
++            if (stepping) drain(runtime);
++            if (!error.empty()) break;
++            if (pending.empty()) {
++                if (stepping)
++                    runtime.in_cv.wait_for(lock, std::chrono::milliseconds(50), [&] {
++                        return !stepping || !runtime.in_lines.empty() || stop.stop_requested();
++                    });
++                else
++                    work.wait(lock, stop, [&] { return stepping || !pending.empty() || !error.empty(); });
++                continue;
++            }
++            auto jpeg = std::exchange(pending, {});
++            const uint64_t sequence = submitted;
++            lock.unlock();
++            try {
++                auto packet = ring.encode(runtime.slot_session(0), (size_t) runtime.desc().n_embd, sequence, jpeg);
++                lock.lock();
++                latest = std::move(packet);
++                ++completed;
++            } catch (const std::exception& ex) {
++                lock.lock();
++                error = ex.what();
++            }
++            ready.notify_all();
++        }
++        ready.notify_all();
++    }
++};
++
++thread_local std::shared_ptr<Producer> command_producer;
++
+ // raw RGB wrapped as a bottom-up 24-bit BMP: the encoder's stb path reads it without a file (stb's info reports a
+ // top-down BMP's negative height, which the decode guard refuses)
+ std::string bmp_wrap(const std::string& rgb, int w, int h) {
+@@ -347,6 +423,7 @@ std::string bmp_wrap(const std::string& rgb, int w, int h) {
+ }  // namespace
+ 
+ void SessionRuntime::encode_frame(SessIn& in, basalt::model::ModelSession& target) {
++    if (!in.is_pair && in.fmt == offer_frame) return;
+     const auto start = std::chrono::steady_clock::now();
+     auto& frame = in.frame;
+     const char* prefix = in.is_pair ? "SESS_FRAME_PAIR: " : "SESS_FRAME: ";
+@@ -363,6 +440,27 @@ void SessionRuntime::encode_frame(SessIn& in, basalt::model::ModelSession& targe
+     frame.rows = std::make_shared<std::vector<float>>();
+     basalt::model::ImageGrid grid;
+     const auto* first = (const uint8_t*) in.img.data();
++    if (in.is_pair && in.fmt == fovea_pair) {
++        const auto wide = target.encode_image(first, in.img.size(), *frame.rows, frame.n_rows, grid);
++        if (!wide.ok() || grid.nx != 14 || grid.ny != 6 || frame.n_rows != 84) {
++            in.error = "A1 needs a 448x192 overview: " + wide.message;
++            return;
++        }
++        std::vector<float> detail;
++        int count = 0;
++        const auto crop = target.encode_image((const uint8_t*) in.img2.data(), in.img2.size(), detail, count, grid);
++        if (!crop.ok() || grid.nx != 12 || grid.ny != 11 || count != 132) {
++            in.error = "A1 needs a 384x352 crop: " + crop.message;
++            return;
++        }
++        frame.rows->insert(frame.rows->end(), detail.begin(), detail.end());
++        frame.n_rows += count;
++        frame.nx = 14;
++        frame.ny = 6;
++        frame.hash = frame_identity();
++        in.encode_ms = fusion::elapsed(start);
++        return;
++    }
+     const auto result = in.is_pair
+         ? target.encode_image_pair(first, in.img.size(), (const uint8_t*) in.img2.data(), in.img2.size(),
+                                    *frame.rows, frame.n_rows, grid)
+@@ -373,9 +471,7 @@ void SessionRuntime::encode_frame(SessIn& in, basalt::model::ModelSession& targe
+     }
+     frame.nx = grid.nx;
+     frame.ny = grid.ny;
+-    const int64_t shape[3] = {frame.n_rows, grid.nx, grid.ny};
+-    frame.hash = fnv1a(shape, sizeof shape);
+-    frame.hash = fnv1a(frame.rows->data(), frame.rows->size() * sizeof(float), frame.hash);
++    frame.hash = frame_identity();
+     in.encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+ }
+ 
+@@ -396,6 +492,14 @@ void SessionRuntime::run_vision(std::stop_token stop) {
+ }
+ 
+ Flow SessionRuntime::sess_command(const std::string& l) {
++    auto& producer = command_producer;
++    const auto reset_vision = [&] {
++        if (producer) {
++            sess_vision_worker_ = {};
++            producer.reset();
++        }
++        fusion::layouts.clear();
++    };
+     auto err = [&](const std::string& why) {
+         std::printf("ERR %s\n", why.c_str());
+         std::fflush(stdout);
+@@ -412,6 +516,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         return true;
+     };
+     if (l.rfind("SESS_END", 0) == 0) {
++        reset_vision();
+         sess.active = false;
+         sess.ids.clear();
+         sess.root_ids.clear();
+@@ -439,6 +544,22 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             sess_in.erase(it);
+         }
+         if (!sess.active) return err("SESS: no session; SESS_START first");
++        if (!in.is_pair && in.fmt == offer_frame) {
++            if (!producer) {
++                sess_vision_worker_ = {};
++                producer = std::make_shared<Producer>();
++                if (o.vision_resident < fusion::cells || active_slot() != 0 || batch_on() || !session().reads_patches())
++                    producer->error = "requires solo resident vision with at least 576 tokens";
++                else
++                    sess_vision_worker_ = std::jthread([this, producer](std::stop_token stop) { producer->run(stop, *this); });
++            }
++            std::lock_guard lock(in_mu);
++            producer->submit(in);
++            return Flow::next;
++        }
++        const bool latch = !in.is_pair && (in.fmt == latest_frame || in.fmt == exact_frame);
++        if (producer && !latch) return err("SESS_FRAME: end or compact A2 before changing modes");
++        if (latch && (!producer || !in.img.empty())) return err("SESS_FRAME: A2 needs an offer and an empty latch");
+         sess_stop.store(false);
+         if (in.text.empty() || in.text.back() == o.image_pad_id || (o.video_pad_id >= 0 && in.text.back() == o.video_pad_id))
+             return err("SESS_FRAME: the frame must close with text, not an image pad");
+@@ -451,19 +572,64 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             sess.vision_start = vs[0];
+             sess.vision_end = ve[0];
+         }
+-        if (!in.frame.rows && in.error.empty()) encode_frame(in, session());
++        fusion::Packet packet;
++        uint64_t completed = 0;
++        double wait_ms = 0;
++        if (latch) {
++            const auto began = Clock::now();
++            std::unique_lock lock(in_mu);
++            const uint64_t need = in.fmt == exact_frame ? producer->submitted : producer->consumed + 1;
++            if (producer->error.empty() && producer->submitted <= producer->consumed)
++                return err("SESS_FRAME: no new A2 input");
++            if (!producer->ready.wait_for(lock, std::chrono::seconds(15), [&] {
++                    return !producer->error.empty() || producer->latest.sequence >= need;
++                })) return err("SESS_FRAME: A2 encode timeout");
++            if (!producer->error.empty()) return err("SESS_FRAME: A2: " + producer->error);
++            packet = std::move(producer->latest);
++            producer->consumed = packet.sequence;
++            completed = producer->completed;
++            lock.unlock();
++            wait_ms = fusion::elapsed(began);
++            in.frame.n_rows = (int) packet.layout.points.size();
++            in.frame.ny = packet.layout.span();
++            fusion::layouts.push_back(std::move(packet.layout));
++            in.frame.nx = -(int) fusion::layouts.size();
++            in.frame.rows = std::move(packet.rows);
++            in.frame.hash = frame_identity();
++            in.encode_ms = packet.encode_ms;
++        } else if (!in.frame.rows && in.error.empty()) {
++            encode_frame(in, session());
++        }
+         if (!in.error.empty()) return err(in.error);
+         const int n_rows = in.frame.n_rows;
+         if (!in.pre_text.empty()) sess.ids.insert(sess.ids.end(), in.pre_text.begin(), in.pre_text.end());
+-        const int64_t at = (int64_t) sess.ids.size() + 1;
+-        const int32_t pad_id = (in.is_pair && o.video_pad_id >= 0) ? (int32_t) o.video_pad_id : (int32_t) o.image_pad_id;
+-        sess.ids.push_back(sess.vision_start);
+-        sess.ids.insert(sess.ids.end(), (size_t) n_rows, pad_id);
+-        sess.ids.push_back(sess.vision_end);
++        const auto append = [&](SessFrame frame, bool video) {
++            const int32_t pad = (int32_t) (video && o.video_pad_id >= 0 ? o.video_pad_id : o.image_pad_id);
++            sess.ids.push_back(sess.vision_start);
++            frame.at = (int64_t) sess.ids.size();
++            sess.ids.insert(sess.ids.end(), (size_t) frame.n_rows, pad);
++            sess.ids.push_back(sess.vision_end);
++            sess.frames.push_back(std::move(frame));
++        };
++        if (in.is_pair && in.fmt == fovea_pair) {
++            const size_t wide = 84 * (size_t) desc().n_embd;
++            if (in.frame.rows->size() != 216 * (size_t) desc().n_embd) return err("A1: wrong projector width");
++            auto detail = std::make_shared<std::vector<float>>(in.frame.rows->begin() + wide, in.frame.rows->end());
++            in.frame.rows->resize(wide);
++            in.frame.n_rows = 84;
++            append(std::move(in.frame), false);
++            append({0, 132, 12, 11, frame_identity(), std::move(detail)}, false);
++        } else {
++            append(std::move(in.frame), in.is_pair || latch);
++        }
+         sess.ids.insert(sess.ids.end(), in.text.begin(), in.text.end());
+-        in.frame.at = at;
+-        sess.frames.push_back(std::move(in.frame));
+-        std::printf("SESS_FRAME_OK 0 %lld %d %.1f\n", (long long) sess.ids.size(), n_rows, in.encode_ms);
++        if (latch)
++            std::printf("SESS_FRAME_OK 0 %lld %d %.3f %llu %llu %d %.3f %.3f %.3f\n",
++                        (long long) sess.ids.size(), n_rows, in.encode_ms, (unsigned long long) packet.sequence,
++                        (unsigned long long) completed, fusion::layouts.back().old, fusion::elapsed(packet.began),
++                        wait_ms, packet.download_ms);
++        else
++            std::printf("SESS_FRAME_OK 0 %lld %d %.1f\n", (long long) sess.ids.size(), n_rows, in.encode_ms);
+         std::fflush(stdout);
+         return Flow::next;
+     }
+@@ -483,6 +649,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             return err("SESS_COMPACT: no root anchor (the system prompt is shorter than --prompt-cache-root)");
+         std::vector<int32_t> summary;
+         if (!take_gent(l, 13, summary)) return err("SESS_COMPACT: unknown text sequence");
++        reset_vision();
+         sess.ids = sess.root_ids;
+         sess.ids.insert(sess.ids.end(), summary.begin(), summary.end());
+         sess.frames.erase(std::remove_if(sess.frames.begin(), sess.frames.end(),
+@@ -507,6 +674,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     if (start) {
+         std::vector<int32_t> ids;
+         if (seqtok.empty() || !take_gent(seqtok, 1, ids)) return err("SESS_START: unknown text sequence");
++        reset_vision();
+         sess.active = true;
+         sess.ids = std::move(ids);
+         sess.root_ids.clear();
+@@ -535,7 +703,12 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     }
+     line = "GEN " + std::to_string(max_new) + keys + " @" + std::to_string(seq);
+     SessionRequest request(*this);
+-    const bool overlap = !start && o.vision_resident > 0 && active_slot() == 0 && !batch_on() && session().reads_patches();
++    const bool overlap = !producer && !start && o.vision_resident > 0 && active_slot() == 0 && !batch_on() && session().reads_patches();
++    if (producer) {
++        std::lock_guard lock(in_mu);
++        producer->stepping = true;
++        producer->work.notify_one();
++    }
+     if (overlap) {
+         if (!sess_vision_worker_.joinable())
+             sess_vision_worker_ = std::jthread([this](std::stop_token stop) { run_vision(stop); });
+@@ -543,6 +716,11 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         sess_vision_open = true;
+     }
+     const Flow flow = request.execute();
++    if (producer) {
++        std::lock_guard lock(in_mu);
++        producer->stepping = false;
++        in_cv.notify_all();
++    }
+     if (overlap) {
+         std::unique_lock<std::mutex> lock(sess_in_mu);
+         sess_vision_open = false;
+diff --git a/src/vision/encoder_cuda.cu b/src/vision/encoder_cuda.cu
+index 2e3a42b..7792308 100644
+--- a/src/vision/encoder_cuda.cu
++++ b/src/vision/encoder_cuda.cu
+@@ -15,6 +15,7 @@
+ #include <cstring>
+ 
+ #include "basalt/vision/preprocess.hpp"
++#include "flow_capture.hpp"
+ #include "hy4_weights.hpp"
+ #include "vision_kernels.cuh"
+ 
+@@ -234,7 +235,9 @@ struct CudaEncoder::Impl {
+             e = "cannot query the encoder's CUDA device";
+             return false;
+         }
+-        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
++        int least = 0, greatest = 0;
++        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
++            cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least) != cudaSuccess || cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
+             cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS ||
+             cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
+             cudaEventCreateWithFlags(&copied[0], cudaEventDisableTiming) != cudaSuccess ||
+@@ -763,8 +766,18 @@ struct CudaEncoder::Impl {
+         if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
+         if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
+         else launch_bias_copy(g, bm2, d_out, m, proj, stream);
+-        out.resize((size_t) out_rows * proj);
+-        CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
++        if (flow::capture) {
++            auto& capture = *flow::capture;
++            if (tap || hy4 || capture.elements != (size_t) out_rows * proj) {
++                fail("incompatible stream capture geometry");
++                return false;
++            }
++            capture.stream = stream;
++            CK(cudaMemcpyAsync(capture.dst, d_out, capture.elements * sizeof(float), cudaMemcpyDeviceToDevice, stream));
++        } else {
++            out.resize((size_t) out_rows * proj);
++            CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
++        }
+         CK(cudaStreamSynchronize(stream));
+         CK(cudaGetLastError());
+         guard.ok = true;
+diff --git a/src/vision/flow_capture.hpp b/src/vision/flow_capture.hpp
+new file mode 100644
+index 0000000..5952e6e
+--- /dev/null
++++ b/src/vision/flow_capture.hpp
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <cuda_runtime_api.h>
++#include <cstddef>
++
++namespace basalt::vision::flow {
++
++struct Capture {
++    float* dst;
++    size_t elements;
++    cudaStream_t stream = nullptr;
++};
++
++inline thread_local Capture* capture = nullptr;
++
++}
+diff --git a/src/vision/flow_device.hpp b/src/vision/flow_device.hpp
+new file mode 100644
+index 0000000..87d4758
+--- /dev/null
++++ b/src/vision/flow_device.hpp
+@@ -0,0 +1,89 @@
++#pragma once
++
++#include "basalt/model/adapter.hpp"
++#include "basalt/vision/preprocess.hpp"
++#include "flow_capture.hpp"
++#include "flow_selection.hpp"
++#include <memory>
++#include <stdexcept>
++
++namespace basalt::vision::flow {
++
++struct Packet {
++    uint64_t sequence = 0;
++    Time began{};
++    Layout layout;
++    std::shared_ptr<std::vector<float>> rows;
++    double encode_ms = 0, download_ms = 0;
++};
++
++inline double elapsed(Time start) {
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++}
++
++class DeviceRing {
++    Selector selector_;
++    float* ring_ = nullptr;
++    int buffer_ = 0;
++    std::vector<float> planar_, patches_;
++
++    static void check(cudaError_t status) {
++        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
++    }
++
++public:
++    DeviceRing() = default;
++    DeviceRing(const DeviceRing&) = delete;
++    DeviceRing& operator=(const DeviceRing&) = delete;
++    ~DeviceRing() { if (ring_) cudaFree(ring_); }
++
++    Packet encode(basalt::model::ModelSession& target, size_t columns, uint64_t sequence, const std::string& jpeg) {
++        Packet packet;
++        packet.sequence = sequence;
++        packet.began = std::chrono::steady_clock::now();
++        Image image;
++        std::string error;
++        if (!decode_image((const uint8_t*) jpeg.data(), jpeg.size(), image, error, cells * 1024))
++            throw std::runtime_error(error);
++        if (image.w != width * 32 || image.h != height * 32)
++            throw std::runtime_error("A2 needs a 1024x576 image");
++        if (!ring_) check(cudaMalloc((void**) &ring_, (cells * depth + 2 * (history + live)) * columns * sizeof(float)));
++        packet.layout = selector_.select(image.rgb.data(), packet.began);
++        normalize_planar(image, planar_);
++        patchify(planar_, {image.w, image.h}, {}, patches_);
++        Capture output{ring_ + packet.layout.points.back().slot * cells * columns, cells * columns};
++        {
++            struct Reset {
++                ~Reset() { capture = nullptr; }
++            } reset;
++            capture = &output;
++            std::vector<float> unused;
++            const auto result = target.encode_patches(patches_, image.w, image.h, unused);
++            if (!result.ok()) throw std::runtime_error(result.message);
++            if (!output.stream) throw std::runtime_error("projector does not support device capture");
++        }
++        float* compact = ring_ + (cells * depth + buffer_ * (history + live)) * columns;
++        buffer_ ^= 1;
++        const auto& points = packet.layout.points;
++        for (size_t first = 0; first < points.size();) {
++            const auto& point = points[first];
++            size_t end = first + 1;
++            while (end < points.size() && points[end].slot == point.slot &&
++                   points[end].cell == point.cell + (int) (end - first)) ++end;
++            check(cudaMemcpyAsync(compact + first * columns, ring_ + (point.slot * cells + point.cell) * columns,
++                                  (end - first) * columns * sizeof(float), cudaMemcpyDeviceToDevice, output.stream));
++            first = end;
++        }
++        packet.rows = std::make_shared<std::vector<float>>(points.size() * columns);
++        check(cudaStreamSynchronize(output.stream));
++        const auto download = std::chrono::steady_clock::now();
++        check(cudaMemcpyAsync(packet.rows->data(), compact, packet.rows->size() * sizeof(float),
++                              cudaMemcpyDeviceToHost, output.stream));
++        check(cudaStreamSynchronize(output.stream));
++        packet.download_ms = elapsed(download);
++        packet.encode_ms = elapsed(packet.began);
++        return packet;
++    }
++};
++
++}
+diff --git a/src/vision/flow_selection.hpp b/src/vision/flow_selection.hpp
+new file mode 100644
+index 0000000..6457377
+--- /dev/null
++++ b/src/vision/flow_selection.hpp
+@@ -0,0 +1,121 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <deque>
++#include <numeric>
++#include <vector>
++
++namespace basalt::vision::flow {
++
++constexpr int width = 32;
++constexpr int height = 18;
++constexpr int cells = width * height;
++constexpr int depth = 13;
++constexpr int history = 48;
++constexpr int live = 176;
++using Time = std::chrono::steady_clock::time_point;
++
++struct Point {
++    int time, cell, slot;
++};
++
++struct Layout {
++    std::vector<Point> points;
++    int old = 0;
++
++    int span() const { return std::max(width, points.back().time + 1); }
++
++    void write(int32_t* dst, int64_t base, size_t index) const {
++        const auto& point = points[index];
++        dst[0] = (int32_t) base + point.time;
++        dst[1] = (int32_t) base + point.cell / width;
++        dst[2] = (int32_t) base + point.cell % width;
++    }
++};
++
++inline thread_local std::vector<Layout> layouts;
++
++inline const Layout* lookup(int key, int count) {
++    if (key >= 0 || -(int64_t) key > (int64_t) layouts.size()) return nullptr;
++    const Layout& layout = layouts[(size_t) (-(int64_t) key - 1)];
++    return (int) layout.points.size() == count ? &layout : nullptr;
++}
++
++class Selector {
++    using Sample = std::array<int, cells>;
++    struct Frame {
++        int slot;
++        Time at;
++        Sample light{}, motion{};
++    };
++    std::deque<Frame> frames_;
++    int next_ = 0;
++
++    static std::vector<int> strongest(const Sample& score, int count, const std::array<bool, cells>& used) {
++        std::vector<int> order;
++        order.reserve(cells);
++        for (int index = 0; index < cells; ++index)
++            if (!used[index]) order.push_back(index);
++        std::partial_sort(order.begin(), order.begin() + count, order.end(), [&](int left, int right) {
++            return score[left] != score[right] ? score[left] > score[right] : left < right;
++        });
++        order.resize((size_t) count);
++        std::sort(order.begin(), order.end());
++        return order;
++    }
++
++public:
++    Layout select(const uint8_t* rgb, Time now) {
++        while (!frames_.empty() && (frames_.size() >= depth || now - frames_.front().at > std::chrono::milliseconds(500)))
++            frames_.pop_front();
++        Frame current{next_, now};
++        next_ = (next_ + 1) % depth;
++        for (int cell = 0; cell < cells; ++cell) {
++            const int top = cell / width * 32, left = cell % width * 32;
++            int sum = 0;
++            for (int row = 2; row < 32; row += 4)
++                for (int col = 2; col < 32; col += 4) {
++                    const auto* pixel = rgb + ((top + row) * width * 32 + left + col) * 3;
++                    sum += pixel[0] + 2 * pixel[1] + pixel[2];
++                }
++            current.light[cell] = sum / 256;
++            if (!frames_.empty()) current.motion[cell] = std::abs(current.light[cell] - frames_.back().light[cell]);
++        }
++        Layout result;
++        result.points.reserve(history + live);
++        const int groups = std::min(3, (int) frames_.size());
++        for (int group = 0; group < groups; ++group) {
++            const int index = (int) frames_.size() * group / groups;
++            const auto& past = frames_[index];
++            Sample change{};
++            for (int cell = 0; cell < cells; ++cell)
++                change[cell] = std::max(past.motion[cell], std::abs(past.light[cell] - current.light[cell]));
++            for (int cell : strongest(change, history / groups, {}))
++                result.points.push_back({index, cell, past.slot});
++        }
++        result.old = (int) result.points.size();
++        std::array<bool, cells> used{};
++        Sample priority{};
++        int selected = 0;
++        for (int cell = 0; cell < cells; ++cell) {
++            const int col = cell % width, row = cell / width;
++            const int dist = std::abs(2 * col - width + 1) + std::abs(2 * row - height + 1);
++            if ((col % 2 == 0 && row % 2 == 0) || dist <= 6) {
++                used[cell] = true;
++                ++selected;
++            }
++            priority[cell] = current.motion[cell] * 64 - dist;
++        }
++        const int target = groups ? live : live + history;
++        for (int cell : strongest(priority, target - selected, used)) used[cell] = true;
++        for (int cell = 0; cell < cells; ++cell)
++            if (used[cell]) result.points.push_back({(int) frames_.size(), cell, current.slot});
++        frames_.push_back(std::move(current));
++        return result;
++    }
++};
++
++}
+diff --git a/tests/program/flow_selection_test.cpp b/tests/program/flow_selection_test.cpp
+new file mode 100644
+index 0000000..72ec060
+--- /dev/null
++++ b/tests/program/flow_selection_test.cpp
+@@ -0,0 +1,48 @@
++#include "../../src/vision/flow_selection.hpp"
++
++#include <cassert>
++#include <set>
++
++int main() {
++    using namespace basalt::vision::flow;
++    Selector selector;
++    std::vector<uint8_t> rgb(cells * 32 * 32 * 3, 0);
++    const auto origin = std::chrono::steady_clock::now();
++    Layout layout;
++    for (int frame = 0; frame < 36; ++frame) {
++        const int moving = 1 + 2 * (frame % 15);
++        for (int row = 0; row < 32; ++row) {
++            auto first = rgb.begin() + 3 * (row * width + moving) * 32;
++            std::fill_n(first, 32 * 3, frame < 15 ? 255 : frame < 30 ? 0 : 255);
++        }
++        layout = selector.select(rgb.data(), origin + std::chrono::milliseconds(frame * 41));
++        assert(layout.span() == 32);
++        assert(layout.points.size() == history + live);
++        assert(layout.old == (frame ? history : 0));
++        int previous = -1;
++        bool found = false;
++        std::set<std::pair<int, int>> seen;
++        for (size_t index = 0; index < layout.points.size(); ++index) {
++            const auto& point = layout.points[index];
++            const auto& current = layout.points.back();
++            assert(point.time >= previous && point.time <= 12);
++            assert((index < (size_t) layout.old) == (point.time < current.time));
++            assert(point.slot == (frame - current.time + point.time) % depth);
++            assert(seen.emplace(point.time, point.cell).second);
++            int32_t coords[3]{};
++            layout.write(coords, 137, index);
++            assert(coords[0] == 137 + point.time);
++            assert(coords[1] == 137 + point.cell / width);
++            assert(coords[2] == 137 + point.cell % width);
++            previous = point.time;
++            if (point.cell == moving && point.time == current.time) found = true;
++        }
++        assert(found || frame == 0);
++    }
++    layouts.push_back(layout);
++    assert(lookup(-1, 224) && !lookup(-1, 223) && !lookup(-2, 224));
++    layouts.clear();
++    assert(!lookup(-1, 224));
++    const auto cold = selector.select(rgb.data(), origin + std::chrono::seconds(3));
++    assert(cold.old == 0 && cold.points.back().time == 0 && cold.points.size() == 224);
++}
+diff --git a/tests/program/flow_session_test.py b/tests/program/flow_session_test.py
+new file mode 100644
+index 0000000..1dcdbb7
+--- /dev/null
++++ b/tests/program/flow_session_test.py
+@@ -0,0 +1,143 @@
++"""Exercise optional foveal and sparse frame paths with a real single-device resident engine."""
++
++import argparse
++import io
++import json
++import tempfile
++import threading
++import time
++from pathlib import Path
++
++from PIL import Image
++
++import sess_stream_test as stream
++import split_vision_test as vision
++from serve.engine.process_sess import SessClient, SessError
++
++
++def jpeg(width, height, color):
++    data = io.BytesIO()
++    Image.new("RGB", (width, height), color).save(data, "JPEG")
++    return data.getvalue()
++
++
++def check(engine):
++    engine_lock = threading.Lock()
++    client = SessClient(engine.p.stdin, engine_lock, engine.p.stdout.readline)
++    root = client.start(stream.SYSTEM, json.loads(stream.SCHEMA), 1)
++    assert root > 0
++    blue = jpeg(1024, 576, "blue")
++    red = jpeg(1024, 576, "red")
++
++    def offer(image):
++        with engine_lock:
++            engine.p.stdin.flush()
++            engine.p.stdin.buffer.write(f"SESS_FRAME {len(image)} 42 1024 576 0\n".encode() + image)
++            engine.p.stdin.buffer.flush()
++
++    def latch(fmt=44):
++        return client.frame(b"", 1, 1, stream.FRAME_CLOSE, fmt=fmt)
++
++    def step():
++        tokens, stats = client.step(96, temperature=0)
++        assert stats["finish"] == "stop"
++        return stream.first_json(engine.tok.decode(tokens))
++
++    for attempt in range(2):
++        if attempt:
++            anchor, _ = client.compact("<|im_start|>user\n", plain=False)
++            assert anchor == root
++        for image in (blue, red, blue, red, blue):
++            offer(image)
++        assert latch()[1] == 224
++        assert "summary" in step()
++        try:
++            latch(43)
++        except SessError as error:
++            assert "no new A2 input" in str(error)
++        else:
++            raise AssertionError("latched a stale observation twice")
++        client.user("\n<|im_start|>user\n", plain=False)
++        offer(red)
++        assert latch(43)[1] == 224
++        client.step_send(512, temperature=0)
++        offer(blue)
++        seen = 0
++        sent_at = None
++        while True:
++            fields = client.step_line()
++            if fields[0] == "SESS_DONE":
++                assert fields[6] == "cancel" and sent_at is not None, (fields, seen)
++                print(f"interrupt after {seen} tokens, stop latency {(time.monotonic() - sent_at) * 1000:.2f} ms")
++                break
++            assert fields[0] == "T"
++            seen += 1
++            if seen == 1:
++                sent_at = time.monotonic()
++                client.interrupt()
++        client.user("<|im_end|>\n<|im_start|>user\n", plain=False)
++        client.user("What is the current color? Respond in JSON.")
++        assert latch()[1] == 224
++        assert "summary" in step()
++    offer(b"not a jpeg")
++    try:
++        latch()
++    except SessError as error:
++        assert "A2:" in str(error)
++    else:
++        raise AssertionError("invalid offer accepted")
++    client.end()
++    print("A2 burst, stale refusal, compact, interrupt, grammar reset and invalid JPEG OK")
++    client.start(stream.SYSTEM, json.loads(stream.SCHEMA), 1)
++    wide = jpeg(448, 192, "blue")
++    crop = jpeg(384, 352, "red")
++    try:
++        client.frame_pair(wide, wide, 448, 192, stream.FRAME_CLOSE, fmt=41)
++    except SessError as error:
++        assert "A1 needs" in str(error)
++    else:
++        raise AssertionError("A1 accepted the wrong crop")
++    assert client.frame_pair(wide, crop, 448, 192, stream.FRAME_CLOSE, fmt=41)[1] == 216
++    assert "summary" in step()
++    client.user("\n<|im_start|>user\n", plain=False)
++    assert client.frame_pair(wide, wide, 448, 192, stream.FRAME_CLOSE, fmt=1)[1] == 84
++    assert "summary" in step()
++    client.end()
++    print("A1 shape rejection, native views and ordinary SESS_FRAME_PAIR OK")
++    with tempfile.TemporaryDirectory() as folder:
++        path = Path(folder) / "wide.jpg"
++        path.write_bytes(wide)
++        output = Path(folder) / "test.sve"
++        count, cols, rows = vision.Engine.enc(engine, path, output)
++        assert count == cols * rows == 84
++        prompt = vision.VISION_START + vision.IMAGE_PAD * count + vision.VISION_END + "\nDescribe."
++        assert vision.Engine.geni(engine, prompt, output)
++    engine.send("GEN 8 temperature=0 42,43,44")
++    generated = []
++    while True:
++        fields = engine.read().split()
++        if fields[0] == "DONE":
++            break
++        if fields[0] == "T":
++            generated.append(int(fields[1]))
++    assert generated
++    print("ENC, GENI and GEN OK")
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("engine")
++    parser.add_argument("model")
++    args = parser.parse_args()
++    cmd = [args.engine, "--serve", "--model", args.model, "--gpu", "0", "--kv", "int8",
++           "--max-context", "32768", "--vision-resident", "1024", "--grammar", "on",
++           "--prompt-cache-root", "64", "--ple-io", "ram", "--tail-role-token", "8678"]
++    engine = stream.Engine(cmd, Path("flow_session_test.engine.log"), args.model)
++    try:
++        check(engine)
++    finally:
++        engine.stop()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/program/test_route_a_gateway.py b/tests/program/test_route_a_gateway.py
+new file mode 100644
+index 0000000..b424cd1
+--- /dev/null
++++ b/tests/program/test_route_a_gateway.py
+@@ -0,0 +1,43 @@
++import struct
++
++from serve import ws
++from serve.tests import test_stream_gateway as gateway
++
++
++class TestRouteA(gateway.StreamGateway):
++    def test_a2_arrives_while_step_is_blocked(self):
++        with self.connect() as conn:
++            self.send_json(conn, {"type": "start", "system": "test"})
++            self.script("SESS_READY 0 100", "SESS_USER_OK 0 101")
++            assert gateway.read_json(conn)["type"] == "ready"
++            self.send_json(conn, {"type": "step", "max_new": 8})
++            self.wait_command("SESS_STEP")
++            for image in (b"first", b"second"):
++                self.send_json(conn, {"type": "vision_offer", "fmt": "jpeg", "w": 1024, "h": 576})
++                conn.sendall(gateway.mask_frame(ws.BINARY, image))
++            self.wait_command("SESS_FRAME 6 42 1024 576 0\nsecond")
++            self.send_json(conn, {"type": "vision_latch", "exact": True})
++            self.script("SESS_DONE 0 0 101 1 1 stop", "SESS_USER_OK 0 106",
++                        "SESS_FRAME_OK 0 333 224 39.1 2 2 48 45 0.1 0.2", "SESS_END_OK 0")
++            assert gateway.read_json(conn)["type"] == "turn_finished"
++            result = gateway.read_json(conn)
++            assert result["fusion"] == "a2" and result["vis_tokens"] == 224
++            assert result["source_seq"] == 2 and result["history_rows"] == 48
++            assert result["wait_ms"] == 0.1 and result["d2h_ms"] == 0.2
++            assert b"SESS_FRAME 0 44 1 1 1\n\n" in self.stdin.raw
++            self.send_json(conn, {"type": "end"})
++
++    def test_a1_pair_and_default_pair_are_distinct(self):
++        with self.connect() as conn:
++            self.send_json(conn, {"type": "start", "system": "test"})
++            self.script("SESS_READY 0 100", "SESS_FRAME_OK 0 321 216 18.5",
++                        "SESS_FRAME_OK 0 554 231 21.0", "SESS_END_OK 0")
++            assert gateway.read_json(conn)["type"] == "ready"
++            for mode, expected in (("a1", 216), ("off", 231)):
++                self.send_json(conn, {"type": "frame_pair", "fmt": "jpeg", "fusion": mode,
++                                      "w": 448, "h": 192, "prefetch": True})
++                conn.sendall(gateway.mask_frame(ws.BINARY, struct.pack("<I", 2) + b"abcd"))
++                assert gateway.read_json(conn)["vis_tokens"] == expected
++            assert b"SESS_FRAME_PAIR 2 2 41 " in self.stdin.raw
++            assert b"SESS_FRAME_PAIR 2 2 1 " in self.stdin.raw
++            self.send_json(conn, {"type": "end"})
+-- 
+2.54.0.windows.1
+

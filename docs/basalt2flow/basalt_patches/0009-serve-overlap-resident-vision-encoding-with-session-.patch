@@ -1,0 +1,433 @@
+From 5e5fa9e809ab50556c82e125d0ef7c3cc6c08121 Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sun, 20 Dec 2026 15:53:25 +0800
+Subject: [PATCH 09/10] serve: overlap resident vision encoding with session
+ steps
+
+---
+ src/program/serve/protocol.cpp        |  84 ++++++-----------
+ src/program/serve/session_request.cpp | 126 +++++++++++++++-----------
+ src/program/serve/session_runtime.hpp |   3 +
+ src/program/serve/state.hpp           |  14 +--
+ tests/program/sess_stream_test.py     |  35 ++++++-
+ 5 files changed, 145 insertions(+), 117 deletions(-)
+
+diff --git a/src/program/serve/protocol.cpp b/src/program/serve/protocol.cpp
+index 613f0f5..217380a 100644
+--- a/src/program/serve/protocol.cpp
++++ b/src/program/serve/protocol.cpp
+@@ -6,7 +6,6 @@
+ #include "basalt_version.h"
+ #include "basalt/platform/cpu.hpp"
+ #include "basalt/platform/memory.hpp"
+-#include "basalt/vision/video.hpp"
+ 
+ namespace basalt::program::serve {
+ 
+@@ -273,6 +272,25 @@ bool Runtime::try_next_line(std::string& out) {
+     return true;
+ }
+ 
++void Runtime::queue_frame(SessIn frame) {
++    auto input = std::make_shared<SessIn>(std::move(frame));
++    uint64_t seq;
++    {
++        std::lock_guard<std::mutex> lock(sess_in_mu);
++        seq = ++sess_in_seq;
++        if (sess_vision_open && sess_in.empty()) {
++            sess_vision_open = false;
++            sess_vision_job = input;
++            sess_vision_cv.notify_one();
++        }
++        sess_in.emplace(seq, std::move(input));
++        while (sess_in.size() > 256) sess_in.erase(sess_in.begin());
++    }
++    std::lock_guard<std::mutex> lock(in_mu);
++    in_lines.push_back("SESSFRAME @" + std::to_string(seq));
++    in_cv.notify_one();
++}
++
+ int Runtime::init_protocol() {
+ 
+     text_tokenizer_note = "this pack has no tokenizer tables this engine can read";
+@@ -464,7 +482,6 @@ int Runtime::init_protocol() {
+             }
+             if (l.rfind("SESS_FRAME ", 0) == 0) {
+                 // SESS_FRAME <n_img> <fmt> <w> <h> <n_text> [plain=a:b,...] [cut=c,...] + img bytes + text bytes:
+-                // the frame and its closing text taken here; the encode and the append run on the command thread
+                 std::vector<std::string> tk;
+                 {
+                     std::istringstream is(l);
+@@ -514,22 +531,13 @@ int Runtime::init_protocol() {
+                     frame_err("tokenizer: " + terr);
+                     continue;
+                 }
+-                uint64_t seq;
+-                {
+-                    std::lock_guard<std::mutex> lk(sess_in_mu);
+-                    seq = ++sess_in_seq;
+-                    SessIn s;
+-                    s.img = std::move(img);
+-                    s.fmt = fmt;
+-                    s.w = fw;
+-                    s.h = fh;
+-                    s.text = std::move(tids);
+-                    sess_in[seq] = std::move(s);
+-                    while (sess_in.size() > 256) sess_in.erase(sess_in.begin());
+-                }
+-                std::lock_guard<std::mutex> lk(in_mu);
+-                in_lines.push_back("SESSFRAME @" + std::to_string(seq));
+-                in_cv.notify_one();
++                SessIn s;
++                s.img = std::move(img);
++                s.fmt = fmt;
++                s.w = fw;
++                s.h = fh;
++                s.text = std::move(tids);
++                queue_frame(std::move(s));
+                 continue;
+             }
+             if (l.rfind("SESS_FRAME_PAIR ", 0) == 0) {
+@@ -601,43 +609,9 @@ int Runtime::init_protocol() {
+                 s.pre_text = std::move(pre_tids);
+                 s.text = std::move(post_tids);
+                 s.is_pair = true;
+-                // Pre-decode & patchify JPEG/PNG pairs right here on the reader thread (overlaps with GPU decode!).
+-                if (fmt == 1 && o.vision_resident > 0) {
+-                    basalt::vision::Image ia, ib;
+-                    std::string derr;
+-                    if (basalt::vision::decode_image((const uint8_t*) img_a.data(), img_a.size(), ia, derr) &&
+-                        basalt::vision::decode_image((const uint8_t*) img_b.data(), img_b.size(), ib, derr)) {
+-                        basalt::vision::Geometry geo;
+-                        geo.max_tokens = (int) o.vision_resident;
+-                        const basalt::vision::Size sz = basalt::vision::fit_size(ib.w, ib.h, geo);
+-                        const basalt::vision::Image ca = basalt::vision::to_canvas(ia, sz);
+-                        const basalt::vision::Image cb = basalt::vision::to_canvas(ib, sz);
+-                        std::vector<uint8_t> pair_rgb;
+-                        pair_rgb.reserve(ca.rgb.size() + cb.rgb.size());
+-                        pair_rgb.insert(pair_rgb.end(), ca.rgb.begin(), ca.rgb.end());
+-                        pair_rgb.insert(pair_rgb.end(), cb.rgb.begin(), cb.rgb.end());
+-                        basalt::vision::patchify_video(pair_rgb, 2, sz, geo, s.patches);
+-                        s.canvas_w = sz.w;
+-                        s.canvas_h = sz.h;
+-                        s.grid_nx = sz.w / (geo.patch * geo.merge);
+-                        s.grid_ny = sz.h / (geo.patch * geo.merge);
+-                        s.patches_ready = true;
+-                    }
+-                }
+-                if (!s.patches_ready) {
+-                    s.img = std::move(img_a);
+-                    s.img2 = std::move(img_b);
+-                }
+-                uint64_t seq;
+-                {
+-                    std::lock_guard<std::mutex> lk(sess_in_mu);
+-                    seq = ++sess_in_seq;
+-                    sess_in[seq] = std::move(s);
+-                    while (sess_in.size() > 256) sess_in.erase(sess_in.begin());
+-                }
+-                std::lock_guard<std::mutex> lk(in_mu);
+-                in_lines.push_back("SESSFRAME @" + std::to_string(seq));
+-                in_cv.notify_one();
++                s.img = std::move(img_a);
++                s.img2 = std::move(img_b);
++                queue_frame(std::move(s));
+                 continue;
+             }
+             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index e0d3be6..881bcc1 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -346,6 +346,55 @@ std::string bmp_wrap(const std::string& rgb, int w, int h) {
+ 
+ }  // namespace
+ 
++void SessionRuntime::encode_frame(SessIn& in, basalt::model::ModelSession& target) {
++    const auto start = std::chrono::steady_clock::now();
++    auto& frame = in.frame;
++    const char* prefix = in.is_pair ? "SESS_FRAME_PAIR: " : "SESS_FRAME: ";
++    if (in.fmt == 0) {
++        const int64_t pixels = (int64_t) in.w * in.h;
++        if (pixels > basalt::vision::kMaxImagePixels || (int64_t) in.img.size() != pixels * 3 ||
++            (in.is_pair && in.img2.size() != in.img.size())) {
++            in.error = std::string(prefix) + "RGB size mismatch";
++            return;
++        }
++        in.img = bmp_wrap(in.img, in.w, in.h);
++        if (in.is_pair) in.img2 = bmp_wrap(in.img2, in.w, in.h);
++    }
++    frame.rows = std::make_shared<std::vector<float>>();
++    basalt::model::ImageGrid grid;
++    const auto* first = (const uint8_t*) in.img.data();
++    const auto result = in.is_pair
++        ? target.encode_image_pair(first, in.img.size(), (const uint8_t*) in.img2.data(), in.img2.size(),
++                                   *frame.rows, frame.n_rows, grid)
++        : target.encode_image(first, in.img.size(), *frame.rows, frame.n_rows, grid);
++    if (!result.ok()) {
++        in.error = std::string(prefix) + "encode failed: " + result.message;
++        return;
++    }
++    frame.nx = grid.nx;
++    frame.ny = grid.ny;
++    const int64_t shape[3] = {frame.n_rows, grid.nx, grid.ny};
++    frame.hash = fnv1a(shape, sizeof shape);
++    frame.hash = fnv1a(frame.rows->data(), frame.rows->size() * sizeof(float), frame.hash);
++    in.encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++}
++
++void SessionRuntime::run_vision(std::stop_token stop) {
++    std::unique_lock<std::mutex> lock(sess_in_mu);
++    while (sess_vision_cv.wait(lock, stop, [&] { return sess_vision_job != nullptr; })) {
++        auto input = sess_vision_job;
++        lock.unlock();
++        try {
++            encode_frame(*input, *sessions_[0]);
++        } catch (const std::exception& ex) {
++            input->error = std::string("SESS_FRAME: ") + ex.what();
++        }
++        lock.lock();
++        sess_vision_job.reset();
++        sess_vision_cv.notify_all();
++    }
++}
++
+ Flow SessionRuntime::sess_command(const std::string& l) {
+     auto err = [&](const std::string& why) {
+         std::printf("ERR %s\n", why.c_str());
+@@ -379,18 +428,18 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         std::fflush(stdout);
+         return Flow::next;
+     }
+-    if (!sess.active && l.rfind("SESSSTART ", 0) != 0) return err("SESS: no session; SESS_START first");
+     if (l.rfind("SESSFRAME ", 0) == 0) {
+-        sess_stop.store(false);   // a new frame is new user intent: it clears a pending interrupt
+         SessIn in;
+         {
+             const uint64_t seq = std::strtoull(l.c_str() + 11, nullptr, 10);   // "SESSFRAME @seq"
+             std::lock_guard<std::mutex> lk(sess_in_mu);
+             const auto it = sess_in.find(seq);
+             if (it == sess_in.end()) return err("SESS_FRAME: unknown frame sequence");
+-            in = std::move(it->second);
++            in = std::move(*it->second);
+             sess_in.erase(it);
+         }
++        if (!sess.active) return err("SESS: no session; SESS_START first");
++        sess_stop.store(false);
+         if (in.text.empty() || in.text.back() == o.image_pad_id || (o.video_pad_id >= 0 && in.text.back() == o.video_pad_id))
+             return err("SESS_FRAME: the frame must close with text, not an image pad");
+         if (sess.vision_start < 0) {
+@@ -402,46 +451,9 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             sess.vision_start = vs[0];
+             sess.vision_end = ve[0];
+         }
+-        const auto t0 = std::chrono::steady_clock::now();
+-        std::vector<float> rows;
+-        int n_rows = 0;
+-        basalt::model::ImageGrid grid;
+-        if (in.is_pair) {
+-            if (in.patches_ready) {
+-                if (const auto r = session().encode_patches(in.patches, in.canvas_w, in.canvas_h, rows); !r.ok())
+-                    return err("SESS_FRAME_PAIR: encode_patches failed: " + r.message);
+-                grid = {in.grid_nx, in.grid_ny};
+-                n_rows = grid.nx * grid.ny;
+-            } else {
+-                std::string enc_a, enc_b;
+-                const std::string* ba = &in.img;
+-                const std::string* bb = &in.img2;
+-                if (in.fmt == 0) {
+-                    const int64_t expect = (int64_t) in.w * in.h * 3;
+-                    if ((int64_t) in.img.size() != expect || (int64_t) in.img2.size() != expect)
+-                        return err("SESS_FRAME_PAIR: RGB size mismatch");
+-                    enc_a = bmp_wrap(in.img, in.w, in.h);
+-                    enc_b = bmp_wrap(in.img2, in.w, in.h);
+-                    ba = &enc_a;
+-                    bb = &enc_b;
+-                }
+-                if (const auto r = session().encode_image_pair(
+-                        (const uint8_t*) ba->data(), ba->size(),
+-                        (const uint8_t*) bb->data(), bb->size(),
+-                        rows, n_rows, grid); !r.ok())
+-                    return err("SESS_FRAME_PAIR: encode failed: " + r.message);
+-            }
+-        } else {
+-            std::string encoded;
+-            const std::string* bytes = &in.img;
+-            if (in.fmt == 0) {
+-                if ((int64_t) in.img.size() != (int64_t) in.w * in.h * 3) return err("SESS_FRAME: RGB size mismatch");
+-                encoded = bmp_wrap(in.img, in.w, in.h);
+-                bytes = &encoded;
+-            }
+-            if (const auto r = session().encode_image((const uint8_t*) bytes->data(), bytes->size(), rows, n_rows, grid); !r.ok())
+-                return err("SESS_FRAME: encode failed: " + r.message);
+-        }
++        if (!in.frame.rows && in.error.empty()) encode_frame(in, session());
++        if (!in.error.empty()) return err(in.error);
++        const int n_rows = in.frame.n_rows;
+         if (!in.pre_text.empty()) sess.ids.insert(sess.ids.end(), in.pre_text.begin(), in.pre_text.end());
+         const int64_t at = (int64_t) sess.ids.size() + 1;
+         const int32_t pad_id = (in.is_pair && o.video_pad_id >= 0) ? (int32_t) o.video_pad_id : (int32_t) o.image_pad_id;
+@@ -449,21 +461,13 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         sess.ids.insert(sess.ids.end(), (size_t) n_rows, pad_id);
+         sess.ids.push_back(sess.vision_end);
+         sess.ids.insert(sess.ids.end(), in.text.begin(), in.text.end());
+-        SessFrame f;
+-        f.at = at;
+-        f.n_rows = n_rows;
+-        f.nx = grid.nx;
+-        f.ny = grid.ny;
+-        f.rows = std::make_shared<std::vector<float>>(std::move(rows));
+-        const int64_t g[3] = {n_rows, grid.nx, grid.ny};
+-        f.hash = fnv1a(g, sizeof g);
+-        f.hash = fnv1a(f.rows->data(), f.rows->size() * sizeof(float), f.hash);
+-        sess.frames.push_back(std::move(f));
+-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+-        std::printf("SESS_FRAME_OK 0 %lld %d %.1f\n", (long long) sess.ids.size(), n_rows, ms);
++        in.frame.at = at;
++        sess.frames.push_back(std::move(in.frame));
++        std::printf("SESS_FRAME_OK 0 %lld %d %.1f\n", (long long) sess.ids.size(), n_rows, in.encode_ms);
+         std::fflush(stdout);
+         return Flow::next;
+     }
++    if (!sess.active && l.rfind("SESSSTART ", 0) != 0) return err("SESS: no session; SESS_START first");
+     if (l.rfind("SESSUSER ", 0) == 0) {
+         if (l.find("keep_stop=1") == std::string::npos)
+             sess_stop.store(false);   // the gateway's structural header append keeps a pending interrupt
+@@ -531,7 +535,19 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     }
+     line = "GEN " + std::to_string(max_new) + keys + " @" + std::to_string(seq);
+     SessionRequest request(*this);
++    const bool overlap = !start && o.vision_resident > 0 && active_slot() == 0 && !batch_on() && session().reads_patches();
++    if (overlap) {
++        if (!sess_vision_worker_.joinable())
++            sess_vision_worker_ = std::jthread([this](std::stop_token stop) { run_vision(stop); });
++        std::lock_guard<std::mutex> lock(sess_in_mu);
++        sess_vision_open = true;
++    }
+     const Flow flow = request.execute();
++    if (overlap) {
++        std::unique_lock<std::mutex> lock(sess_in_mu);
++        sess_vision_open = false;
++        sess_vision_cv.wait(lock, [&] { return !sess_vision_job; });
++    }
+     sess_fresh = false;
+     if (flow != Flow::next) return flow;
+     if (!request.was_cancelled()) {
+diff --git a/src/program/serve/session_runtime.hpp b/src/program/serve/session_runtime.hpp
+index 7827275..c23f1d2 100644
+--- a/src/program/serve/session_runtime.hpp
++++ b/src/program/serve/session_runtime.hpp
+@@ -176,6 +176,9 @@ private:
+     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
+     basalt::model::LoadedModel& model_;
+     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
++    std::jthread sess_vision_worker_;
++    void encode_frame(SessIn& in, basalt::model::ModelSession& target);
++    void run_vision(std::stop_token stop);
+     int active_ = 0;
+     bool in_window_ = false;   ///< next_batch_window runs: a write from a session in it holds every slot (no window nests)
+ };
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index e562865..e4281b9 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -440,15 +440,17 @@ public:
+         std::vector<int32_t> pre_text;   ///< optional prefix tokens before <|vision_start|> (e.g. "<12.4 seconds>")
+         std::vector<int32_t> text;       ///< the frame's closing text, tokenized
+         bool is_pair = false;
+-        // Pre-decoded & patchified on the stdin reader thread while GPU finishes previous step decode
+-        bool patches_ready = false;
+-        int canvas_w = 0, canvas_h = 0;
+-        int grid_nx = 0, grid_ny = 0;
+-        std::vector<float> patches;
++        SessFrame frame;
++        std::string error;
++        double encode_ms = 0;
+     };
+     std::mutex sess_in_mu{};
+-    std::map<uint64_t, SessIn> sess_in{};
++    std::map<uint64_t, std::shared_ptr<SessIn>> sess_in{};
+     uint64_t sess_in_seq{};
++    std::condition_variable_any sess_vision_cv;
++    std::shared_ptr<SessIn> sess_vision_job;
++    bool sess_vision_open = false;
++    void queue_frame(SessIn frame);
+     // ---- the slots: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
+     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
+     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>
+diff --git a/tests/program/sess_stream_test.py b/tests/program/sess_stream_test.py
+index 57abf2f..da34f8f 100644
+--- a/tests/program/sess_stream_test.py
++++ b/tests/program/sess_stream_test.py
+@@ -14,14 +14,17 @@ import argparse
+ import json
+ import subprocess
+ import sys
++import threading
+ import time
+ from pathlib import Path
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ sys.path.insert(0, str(ROOT / "tools"))
++sys.path.insert(0, str(ROOT))
+ 
+ import model_file  # noqa: E402
+ import tokenizer as ST  # noqa: E402
++from serve.engine.process_sess import SessClient, SessError  # noqa: E402
+ 
+ SCHEMA = json.dumps({"kind": "json_schema", "schema": {"type": "object", "properties": {
+     "summary": {"type": "string"}, "changed": {"type": "boolean"}},
+@@ -150,6 +153,35 @@ def frame_rgb(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+     return bytes(color) * (w * h)
+ 
+ 
++def check_prefetch(engine: Engine) -> None:
++    client = SessClient(engine.p.stdin, threading.Lock(), engine.p.stdout.readline)
++    red = frame_rgb(256, 256, (200, 30, 30))
++    green = frame_rgb(256, 256, (30, 200, 30))
++    for invalid in (True, False):
++        client.user("Describe the scene again, in JSON.")
++        client.step_send(64, temperature=0)
++        seen = 0
++        while True:
++            reply = client.step_line()
++            if reply[0] == "SESS_DONE":
++                break
++            assert reply[0] == "T", reply
++            seen += 1
++            if seen == 1:
++                client.frame_pair_send(red, green[:-1] if invalid else green, 256, 256, FRAME_CLOSE,
++                                       pre_text="\n<|im_start|>user\n", fmt=0)
++        assert seen > 0
++        try:
++            _, tokens, elapsed = client.frame_pair_recv()
++        except SessError as error:
++            assert invalid and "RGB size mismatch" in str(error), error
++        else:
++            assert not invalid and tokens == 64 and elapsed > 0
++    ids, _ = client.step(64, temperature=0)
++    assert "summary" in first_json(engine.tok.decode(ids))
++    print("prefetch: ordered replies, malformed pair recovery and next step OK")
++
++
+ def main() -> int:
+     ap = argparse.ArgumentParser()
+     ap.add_argument("engine")
+@@ -220,6 +252,7 @@ def main() -> int:
+         assert "summary" in obj and "changed" in obj, f"post-interrupt grammar leaked: {obj}"
+         print(f"post-interrupt step tokens={len(ids4)} valid JSON")
+ 
++        check_prefetch(e)
+         e.send("SESS_END")
+         f = e.read().split()
+         assert f[0] == "SESS_END_OK", "SESS_END did not answer OK"
+@@ -233,4 +266,4 @@ def main() -> int:
+ 
+ 
+ if __name__ == "__main__":
+-    sys.exit(main())
+\ No newline at end of file
++    sys.exit(main())
+-- 
+2.54.0.windows.1
+

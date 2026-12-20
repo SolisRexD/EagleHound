@@ -1,7 +1,7 @@
 From f58aa052cf538fcf1d96ed2970de36e339ac001a Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Sat, 19 Dec 2026 22:55:20 +0800
-Subject: [PATCH 8/8] fix(stream): open <|im_start|>user header after
+Subject: [PATCH 08/10] fix(stream): open <|im_start|>user header after
  SESS_COMPACT so post-compact turns stay in-role
 
 ---

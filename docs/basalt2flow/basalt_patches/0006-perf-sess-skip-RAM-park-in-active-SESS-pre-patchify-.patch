@@ -1,7 +1,7 @@
 From 49e01578025096979add9b725878f6d659ab08a7 Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Sat, 19 Dec 2026 21:56:20 +0800
-Subject: [PATCH 6/8] perf(sess): skip RAM park in active SESS, pre-patchify
+Subject: [PATCH 06/10] perf(sess): skip RAM park in active SESS, pre-patchify
  pairs on reader thread, and add 1-step prefetch
 
 ---

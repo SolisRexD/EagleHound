@@ -1,7 +1,7 @@
 From 548c2f7579aa6dd43f42372de0b53c3944cdfc39 Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Sat, 19 Dec 2026 17:39:50 +0800
-Subject: [PATCH 3/8] serve: WebSocket streaming session gateway
+Subject: [PATCH 03/10] serve: WebSocket streaming session gateway
  (/v1/stream/session)
 
 A stdlib RFC6455 codec (serve/ws.py) upgrades the existing ThreadingHTTPServer handler; serve/stream.py runs one persistent SESS session per connection on two threads (a reader that takes control frames and calls the out-of-band SESS_INTERRUPT at once, a worker holding the Router turn and service fifo), with a send lock, the same auth as the HTTP routes, ping/pong and a 16 MiB frame cap. Frames arrive as binary RGB/JPEG (no base64), replies stream through the shared Detokenizer + OutputParser pipeline as text_delta/tool_call/turn_finished/metrics. The engine routes T/SESS_/ERR lines to a per-session queue so a dead connection cannot steal a live one's replies; a step reads to SESS_DONE past its stop token; the gateway opens the assistant turn when needed and renders effort switches as tail turns (--tail-role-token) that keep the root anchor and a pending interrupt (keep_stop). Verified on one RTX 5090: 220 real screen frames over the WS with two compacts, e2e p50 94 ms / p95 125 ms, a mid-decode interjection interrupt finishing cancel in 93 ms with a coherent re-answer; the serve suite passes (2500) plus the new gateway tests.
