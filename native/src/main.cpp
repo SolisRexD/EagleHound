@@ -6,6 +6,7 @@
 #include "profile.hpp"
 #include "recorder.hpp"
 #include "ring_buffer.hpp"
+#include "session_policy.hpp"
 #include "window_target.hpp"
 #include "ws_client.hpp"
 
@@ -79,8 +80,7 @@ struct CliArgs {
     std::filesystem::path run_dir;
     int monitor_override = -1;
     int max_side_override = 0;
-    int max_new_override = 0;
-    int compact_every_override = -1;
+    std::map<std::string, std::string> session_options;
     int pair_mode_override = -1;
     int prefetch_override = -1;
     bool live_input = false;  // default false = dry-run shadow mode for safety!
@@ -91,6 +91,7 @@ struct CliArgs {
     std::string brain_key_override;
     std::string brain_model_override;
     int synthetic_turns = 0;
+    bool synthetic_stdin = false;
     int calibrate_mouse_dx = 0;
     bool record = false;
     bool record_only = false;
@@ -122,7 +123,12 @@ void print_usage() {
         << "                            Stops on minimize, hide, close, title mismatch or crop/size change.\n"
         << "  --max-side <px>           Override normal tier max side\n"
         << "  --max-new <tokens>        Override max generated tokens per turn\n"
-        << "  --compact-every <N>       Override auto-compact frame interval\n"
+        << "  --context-tokens <N>      KV capacity (default: ready.context_tokens or 32768)\n"
+        << "  --token-watermark <N>     Preflight KV limit (0 = auto, 28000/56000 at 32K/64K)\n"
+        << "  --memory-write-hz <Hz>    Long-term visual samples only (default 3, 0 = transient only)\n"
+        << "  --vision-keep <W>         Maximum retained visual packets (default 32)\n"
+        << "  --vision-eviction <mode>  auto (ready.capabilities), on (require), off (legacy)\n"
+        << "  --reset-mode <mode>       compact (default) or soft_reset on KV pressure\n"
         << "  --single-frame            Disable 2-frame wpatch2 pair mode\n"
         << "  --no-prefetch             Disable 1-step eager frame_pair prefetch overlap\n"
         << "  --live-input              ENABLE REAL OS KEYBOARD/MOUSE/GAMEPAD INJECTION (default: dry-run shadow)\n"
@@ -133,6 +139,7 @@ void print_usage() {
         << "  --no-gamepad              Disable ViGEmBus virtual Xbox 360 gamepad attachment\n"
         << "  --calibrate-mouse <dx>    Wait 3s then send smooth relative mouse sweep of <dx> counts to calibrate FPS/MC sensitivity\n"
         << "  --synthetic <N>           Send N synthetic motion pairs and exit (for E2E testing)\n"
+        << "  --synthetic-stdin         Allow piped user interjections during --synthetic\n"
         << "  --record-only             Human demo, no inference. Requires explicit --window.\n"
         << "  --record                  Shadow DAgger: --window + control profile, no OS injection.\n"
         << "                            F9 start/split, F10 mark, F12 or focus loss ends. Avoid private content.\n"
@@ -170,8 +177,13 @@ bool parse_args(int argc, wchar_t** argv, CliArgs& a) {
             a.window_override = title;
         }
         else if (arg == "--max-side") a.max_side_override = std::atoi(next().c_str());
-        else if (arg == "--max-new") a.max_new_override = std::atoi(next().c_str());
-        else if (arg == "--compact-every") a.compact_every_override = std::atoi(next().c_str());
+        else if (arg == "--max-new" || arg == "--context-tokens" || arg == "--token-watermark" ||
+                 arg == "--memory-write-hz" || arg == "--vision-keep" || arg == "--vision-eviction" ||
+                 arg == "--reset-mode" || arg == "--compact-every") {
+            auto key = arg.substr(2);
+            std::replace(key.begin(), key.end(), '-', '_');
+            a.session_options[key] = next();
+        }
         else if (arg == "--single-frame") a.pair_mode_override = 0;
         else if (arg == "--pair") a.pair_mode_override = 1;
         else if (arg == "--no-prefetch") a.prefetch_override = 0;
@@ -183,6 +195,7 @@ bool parse_args(int argc, wchar_t** argv, CliArgs& a) {
         else if (arg == "--brain-key") a.brain_key_override = next();
         else if (arg == "--brain-model") a.brain_model_override = next();
         else if (arg == "--synthetic") a.synthetic_turns = std::atoi(next().c_str());
+        else if (arg == "--synthetic-stdin") a.synthetic_stdin = true;
         else if (arg == "--calibrate-mouse") a.calibrate_mouse_dx = std::atoi(next().c_str());
         else if (arg == "--run-dir") a.run_dir = next_wide();
         else if (arg == "--record") a.record = true;
@@ -207,6 +220,10 @@ bool parse_args(int argc, wchar_t** argv, CliArgs& a) {
             std::cerr << "[ERROR] unrecognized argument; see --help\n";
             return false;
         }
+    }
+    if (a.synthetic_stdin && (a.synthetic_turns <= 0 || GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE)) {
+        std::cerr << "[ERROR] --synthetic-stdin requires --synthetic and a stdin pipe\n";
+        return false;
     }
     if (a.record && a.record_only) {
         std::cerr << "[ERROR] choose --record or --record-only, not both\n";
@@ -383,8 +400,13 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
     }
-    if (args.max_new_override > 0) profile.inference.max_new = args.max_new_override;
-    if (args.compact_every_override >= 0) profile.inference.compact_every = args.compact_every_override;
+    for (const auto& [key, value] : args.session_options) {
+        if (!eh::set_session_option(profile.inference, key, value, err)) {
+            std::cerr << "[ERROR] " << err << "\n";
+            return 1;
+        }
+    }
+    const auto& inference = profile.inference;
     if (args.pair_mode_override >= 0) profile.capture.pair_mode = (args.pair_mode_override != 0);
     if (args.prefetch_override >= 0) profile.capture.prefetch = (args.prefetch_override != 0);
     if (!args.focus_guard_override.empty()) profile.focus_guard = args.focus_guard_override;
@@ -420,6 +442,11 @@ int wmain(int argc, wchar_t** argv) {
         args.run_dir.empty() ? (std::filesystem::path("runs") / ("native_" + now_stamp())) : args.run_dir;
     std::filesystem::create_directories(run_dir);
     std::ofstream jsonl_out(run_dir / "transcript.jsonl", std::ios::binary);
+    std::ofstream memory_out(run_dir / "memory.jsonl", std::ios::binary);
+    if (!memory_out) {
+        std::cerr << "[ERROR] cannot open memory.jsonl in run directory\n";
+        return 1;
+    }
     std::ofstream md_out(run_dir / "transcript.md", std::ios::binary);
     md_out << "# EagleHound Native Transcript (" << profile.name << " | mode=" << profile.mode << " | " << now_hms() << ")\n\n";
     md_out.flush();
@@ -456,7 +483,6 @@ int wmain(int argc, wchar_t** argv) {
               << " | pair=" << (profile.capture.pair_mode ? "ON(wpatch2)" : "OFF")
               << " | prefetch=" << (profile.capture.prefetch ? "ON" : "OFF")
               << " | tiers=" << profile.capture.fast_max_side << "/" << profile.capture.max_side << "/" << profile.capture.detail_max_side
-              << " | compact=" << profile.inference.compact_every
               << " | max_new=" << profile.inference.max_new << "\n";
     std::cout << "[INIT] Connecting to " << args.url << " ...\n";
     if (!ws.connect(args.url, args.api_key, err)) {
@@ -482,6 +508,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     std::string ready_msg;
+    eh::SessionPolicy policy;
     bool closed = false;
     while (true) {
         if (!ws.recv_text(ready_msg, closed, err)) {
@@ -490,8 +517,21 @@ int wmain(int argc, wchar_t** argv) {
         }
         auto kind = eh::json::get_string(ready_msg, "type").value_or("");
         if (kind == "ready") {
-            auto root_len = eh::json::get_int(ready_msg, "root_len").value_or(0);
-            std::cout << "[READY] root_anchor=" << root_len << " tokens | transcript=" << (run_dir / "transcript.md").string() << "\n";
+            if (!policy.configure(inference, ready_msg, err)) {
+                std::cerr << "[ERROR] " << err << "\n";
+                return 1;
+            }
+            if (!policy.evict && inference.vision_eviction == "auto") {
+                std::cerr << "[WARN] ready lacks evict_vision; legacy KV mode, memory_write_hz and vision_keep inactive\n";
+            }
+            std::cout << "[READY] root_anchor=" << policy.root << " | context_tokens=" << policy.context
+                      << " | token_watermark=" << policy.watermark << " | reset=" << inference.reset_mode
+                      << " | decisions=event-driven | evict_vision=" << (policy.evict ? "on" : "off")
+                      << " | memory_write_hz=" << (policy.evict ? std::to_string(inference.memory_write_hz) : "inactive")
+                      << " | vision_keep=" << inference.vision_keep
+                      << " | prefetch=" << (!profile.capture.prefetch || !profile.capture.pair_mode ? "off" :
+                                             policy.evict ? "local-jpeg" : "wire")
+                      << " | transcript=" << (run_dir / "transcript.md").string() << "\n";
             break;
         }
         if (kind == "error") {
@@ -507,17 +547,24 @@ int wmain(int argc, wchar_t** argv) {
 
     eh::FrameRingBuffer ring((size_t)profile.capture.ring_buffer_frames);
     std::atomic<uint64_t> captured_count{0};
-    uint64_t active_observation = 0, prefetched_observation = 0;
+    uint64_t active_observation = 0;
     std::atomic<int> desired_tier{(int)eh::ViewTier::Normal};
     std::atomic<int> revert_after_detail{-1};  // >=0: revert to this tier after 1 detail frame
 
     std::mutex state_mu;
     std::condition_variable state_cv;
     bool turn_in_flight = false;
-    bool prefetched_in_pipe = false;     // true when next frame_pair was already sent during current decode!
+    bool interrupted = false;
+    bool input_confirmed = false;
+    bool fresh_window = true;
+    bool retain_latest = false;
+    double sample_time = 0;
+    int visual_steps = 0, retained_writes = 0;
+    std::string pending_ack;
+    SteadyClock::time_point ack_deadline;
+    std::atomic<bool> session_failed{false};
+    eh::MemoryWriteClock memory_clock(inference.memory_write_hz);
     eh::PrefetchClock prefetch;
-    int aborted_finishes = 0;
-    int frames_since_compact = 0;
     int turn_counter = 0;
     bool user_turn_open = true;
     std::string current_turn_text;
@@ -534,33 +581,51 @@ int wmain(int argc, wchar_t** argv) {
     double sent_jpeg_ms = 0.0;
     size_t sent_payload_bytes = 0;
     int last_vis_tokens = 0;
-    int64_t last_prompt_tokens = 0;
+    int64_t output_reserve = 0;
     SteadyClock::time_point step_sent_at = SteadyClock::now();
     SteadyClock::time_point last_turn_finished_at = SteadyClock::now();
     double frame_ack_ms = 0.0;
     std::atomic<int> completed_turns{0};
     std::map<std::string, int> recent_act_counts;
 
+    auto fail_session = [&](const std::string& message) {
+        if (!session_failed.exchange(true)) std::cerr << "[ERROR] " << message << "\n";
+        g_stop.store(true);
+        state_cv.notify_all();
+        return false;
+    };
+    auto save_memory_locked = [&](std::string_view kind, std::string_view value) {
+        memory_out << "{\"type\":" << eh::json::quote(kind) << ",\"turn_id\":" << turn_counter
+                   << ",\"text\":" << eh::json::quote(value) << "}\n";
+        memory_out.flush();
+        if (!memory_out) fail_session("cannot write memory.jsonl");
+    };
+    auto expect_ack_locked = [&](const std::string& kind) {
+        pending_ack = kind;
+        ack_deadline = SteadyClock::now() + std::chrono::seconds(10);
+    };
     auto can_prefetch_locked = [&]() {
         const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
                                   (turn_counter + 1) % profile.planner.plan_every == 0;
-        const auto& cfg = profile.inference;
         return profile.capture.prefetch && profile.capture.pair_mode && turn_in_flight &&
-               !prefetched_in_pipe && pending_user_msgs.empty() && !expect_user_reply &&
-               !aborted_finishes && !next_is_plan &&
-               (cfg.compact_every <= 0 || frames_since_compact < cfg.compact_every) &&
-               (cfg.token_watermark <= 0 || last_prompt_tokens < std::max(1024, cfg.token_watermark - 1500));
+               input_confirmed && pending_ack.empty() && pending_user_msgs.empty() && !expect_user_reply &&
+               !interrupted && !next_is_plan;
     };
     auto request_prefetch_locked = [&]() {
         if (!can_prefetch_locked()) return;
         prefetch.deadline = SteadyClock::now();
         state_cv.notify_one();
     };
-    auto wait_for_frame_slot = [&](std::unique_lock<std::mutex>& lock) {
-        while (turn_in_flight && !g_stop.load()) {
+    auto wait_for_slot = [&](std::unique_lock<std::mutex>& lock, bool allow_prefetch = false) {
+        while ((turn_in_flight || !pending_ack.empty()) && !g_stop.load()) {
             const auto now = SteadyClock::now();
-            if (prefetch.take(now) && can_prefetch_locked()) return true;
-            state_cv.wait_until(lock, std::min(prefetch.deadline, now + std::chrono::milliseconds(10)));
+            if (args.synthetic_turns > 0 && turn_in_flight && now - step_sent_at >= std::chrono::seconds(15))
+                return fail_session("timeout waiting for turn_finished");
+            if (!pending_ack.empty() && now >= ack_deadline)
+                return fail_session("timeout waiting for " + pending_ack);
+            if (allow_prefetch && prefetch.take(now) && can_prefetch_locked()) return true;
+            const auto tick = now + std::chrono::milliseconds(10);
+            state_cv.wait_until(lock, allow_prefetch ? std::min(prefetch.deadline, tick) : tick);
         }
         return false;
     };
@@ -598,6 +663,7 @@ int wmain(int argc, wchar_t** argv) {
         capture_thread = std::thread([&] {
             try {
                 recorder->run(g_stop, [&](eh::CapturedFrame&& frame) {
+                    ++captured_count;
                     frame.t_sec = elapsed_sec();
                     frame.grid = eh::compute_grid_bgra(frame.bgra.data(), frame.width, frame.height);
                     ring.push(std::move(frame));
@@ -618,7 +684,7 @@ int wmain(int argc, wchar_t** argv) {
                   << " normal=" << capturer.target_width(eh::ViewTier::Normal) << "x" << capturer.target_height(eh::ViewTier::Normal)
                   << " detail=" << capturer.target_width(eh::ViewTier::Detail) << "x" << capturer.target_height(eh::ViewTier::Detail)
                   << " @ " << profile.capture.capture_fps << "Hz\n";
-        std::cout << "[TIP] 终端输入中文回车可随时实时插话打断；F12 急停输入；Ctrl+C 安全退出。\n\n";
+        std::cout << "[TIP] 终端输入中文回车可实时插话；/landmark 内容 可单独记地标；F12 急停输入；Ctrl+C 安全退出。\n\n";
 
         capture_thread = std::thread([&]() {
             std::string cerr;
@@ -667,9 +733,8 @@ int wmain(int argc, wchar_t** argv) {
         });
     }
 
-    // Background console stdin interjection thread (live mode only)
     std::thread stdin_thread;
-    if (!recorder && args.synthetic_turns <= 0) {
+    if (!recorder && (args.synthetic_turns <= 0 || args.synthetic_stdin)) {
         stdin_thread = std::thread([&]() {
             std::string line;
             while (!g_stop.load() && std::getline(std::cin, line)) {
@@ -682,14 +747,17 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
+                    if (line.starts_with("/landmark ")) {
+                        const auto landmark = eh::utf8_truncate_chars(line.substr(10), 80);
+                        if (memory.add_landmark(landmark)) save_memory_locked("landmark", landmark);
+                        continue;
+                    }
                     pending_user_msgs.push(line);
                     prefetch.finish();
-                    if (turn_in_flight) {
-                        ++aborted_finishes;
-                        turn_in_flight = false;
-                        current_turn_text.clear();
+                    if (turn_in_flight && !interrupted) {
+                        interrupted = true;
                         std::string ierr;
-                        ws.send_text("{\"type\":\"interrupt\"}", ierr);
+                        if (!ws.send_text("{\"type\":\"interrupt\"}", ierr)) fail_session(ierr);
                     }
                 }
                 state_cv.notify_one();
@@ -704,21 +772,33 @@ int wmain(int argc, wchar_t** argv) {
         bool ws_closed = false;
         while (!g_stop.load()) {
             if (!ws.recv_text(msg, ws_closed, rerr)) {
-                if (!g_stop.load()) {
-                    std::cerr << "\n[WS CLOSED] " << (ws_closed ? "server closed" : rerr) << "\n";
-                    g_stop.store(true);
-                    state_cv.notify_all();
-                }
+                if (!g_stop.load()) fail_session(ws_closed ? "server closed" : rerr);
                 break;
             }
             const std::string kind = eh::json::get_string(msg, "type").value_or("");
-            if (kind == "frame_ok") {
+            if (kind == "frame_ok" || kind == "user_ok") {
                 std::lock_guard<std::mutex> lk(state_mu);
+                const bool eager = pending_ack == "frame_ok" && kind == "frame_ok";
+                const auto pos = eh::json::get_int(msg, "pos");
+                if (eager) {
+                    if (turn_in_flight || !pos || !policy.set_position(*pos)) {
+                        fail_session("invalid prefetched frame_ok position or order");
+                        break;
+                    }
+                    pending_ack.clear();
+                    state_cv.notify_all();
+                } else if (!turn_in_flight || input_confirmed || expect_user_reply != (kind == "user_ok") ||
+                           (pos && !policy.confirm_input(*pos, output_reserve))) {
+                    fail_session("unexpected input acknowledgement or insufficient output headroom: " + kind);
+                    break;
+                }
+                input_confirmed = true;
+                if (kind == "user_ok") continue;
                 const auto now = SteadyClock::now();
                 frame_ack_ms = std::chrono::duration<double, std::milli>(now - last_turn_finished_at).count();
                 last_jpeg_ms = sent_jpeg_ms;
                 last_payload_bytes = sent_payload_bytes;
-                if (!profile.planner.enabled && profile.inference.effort == "off" && !expect_user_reply) {
+                if (!profile.planner.enabled && inference.effort == "off") {
                     prefetch.frame_ready(now);
                     state_cv.notify_one();
                 }
@@ -726,10 +806,41 @@ int wmain(int argc, wchar_t** argv) {
                 last_vis_tokens = (int)eh::json::get_int(msg, "vis_tokens").value_or(0);
                 continue;
             }
-            if (kind == "user_ok" || kind == "compact_ok") continue;
+            if (kind == "compact_ok" || kind == "soft_reset_ok" || kind == "vision_evicted") {
+                std::lock_guard<std::mutex> lk(state_mu);
+                const auto pos = eh::json::get_int(msg, "pos");
+                if (pending_ack != kind || !pos || !policy.set_position(*pos)) {
+                    fail_session("unexpected " + kind + " or invalid KV pos");
+                    break;
+                }
+                if (kind == "vision_evicted") {
+                    const auto retained = eh::json::find_field_raw(msg, "retained");
+                    const auto evicted = eh::json::get_int(msg, "evicted");
+                    if (!retained || !evicted || *evicted < 0) {
+                        fail_session("vision_evicted missing retained/evicted");
+                        break;
+                    }
+                    if (retain_latest) ++retained_writes;
+                    jsonl_out << "{\"type\":\"vision_evicted\",\"turn_id\":" << turn_counter
+                              << ",\"sample_sec\":" << sample_time << ",\"pos\":" << policy.used
+                              << ",\"retain_latest\":" << (retain_latest ? "true" : "false")
+                              << ",\"retained\":" << *retained << ",\"evicted\":" << *evicted << "}\n";
+                } else {
+                    user_turn_open = true;
+                    fresh_window = true;
+                    prefetch.finish();
+                    jsonl_out << "{\"type\":" << eh::json::quote(kind) << ",\"turn_id\":" << turn_counter
+                              << ",\"pos\":" << policy.used << "}\n";
+                    std::cout << "[KV] " << kind << " pos=" << policy.used << "\n";
+                }
+                jsonl_out.flush();
+                pending_ack.clear();
+                state_cv.notify_all();
+                continue;
+            }
             if (kind == "reasoning_delta") {
                 std::lock_guard<std::mutex> lk(state_mu);
-                if (aborted_finishes > 0 || !turn_in_flight) continue;
+                if (interrupted || !turn_in_flight) continue;
                 current_turn_reasoning += eh::json::get_string(msg, "text").value_or("");
                 continue;
             }
@@ -741,7 +852,7 @@ int wmain(int argc, wchar_t** argv) {
             if (kind == "tool_call") {
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
-                    if (aborted_finishes > 0 || !turn_in_flight) continue;
+                    if (interrupted || !turn_in_flight) continue;
                     const bool first_tool = current_tool_args.empty();
                     current_tool_name = eh::json::get_string(msg, "name").value_or("act");
                     if (auto araw = eh::json::find_field_raw(msg, "arguments")) {
@@ -762,7 +873,7 @@ int wmain(int argc, wchar_t** argv) {
             if (kind == "text_delta") {
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
-                    if (aborted_finishes > 0 || !turn_in_flight) continue;
+                    if (interrupted || !turn_in_flight) continue;
                     const bool first_delta = current_turn_text.empty();
                     current_turn_text += eh::json::get_string(msg, "text").value_or("");
                     if (first_delta && !use_native_tools) request_prefetch_locked();
@@ -770,31 +881,17 @@ int wmain(int argc, wchar_t** argv) {
                 continue;
             }
             if (kind == "error") {
-                std::cerr << "\n[SERVER ERROR] " << eh::json::get_string(msg, "message").value_or(msg) << "\n";
-                std::lock_guard<std::mutex> lk(state_mu);
-                turn_in_flight = false;
-                prefetched_in_pipe = false;
-                prefetch.finish();
-                current_turn_text.clear();
-                current_turn_reasoning.clear();
-                current_tool_name.clear();
-                current_tool_args.clear();
-                state_cv.notify_all();
-                continue;
+                fail_session("server: " + eh::json::get_string(msg, "message").value_or(msg));
+                break;
             }
             if (kind == "turn_finished") {
                 const auto finished_at = SteadyClock::now();
                 eh::ActionCommand pending_action;
                 bool run_action = false;
                 std::lock_guard<std::mutex> lk(state_mu);
-                if (aborted_finishes > 0) {
-                    --aborted_finishes;
-                    current_turn_text.clear();
-                    current_turn_reasoning.clear();
-                    current_tool_name.clear();
-                    current_tool_args.clear();
-                    state_cv.notify_all();
-                    continue;
+                if (!turn_in_flight) {
+                    fail_session("unexpected turn_finished");
+                    break;
                 }
                 const double e2e_ms = std::chrono::duration<double, std::milli>(finished_at - step_sent_at).count();
                 const double wall_delta_ms = std::chrono::duration<double, std::milli>(finished_at - last_turn_finished_at).count();
@@ -813,20 +910,41 @@ int wmain(int argc, wchar_t** argv) {
 
                 std::string finish = "stop";
                 double pp_ms = 0.0, dec_ms = 0.0, tok_s = 0.0;
-                int64_t prompt_tokens = 0, gen_tokens = 0;
+                int64_t prompt_tokens = 0, gen_tokens = -1;
                 if (auto metrics_raw = eh::json::find_field_raw(msg, "metrics")) {
                     finish = eh::json::get_string(*metrics_raw, "finish").value_or("stop");
                     pp_ms = eh::json::get_double(*metrics_raw, "pp_ms").value_or(0.0);
                     dec_ms = eh::json::get_double(*metrics_raw, "dec_ms").value_or(0.0);
                     tok_s = eh::json::get_double(*metrics_raw, "tok_s").value_or(0.0);
                     prompt_tokens = eh::json::get_int(*metrics_raw, "prompt_tokens").value_or(0);
-                    gen_tokens = eh::json::get_int(*metrics_raw, "gen").value_or(0);
+                    gen_tokens = eh::json::get_int(*metrics_raw, "gen").value_or(-1);
                 }
-                if (prompt_tokens > 0) last_prompt_tokens = prompt_tokens;
+                if (!policy.finish(prompt_tokens, gen_tokens)) {
+                    fail_session("turn_finished outside KV context");
+                    break;
+                }
+                if (interrupted || finish == "cancel") {
+                    interrupted = false;
+                    expect_user_reply = false;
+                    prefetch.finish();
+                    state_cv.notify_all();
+                    continue;
+                }
+                if (!expect_user_reply && policy.evict) {
+                    retain_latest = memory_clock.sample(sample_time);
+                    const std::string request = "{\"type\":\"evict_vision\",\"keep\":" +
+                        std::to_string(inference.vision_keep) + ",\"retain_latest\":" +
+                        (retain_latest ? "true}" : "false}");
+                    if (!ws.send_text(request, rerr)) {
+                        fail_session(rerr);
+                        break;
+                    }
+                    expect_ack_locked("vision_evicted");
+                }
                 prefetch.finish(pp_ms, dec_ms);
 
                 const eh::ParsedReply rep = eh::parse_observer_reply(raw);
-                memory.record_turn(rep);
+                if (memory.record_turn(rep)) save_memory_locked("landmark", eh::utf8_truncate_chars(rep.landmark, 80));
 
                 // Model-driven dynamic resolution switch ("fast"/"f" | "normal"/"n" | "detail"/"d" | "detail_once"/"d1")
                 if (!rep.view.empty()) {
@@ -890,6 +1008,8 @@ int wmain(int argc, wchar_t** argv) {
                           << ",\"gen\":" << gen_tokens
                           << ",\"tok_s\":" << tok_s
                           << ",\"prompt_tokens\":" << prompt_tokens
+                          << ",\"kv_tokens\":" << policy.used
+                          << ",\"visual_step\":" << (expect_user_reply ? "false" : "true")
                           << ",\"jpeg_ms\":" << last_jpeg_ms
                           << ",\"payload_bytes\":" << last_payload_bytes
                           << "}\n";
@@ -934,24 +1054,6 @@ int wmain(int argc, wchar_t** argv) {
                     std::fflush(stdout);
                 }
 
-                // Auto-compact check (only when no frame is prefetched ahead of compact)
-                if (!prefetched_in_pipe &&
-                    ((profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every) ||
-                     (profile.inference.token_watermark > 0 && prompt_tokens >= profile.inference.token_watermark))) {
-                    // In Dual-Brain Cerebellum mode, rewind cleanly with empty summary (~1ms); Brain's [ORDER] is injected on next frame!
-                    const std::string csum = is_dual_brain ? std::string() : memory.render((size_t)profile.inference.compact_max_chars);
-                    std::string cerr;
-                    ws.send_text("{\"type\":\"compact\",\"summary\":" + eh::json::quote(csum) + "}", cerr);
-                    frames_since_compact = 0;
-                    last_prompt_tokens = 0;
-                    user_turn_open = true;
-                    if (!is_dual_brain) {
-                        std::printf("[%s | COMPACT] memory compressed (%zu bytes, prompt_tokens=%lld)\n",
-                                    ts.c_str(), csum.size(), (long long)prompt_tokens);
-                        std::fflush(stdout);
-                    }
-                }
-
                 completed_turns.fetch_add(1);
                 if (run_action) input_ctrl.apply(pending_action);
                 state_cv.notify_all();
@@ -977,23 +1079,51 @@ int wmain(int argc, wchar_t** argv) {
     SteadyClock::time_point last_brain_feed = SteadyClock::now() - std::chrono::seconds(10);
     uint64_t last_injected_order_ver = UINT64_MAX;
 
-    auto build_cerebellum_note = [&](bool after_compact_or_first) -> std::string {
-        if (!is_dual_brain) return "";
-        std::string note = "[K:" + input_ctrl.describe_held_state() + "]";
-        const uint64_t ver = brain.order_version();
-        if (after_compact_or_first || ver != last_injected_order_ver) {
-            const std::string ord = brain.current_order();
-            if (!ord.empty()) note = "[ORDER:" + ord + "] " + note;
-            last_injected_order_ver = ver;
-        }
-        return note;
+    auto step_budget = [&](bool plan) {
+        return plan ? eh::SessionPolicy::step_tokens(profile.planner.plan_max_new, profile.planner.plan_effort)
+                    : eh::SessionPolicy::step_tokens(inference.max_new, inference.effort);
     };
 
-    auto pack_and_send_pair = [&](const eh::CapturedFrame& fa, const eh::CapturedFrame& fb,
-                                  bool open_user, bool is_prefetch,
-                                  const std::string& extra_note = "",
-                                  bool feed_brain_urgent = false,
-                                  const std::string& brain_status = "") -> bool {
+    auto reset_locked = [&](std::unique_lock<std::mutex>& lock, int64_t reservation) {
+        if (policy.root + reservation >= policy.watermark)
+            return fail_session("input and output cannot fit even at the KV root");
+        const size_t limit = inference.compact_max_chars;
+        const auto summary = is_dual_brain ? memory.render_anchors(limit) : memory.render(limit);
+        if (policy.root + int64_t(summary.size()) + 64 >= policy.context)
+            return fail_session("summary cannot fit in the KV context");
+        std::cout << "[KV] " << inference.reset_mode << " used=" << policy.used << " reserve=" << reservation
+                  << " watermark=" << policy.watermark << "\n";
+        save_memory_locked(inference.reset_mode, summary);
+        if (g_stop.load()) return false;
+        if (!ws.send_text("{\"type\":" + eh::json::quote(inference.reset_mode) +
+                          ",\"summary\":" + eh::json::quote(summary) + "}", err)) return fail_session(err);
+        expect_ack_locked(inference.reset_mode + "_ok");
+        wait_for_slot(lock);
+        return !g_stop.load();
+    };
+
+    auto send_step_locked = [&](bool plan, bool visual, int64_t input, bool confirmed) {
+        output_reserve = step_budget(plan);
+        if (!policy.fits(input + output_reserve)) return fail_session("insufficient KV space for step");
+        step_sent_at = SteadyClock::now();
+        if (!ws.send_text(plan ? plan_step_json : step_json, err)) return fail_session(err);
+        policy.reserve(input, output_reserve);
+        ++turn_counter;
+        turn_in_flight = true;
+        input_confirmed = confirmed;
+        expect_user_reply = !visual;
+        user_turn_open = false;
+        if (visual) {
+            ++visual_steps;
+            fresh_window = false;
+            sample_time = std::chrono::duration<double>(step_sent_at - session_t0).count();
+        }
+        return true;
+    };
+
+    auto encode_pair = [&](const eh::CapturedFrame& fa, const eh::CapturedFrame& fb,
+                           std::vector<uint8_t>& bin, double& jms, bool feed_brain_urgent,
+                           const std::string& brain_status) -> bool {
         err.clear();
         const auto tj0 = SteadyClock::now();
         std::vector<uint8_t> jpg_a, jpg_b;
@@ -1007,7 +1137,7 @@ int wmain(int argc, wchar_t** argv) {
                 return false;
             }
         }
-        const double jms = std::chrono::duration<double, std::milli>(SteadyClock::now() - tj0).count();
+        jms = std::chrono::duration<double, std::milli>(SteadyClock::now() - tj0).count();
         if (capture_failed.load()) {
             err = "capture stopped";
             return false;
@@ -1030,7 +1160,6 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
-        std::vector<uint8_t> bin;
         if (profile.capture.pair_mode) {
             const uint32_t len_a = (uint32_t)jpg_a.size();
             bin.resize(4 + jpg_a.size() + jpg_b.size());
@@ -1041,192 +1170,75 @@ int wmain(int argc, wchar_t** argv) {
             bin = std::move(jpg_b);
         }
 
-        std::string pre_text;
-        {
-            char tbuf[64];
-            std::snprintf(tbuf, sizeof(tbuf), "%s<%.1f seconds>", open_user ? "\n<|im_start|>user\n" : "", fb.t_sec);
-            pre_text = tbuf;
-            if (!extra_note.empty()) pre_text += " " + extra_note;
-        }
-
-        std::ostringstream fmeta;
-        if (profile.capture.pair_mode) {
-            fmeta << "{\"type\":\"frame_pair\",\"fmt\":\"jpeg\",\"w\":" << fb.width << ",\"h\":" << fb.height
-                  << ",\"pre_text\":" << eh::json::quote(pre_text)
-                  << ",\"text\":" << eh::json::quote(frame_close_text)
-                  << (is_prefetch ? ",\"prefetch\":true" : "") << "}";
-        } else {
-            fmeta << "{\"type\":\"frame\",\"fmt\":\"jpeg\",\"w\":" << fb.width << ",\"h\":" << fb.height
-                  << ",\"bytes\":" << bin.size()
-                  << ",\"text\":" << eh::json::quote(frame_close_text) << "}";
-        }
-        {
-            std::lock_guard<std::mutex> lk(state_mu);
-            if (is_prefetch && args.synthetic_turns <= 0 && !can_prefetch_locked()) return false;
-            if (!ws.send_text(fmeta.str(), err) || !ws.send_binary(bin.data(), bin.size(), err)) return false;
-            sent_jpeg_ms = jms;
-            sent_payload_bytes = bin.size();
-            if (is_prefetch) {
-                prefetched_in_pipe = true;
-                prefetched_observation = fb.frame_id;
-            } else {
-                active_observation = fb.frame_id;
-            }
-        }
-
-        // If this was a one-shot detail pulse, immediately revert tier for subsequent frames.
-        const int rev = revert_after_detail.exchange(-1);
-        if (rev >= 0) desired_tier.store(rev);
         return true;
     };
 
-    if (args.synthetic_turns > 0) {
-        // Automated benchmark! In Dual-Brain mode, lock resolution to profile's max_side to measure true Cerebellum Hz!
-        const int tier_w[] = {672, 896, 1024, 896, 672, 896};
-        const int tier_h[] = {384, 512, 576, 512, 384, 512};
-        const int dual_w = (profile.capture.max_side / 32) * 32;
-        const int dual_h = ((int)std::lround(dual_w * 9.0 / 16.0) / 32) * 32;
-        for (int i = 0; i < args.synthetic_turns && !g_stop.load(); ++i) {
-            const int ti = i % 6;
-            const int sw = is_dual_brain ? std::max(320, dual_w) : tier_w[ti];
-            const int sh = is_dual_brain ? std::max(192, dual_h) : tier_h[ti];
-            const int x0 = std::min(sw - 120, 60 + (i * 25) % std::max(100, sw - 180));
-            const int x1 = std::min(sw - 100, x0 + 32);
-            eh::CapturedFrame fa, fb;
-            fa.width = fb.width = sw;
-            fa.height = fb.height = sh;
-            fa.t_sec = 0.06 * i;
-            fb.t_sec = 0.06 * (i + 1);
-            fa.bgra = make_synthetic_bgra(sw, sh, x0, sh / 2 - 24, 255, 255, 255, false);
-            fb.bgra = make_synthetic_bgra(sw, sh, x1, sh / 2 - 24, 255, 255, 255, (i % 3 == 1));
-
-            const bool is_plan_turn = !is_dual_brain && profile.planner.enabled &&
-                                      ((i == 0 && profile.planner.plan_on_start) ||
-                                       (profile.planner.plan_every > 0 && i > 0 && (i % profile.planner.plan_every == 0)));
-
-            bool open_user = false;
-            bool need_send_frame = true;
-            std::string plan_hint;
-            int fsc = 0;
-            {
-                std::unique_lock<std::mutex> lk(state_mu);
-                if (!is_plan_turn && profile.capture.prefetch && turn_in_flight && !prefetched_in_pipe &&
-                    !(profile.inference.compact_every > 0 && frames_since_compact >= profile.inference.compact_every)) {
-                    const bool ready = wait_for_frame_slot(lk);
-                    if (g_stop.load()) break;
-                    if (ready) {
-                        prefetched_in_pipe = true;
-                        fsc = frames_since_compact;
-                        plan_hint = is_dual_brain ? build_cerebellum_note(fsc == 0) : memory.render_plan_hint();
-                        lk.unlock();
-                        if (!pack_and_send_pair(fa, fb, true, true, plan_hint)) break;
-                        need_send_frame = false;
-                        lk.lock();
+    const bool synthetic = args.synthetic_turns > 0;
+    while (!g_stop.load() && (!synthetic || visual_steps < args.synthetic_turns)) {
+        bool do_prefetch = false;
+        bool trigger_plan_pulse = false;
+        {
+            std::unique_lock<std::mutex> lock(state_mu);
+            do_prefetch = wait_for_slot(lock, true);
+            if (!synthetic && !do_prefetch && pending_user_msgs.empty() && ring.empty())
+                state_cv.wait_for(lock, std::chrono::milliseconds(10));
+            if (g_stop.load()) break;
+            if (!pending_user_msgs.empty()) {
+                auto user_msg = std::move(pending_user_msgs.front());
+                pending_user_msgs.pop();
+                const bool plan = profile.planner.enabled;
+                const auto input = int64_t(user_msg.size());
+                const auto reservation = input + step_budget(plan);
+                if (!is_dual_brain && !policy.fits(reservation)) {
+                    if (!reset_locked(lock, reservation)) break;
+                    if (!policy.fits(reservation)) {
+                        fail_session("user message cannot fit after KV reset");
+                        break;
                     }
                 }
-                state_cv.wait(lk, [&]() { return g_stop.load() || (!turn_in_flight && aborted_finishes == 0); });
+                if (memory.add_user_directive(user_msg)) save_memory_locked("user", eh::utf8_truncate_chars(user_msg, 160));
                 if (g_stop.load()) break;
-                turn_in_flight = true;
-                open_user = !user_turn_open;
-                user_turn_open = false;
-                if (!need_send_frame) prefetched_in_pipe = false;
-                fsc = frames_since_compact;
-                ++turn_counter;
-                ++frames_since_compact;
-                current_turn_text.clear();
-                current_turn_reasoning.clear();
-                current_tool_args.clear();
-                plan_hint = is_dual_brain ? build_cerebellum_note(fsc == 0) : memory.render_plan_hint();
-                step_sent_at = SteadyClock::now();
-            }
-
-            if (need_send_frame) {
-                std::string note = plan_hint;
-                if (is_plan_turn) {
-                    if (!note.empty()) note += " ";
-                    note += "[PLAN_PULSE: 请先简短<think>分析当前地形与威胁，再调用act更新未来2-5秒plan与动作队列seq]";
-                }
-                if (!pack_and_send_pair(fa, fb, open_user, false, note)) {
-                    std::cerr << "[ERROR] synthetic send pair failed: " << err << "\n";
-                    break;
-                }
-            }
-            if (!ws.send_text(is_plan_turn ? plan_step_json : step_json, err)) {
-                std::cerr << "[ERROR] send step failed: " << err << "\n";
-                break;
-            }
-        }
-        std::unique_lock<std::mutex> lk(state_mu);
-        state_cv.wait_for(lk, std::chrono::seconds(15), [&]() { return g_stop.load() || !turn_in_flight; });
-        g_stop.store(true);
-    } else {
-        // Live event-driven loop with 1-step eager prefetch + 0ms Stuck Detector + Dual-Brain / System-2!
-        while (!g_stop.load()) {
-            std::string user_msg;
-            bool do_prefetch = false;
-            bool start_prefetched_step = false;
-            {
-                std::unique_lock<std::mutex> lk(state_mu);
-                if (turn_in_flight) do_prefetch = wait_for_frame_slot(lk);
-                if (!do_prefetch && !prefetched_in_pipe && pending_user_msgs.empty() && ring.empty())
-                    state_cv.wait_for(lk, std::chrono::milliseconds(10));
-                if (g_stop.load()) break;
-                if (!pending_user_msgs.empty() && !is_dual_brain) prefetched_in_pipe = false;
-                if (!do_prefetch && prefetched_in_pipe) {
-                    prefetched_in_pipe = false;
-                    active_observation = prefetched_observation;
-                    turn_in_flight = true;
-                    user_turn_open = false;
-                    ++turn_counter;
-                    ++frames_since_compact;
-                    current_turn_text.clear();
-                    current_turn_reasoning.clear();
-                    current_tool_args.clear();
-                    step_sent_at = SteadyClock::now();
-                    start_prefetched_step = true;
-                } else if (!do_prefetch && !pending_user_msgs.empty()) {
-                    user_msg = std::move(pending_user_msgs.front());
-                    pending_user_msgs.pop();
-                    memory.add_user_directive(user_msg);
-                    if (is_dual_brain) {
-                        // In Dual-Brain mode, user message steers AsyncBrain (or direct Cerebellum order) without breaking Cerebellum JSON!
-                        brain.add_user_directive(user_msg);
-                        std::printf("[%s | USER -> BRAIN] %s\n", now_hms().c_str(), user_msg.c_str());
-                        std::fflush(stdout);
-                        user_msg.clear();
-                        continue;
-                    }
-                    turn_in_flight = true;
-                    expect_user_reply = true;
-                    ++turn_counter;
-                    current_turn_text.clear();
-                    current_turn_reasoning.clear();
-                    current_tool_args.clear();
-                    step_sent_at = SteadyClock::now();
-                }
-            }
-
-            if (start_prefetched_step) {
-                if (!ws.send_text(step_json, err)) {
-                    std::cerr << "[ERROR] send prefetched step failed: " << err << "\n";
-                    break;
-                }
-                continue;
-            }
-
-            if (!user_msg.empty()) {
                 std::printf("[%s | USER] %s\n", now_hms().c_str(), user_msg.c_str());
                 std::fflush(stdout);
-                const std::string& ustep = profile.planner.enabled ? plan_step_json : step_json;
-                if (!ws.send_text("{\"type\":\"user\",\"text\":" + eh::json::quote(user_msg) + "}", err) ||
-                    !ws.send_text(ustep, err)) {
-                    std::cerr << "[ERROR] send user failed: " << err << "\n";
-                    break;
+                if (is_dual_brain) {
+                    brain.add_user_directive(user_msg);
+                } else {
+                    if (!ws.send_text("{\"type\":\"user\",\"text\":" + eh::json::quote(user_msg) + "}", err)) {
+                        fail_session(err);
+                        break;
+                    }
+                    if (!send_step_locked(plan, false, input, false)) break;
                 }
                 continue;
             }
+            const int next_tid = turn_counter + 1;
+            trigger_plan_pulse = !is_dual_brain && profile.planner.enabled &&
+                ((next_tid == 1 && profile.planner.plan_on_start) ||
+                 (profile.planner.plan_every > 0 && next_tid > 1 && next_tid % profile.planner.plan_every == 0));
+        }
 
-            eh::CapturedFrame fa, fb;
+        eh::CapturedFrame fa, fb;
+        const auto now_tp = SteadyClock::now();
+        std::string sensor_alert;
+        std::string brain_urgent_note;
+        bool feed_brain_urgent = false;
+        if (synthetic) {
+            const int tier_w[] = {672, 896, 1024, 896, 672, 896};
+            const int tier_h[] = {384, 512, 576, 512, 384, 512};
+            const int dual_w = (profile.capture.max_side / 32) * 32;
+            const int dual_h = ((int)std::lround(dual_w * 9.0 / 16.0) / 32) * 32;
+            const int ti = visual_steps % 6;
+            const int sw = is_dual_brain ? std::max(320, dual_w) : tier_w[ti];
+            const int sh = is_dual_brain ? std::max(192, dual_h) : tier_h[ti];
+            const int x0 = std::min(sw - 120, 60 + (visual_steps * 25) % std::max(100, sw - 180));
+            const int x1 = std::min(sw - 100, x0 + 32);
+            fa.width = fb.width = sw;
+            fa.height = fb.height = sh;
+            fa.t_sec = 0.06 * visual_steps;
+            fb.t_sec = 0.06 * (visual_steps + 1);
+            fa.bgra = make_synthetic_bgra(sw, sh, x0, sh / 2 - 24, 255, 255, 255, false);
+            fb.bgra = make_synthetic_bgra(sw, sh, x1, sh / 2 - 24, 255, 255, 255, (visual_steps % 3 == 1));
+        } else {
             if (!ring.pick_pair(profile.capture.pair_min_delta_ms / 1000.0,
                                 profile.capture.pair_max_delta_ms / 1000.0, fa, fb)) {
                 continue;
@@ -1236,7 +1248,6 @@ int wmain(int argc, wchar_t** argv) {
                 continue;
             }
 
-            const auto now_tp = SteadyClock::now();
             if (has_last_sent && profile.capture.min_changed_blocks > 0) {
                 const auto m = eh::compare_grids(last_sent_grid, fb.grid, profile.capture.block_diff_threshold);
                 const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_sent_time).count();
@@ -1249,10 +1260,6 @@ int wmain(int argc, wchar_t** argv) {
             }
 
             // 0ms visual Stuck Detector (works for both Dual-Brain and single-brain planner mode!)
-            std::string sensor_alert;
-            std::string brain_urgent_note;
-            bool trigger_plan_pulse = false;
-            bool feed_brain_urgent = false;
             if (is_control_mode && (profile.planner.enabled || is_dual_brain) && has_last_sent) {
                 const auto sm = eh::compare_grids(last_sent_grid, fb.grid, profile.planner.stuck_diff_threshold);
                 // In Dual-Brain mode, detect BOTH movement stalls (wall) AND static-screen deadlocks (dialogue/bench/menu)!
@@ -1299,75 +1306,104 @@ int wmain(int argc, wchar_t** argv) {
                     stuck_tracking = false;
                 }
             }
+        }
 
-            if (do_prefetch) {
-                if (trigger_plan_pulse || feed_brain_urgent) continue;
-                std::string plan_hint;
-                {
-                    std::lock_guard<std::mutex> lk(state_mu);
-                    plan_hint = is_dual_brain ? build_cerebellum_note(frames_since_compact == 0) : memory.render_plan_hint();
+        std::vector<uint8_t> bin;
+        double jms = 0;
+        if (!encode_pair(fa, fb, bin, jms, feed_brain_urgent, brain_urgent_note)) {
+            fail_session("JPEG encode failed: " + err);
+            break;
+        }
+
+        std::unique_lock<std::mutex> lock(state_mu);
+        bool wire_prefetch = do_prefetch && !policy.evict && !trigger_plan_pulse && can_prefetch_locked();
+        if (!wire_prefetch) wait_for_slot(lock);
+        if (g_stop.load()) break;
+        if (!pending_user_msgs.empty()) continue;
+        uint64_t order_ver = last_injected_order_ver;
+        auto make_prefix = [&]() {
+            std::string note;
+            if (is_dual_brain) {
+                note = "[K:" + input_ctrl.describe_held_state() + "]";
+                order_ver = brain.order_version();
+                if (fresh_window || order_ver != last_injected_order_ver) {
+                    const auto order = brain.current_order();
+                    if (!order.empty()) note = "[ORDER:" + order + "] " + note;
                 }
-                if (pack_and_send_pair(fa, fb, true, true, plan_hint)) {
-                    last_sent_grid = fb.grid;
-                    last_sent_frame_id = fb.frame_id;
-                    last_sent_time = now_tp;
-                    has_last_sent = true;
-                } else if (!err.empty()) {
-                    std::cerr << "[ERROR] prefetch failed: " << err << "\n";
-                    break;
-                }
-                continue;
+            } else {
+                note = memory.render_plan_hint();
             }
-
-            bool open_user = false;
-            std::string plan_hint;
-            int next_tid = 0;
-            {
-                std::lock_guard<std::mutex> lk(state_mu);
-                if (turn_in_flight || !pending_user_msgs.empty()) continue;
-                turn_in_flight = true;
-                open_user = !user_turn_open;
-                user_turn_open = false;
-                const bool fresh_window = (frames_since_compact == 0);
-                ++turn_counter;
-                next_tid = turn_counter;
-                ++frames_since_compact;
-                current_turn_text.clear();
-                current_turn_reasoning.clear();
-                current_tool_args.clear();
-                plan_hint = is_dual_brain ? build_cerebellum_note(fresh_window) : memory.render_plan_hint();
-                step_sent_at = SteadyClock::now();
-            }
-
-            if (!is_dual_brain && profile.planner.enabled) {
-                if ((next_tid == 1 && profile.planner.plan_on_start) ||
-                    (profile.planner.plan_every > 0 && next_tid > 1 && (next_tid % profile.planner.plan_every == 0))) {
-                    trigger_plan_pulse = true;
-                }
-            }
-
-            std::string extra_note = plan_hint;
-            if (!sensor_alert.empty()) {
-                if (!extra_note.empty()) extra_note += " ";
-                extra_note += sensor_alert;
-            } else if (trigger_plan_pulse) {
-                if (!extra_note.empty()) extra_note += " ";
-                extra_note += "[PLAN_PULSE: 请先简短<think>审视当前全图地形、血量与敌人，再调用act更新未来2-5秒plan与动作序列seq]";
-            }
-
-            last_sent_grid = fb.grid;
-            last_sent_frame_id = fb.frame_id;
-            last_sent_time = now_tp;
-            has_last_sent = true;
-
-            if (!pack_and_send_pair(fa, fb, open_user, false, extra_note, feed_brain_urgent, brain_urgent_note) ||
-                !ws.send_text(trigger_plan_pulse ? plan_step_json : step_json, err)) {
-                std::cerr << "[ERROR] WS send failed: " << err << "\n";
+            if (!sensor_alert.empty()) note += " " + sensor_alert;
+            else if (trigger_plan_pulse)
+                note += " [PLAN_PULSE: 请先简短<think>审视当前全图地形、血量与敌人，再调用act更新未来2-5秒plan与动作序列seq]";
+            char stamp[64];
+            std::snprintf(stamp, sizeof(stamp), "%s<%.1f seconds>", user_turn_open ? "" : "\n<|im_start|>user\n", fb.t_sec);
+            return std::string(stamp) + (note.empty() ? "" : " " + note);
+        };
+        auto pre_text = make_prefix();
+        const auto visual = eh::SessionPolicy::visual_tokens(fb.width, fb.height);
+        const auto output = step_budget(trigger_plan_pulse);
+        auto input_budget = [&]() {
+            return visual + int64_t(pre_text.size() + std::strlen(frame_close_text));
+        };
+        if (wire_prefetch && !policy.fits(input_budget() + output)) {
+            wire_prefetch = false;
+            wait_for_slot(lock);
+            if (g_stop.load()) break;
+            if (!pending_user_msgs.empty()) continue;
+            pre_text = make_prefix();
+        }
+        if (!policy.fits(input_budget() + output)) {
+            if (!reset_locked(lock, input_budget() + output)) break;
+            if (!pending_user_msgs.empty()) continue;
+            pre_text = make_prefix();
+            if (!policy.fits(input_budget() + output)) {
+                fail_session("frame and output cannot fit after KV reset");
                 break;
             }
         }
+
+        std::ostringstream fmeta;
+        if (profile.capture.pair_mode) {
+            fmeta << "{\"type\":\"frame_pair\",\"fmt\":\"jpeg\",\"w\":" << fb.width << ",\"h\":" << fb.height
+                  << ",\"pre_text\":" << eh::json::quote(pre_text)
+                  << ",\"text\":" << eh::json::quote(frame_close_text)
+                  << (wire_prefetch ? ",\"prefetch\":true" : "") << "}";
+        } else {
+            fmeta << "{\"type\":\"frame\",\"fmt\":\"jpeg\",\"w\":" << fb.width << ",\"h\":" << fb.height
+                  << ",\"bytes\":" << bin.size()
+                  << ",\"text\":" << eh::json::quote(frame_close_text) << "}";
+        }
+        if (!ws.send_text(fmeta.str(), err) || !ws.send_binary(bin.data(), bin.size(), err)) {
+            fail_session(err);
+            break;
+        }
+        sent_jpeg_ms = jms;
+        sent_payload_bytes = bin.size();
+        last_injected_order_ver = order_ver;
+        last_sent_grid = fb.grid;
+        last_sent_frame_id = fb.frame_id;
+        last_sent_time = now_tp;
+        has_last_sent = true;
+        const int rev = revert_after_detail.exchange(-1);
+        if (rev >= 0) desired_tier.store(rev);
+
+        if (wire_prefetch) {
+            expect_ack_locked("frame_ok");
+            wait_for_slot(lock);
+            if (g_stop.load()) break;
+            if (!pending_user_msgs.empty()) continue;
+        }
+        active_observation = fb.frame_id;
+        if (!send_step_locked(trigger_plan_pulse, true, wire_prefetch ? 0 : input_budget(), wire_prefetch)) break;
     }
 
+    if (synthetic && !g_stop.load()) {
+        std::unique_lock<std::mutex> lock(state_mu);
+        wait_for_slot(lock);
+    }
+
+    const double session_seconds = elapsed_sec();
     g_stop.store(true);
     if (is_control_mode) input_ctrl.shutdown();
     if (capture_thread.joinable()) capture_thread.join();
@@ -1376,6 +1412,11 @@ int wmain(int argc, wchar_t** argv) {
     ws.send_text("{\"type\":\"end\"}", eerr);
     ws.close();
     if (reader_thread.joinable()) reader_thread.join();
+    std::cout << "[RATES] duration_sec=" << session_seconds << " | captures=" << captured_count.load()
+              << " | visual_steps=" << visual_steps << " | retained_writes=" << retained_writes
+              << " | capture_hz=" << captured_count.load() / session_seconds
+              << " | decision_hz=" << visual_steps / session_seconds
+              << " | memory_hz=" << retained_writes / session_seconds << "\n";
     std::cout << "[DONE] Completed " << completed_turns.load() << " turns. Log: " << (run_dir / "transcript.md").string() << "\n";
-    return capture_failed.load() ? 1 : 0;
+    return capture_failed.load() || session_failed.load() ? 1 : 0;
 }

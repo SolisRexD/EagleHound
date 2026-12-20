@@ -71,6 +71,7 @@ inline double text_similarity(std::string_view a, std::string_view b) {
 struct ParsedReply {
     std::string summary;
     std::string key_event;
+    std::string landmark;
     std::string goal;
     std::string step;
     std::string view;
@@ -108,6 +109,12 @@ inline std::vector<std::string> parse_string_array_field(std::string_view raw_ar
 
 inline ParsedReply parse_observer_reply(std::string_view raw) {
     ParsedReply r;
+    if (auto landmark = json::get_string(raw, "landmark")) r.landmark = *landmark;
+    if (auto ke = json::get_string(raw, "key_event")) {
+        if (*ke != "无" && *ke != "无变化" && *ke != "静止") r.key_event = *ke;
+    }
+    r.changed = json::get_bool(raw, "changed");
+    if (r.landmark.empty() && r.changed != false) r.landmark = r.key_event;
     if (auto g = json::get_string(raw, "goal")) r.goal = *g;
     if (auto st = json::get_string(raw, "step")) r.step = *st;
     if (auto vw = json::get_string(raw, "view")) r.view = *vw;
@@ -126,10 +133,6 @@ inline ParsedReply parse_observer_reply(std::string_view raw) {
         r.summary = std::string(raw);
         return r;
     }
-    if (auto ke = json::get_string(raw, "key_event")) {
-        if (*ke != "无" && *ke != "无变化" && *ke != "静止") r.key_event = *ke;
-    }
-    r.changed = json::get_bool(raw, "changed");
     return r;
 }
 
@@ -138,17 +141,16 @@ public:
     explicit RollingMemory(size_t max_directives = 6, size_t max_milestones = 10)
         : max_directives_(max_directives), max_milestones_(max_milestones) {}
 
-    void add_user_directive(std::string_view text) {
-        std::string cleaned(text);
-        if (cleaned.empty() || cleaned.rfind("[tool ", 0) == 0) return;
-        if (!directives_.empty() && directives_.back() == cleaned) return;
-        directives_.push_back(utf8_truncate_chars(cleaned, 160));
-        if (directives_.size() > max_directives_) {
-            directives_.erase(directives_.begin(), directives_.begin() + (directives_.size() - max_directives_));
-        }
+    bool add_user_directive(std::string_view text) {
+        if (text.starts_with("[tool ")) return false;
+        return remember(directives_, utf8_truncate_chars(text, 160), max_directives_);
     }
 
-    void record_turn(const ParsedReply& rep) {
+    bool add_landmark(std::string_view text) {
+        return remember(landmarks_, utf8_truncate_chars(text, 80), max_milestones_);
+    }
+
+    bool record_turn(const ParsedReply& rep) {
         if (!rep.plan.empty()) {
             plan_steps_.clear();
             for (size_t i = 0; i < rep.plan.size() && i < 4; ++i) {
@@ -171,9 +173,7 @@ public:
         if (!rep.step.empty()) current_step_ = utf8_truncate_chars(rep.step, 48);
         if (!rep.summary.empty()) last_summary_ = rep.summary;
         std::string cand;
-        if (rep.changed != false && !rep.key_event.empty()) {
-            cand = utf8_truncate_chars(rep.key_event, 48);
-        } else if (rep.changed == true && !rep.summary.empty()) {
+        if (rep.landmark.empty() && rep.changed == true && !rep.summary.empty()) {
             if (milestones_.empty() || text_similarity(milestones_.back(), rep.summary) < 0.45) {
                 cand = utf8_truncate_chars(rep.summary, 48);
             }
@@ -186,6 +186,7 @@ public:
                 }
             }
         }
+        return add_landmark(rep.landmark);
     }
 
     std::string render_plan_hint() const {
@@ -199,20 +200,27 @@ public:
         return out;
     }
 
+    std::string render_anchors(size_t max_chars) const {
+        auto section = [](const std::vector<std::string>& entries, std::string label, size_t limit) {
+            if (entries.empty() || limit < 2) return std::string{};
+            for (auto item = entries.rbegin(); item != entries.rend(); ++item) {
+                if (item != entries.rbegin()) label += "；";
+                label += *item;
+            }
+            return utf8_truncate_chars(label, limit - 1) + "\n";
+        };
+        const auto users = section(directives_, "用户长期要求（新到旧）：",
+                                   landmarks_.empty() ? max_chars : max_chars / 2);
+        return users + section(landmarks_, "关键地标（新到旧）：", max_chars - utf8_codepoints(users).size());
+    }
+
     std::string render(size_t max_chars = 800) const {
-        if (directives_.empty() && milestones_.empty() && current_goal_.empty() && plan_steps_.empty()) {
+        if (directives_.empty() && landmarks_.empty() && milestones_.empty() && current_goal_.empty() && plan_steps_.empty()) {
             return utf8_truncate_chars(last_summary_.empty() ? "stream summary" : last_summary_, max_chars);
         }
+        const auto anchors = render_anchors(max_chars * 2 / 3);
         auto build = [&](size_t skip_milestones, size_t state_cap) {
-            std::string out = "[历史记忆压缩]\n";
-            if (!directives_.empty()) {
-                out += "用户长期要求：";
-                for (size_t i = 0; i < directives_.size(); ++i) {
-                    if (i) out += "；";
-                    out += directives_[i];
-                }
-                out += "\n";
-            }
+            std::string out = "[历史记忆压缩]\n" + anchors;
             if (!plan_steps_.empty()) {
                 out += "当前多步路线计划：";
                 for (size_t i = 0; i < plan_steps_.size(); ++i) {
@@ -250,9 +258,17 @@ public:
     }
 
 private:
+    static bool remember(std::vector<std::string>& entries, std::string text, size_t limit) {
+        if (!limit || text.empty() || (!entries.empty() && entries.back() == text)) return false;
+        if (entries.size() == limit) entries.erase(entries.begin());
+        entries.push_back(std::move(text));
+        return true;
+    }
+
     size_t max_directives_;
     size_t max_milestones_;
     std::vector<std::string> directives_;
+    std::vector<std::string> landmarks_;
     std::vector<std::string> milestones_;
     std::vector<std::string> plan_steps_;
     std::string current_goal_;

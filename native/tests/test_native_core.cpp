@@ -8,6 +8,7 @@
 #include "memory.hpp"
 #include "profile.hpp"
 #include "ring_buffer.hpp"
+#include "session_policy.hpp"
 #include "window_target.hpp"
 
 #include <cassert>
@@ -16,6 +17,86 @@
 #include <thread>
 
 int main() {
+    {
+        eh::InferenceConfig cfg;
+        eh::SessionPolicy policy;
+        std::string error;
+        assert(cfg.memory_write_hz == 3.0 && cfg.vision_keep == 32);
+        assert(policy.configure(cfg, R"({"root_len":420})", error));
+        assert(!policy.evict && policy.context == 32768 && policy.watermark == 28000);
+        assert(policy.configure(cfg, R"({"root_len":420,"context_tokens":65536,"capabilities":["evict_vision"]})", error));
+        assert(policy.evict && policy.watermark == 56000);
+        assert(eh::set_session_option(cfg, "context_tokens", "32768", error));
+        assert(eh::set_session_option(cfg, "memory_write_hz", "2.5", error));
+        assert(cfg.memory_write_hz == 2.5);
+        assert(!eh::set_session_option(cfg, "memory_write_hz", "nan", error));
+        assert(!eh::set_session_option(cfg, "memory_write_hz", "-1", error));
+        assert(!eh::set_session_option(cfg, "vision_keep", "0", error));
+        assert(!eh::set_session_option(cfg, "max_new", "32tokens", error));
+        assert(!eh::set_session_option(cfg, "reset_mode", "silent", error));
+        assert(policy.configure(cfg, R"({"root_len":420,"context_tokens":65536,"capabilities":{"evict_vision":true}})", error));
+        assert(policy.evict && policy.watermark == 28000);
+        assert(eh::set_session_option(cfg, "vision_eviction", "on", error));
+        assert(!policy.configure(cfg, R"({"root_len":420,"capabilities":[]})", error));
+        assert(policy.configure(cfg, R"({"root_len":420})", error) && policy.evict);
+        cfg.token_watermark = 34000;
+        assert(!policy.configure(cfg, R"({"root_len":420})", error));
+        cfg.token_watermark = 0;
+        assert(policy.configure(cfg, R"({"root_len":420})", error));
+        const auto output = policy.step_tokens(144, "off");
+        const auto plan = policy.step_tokens(320, "low");
+        const auto input = policy.visual_tokens(1024, 576) + 64;
+        assert(input == 640 && policy.visual_tokens(673, 385) == 22 * 13);
+        assert(policy.set_position(28000 - input - output - 1));
+        assert(policy.fits(input + output) && !policy.fits(input + plan));
+        assert(!policy.fits(input + output + 1));
+        policy.reserve(input, output);
+        assert(!policy.fits(1));
+        assert(policy.confirm_input(27600, output));
+        assert(policy.finish(27610, 90) && policy.used == 27700);
+        assert(!policy.confirm_input(32700, output));
+        assert(!policy.finish(32700, 100));
+        assert(!policy.set_position(410));
+        assert(policy.set_position(600));
+        policy.reserve(100, output);
+        assert(policy.finish(0, -1) && policy.used == 700 + output);
+        assert(policy.confirm_input(800, output));
+        assert(policy.finish(27800, -1) && policy.used == 27800 + output);
+        assert(!policy.fits(1));
+    }
+    {
+        eh::MemoryWriteClock clock(3.0), transient(0);
+        int writes = 0;
+        for (int tick = 0; tick < 60; ++tick) {
+            if (clock.sample(tick / 20.0)) ++writes;
+            assert(!transient.sample(tick / 20.0));
+        }
+        assert(writes == 9);
+        assert(clock.sample(90.0) && !clock.sample(90.01));
+    }
+    {
+        eh::RollingMemory memory;
+        for (int index = 0; index < 8; ++index)
+            memory.add_user_directive(std::to_string(index) + std::string(160, 'x'));
+        assert(memory.add_user_directive("守住南门"));
+        assert(memory.record_turn(eh::parse_observer_reply(R"({"key_event":"河畔木桥","changed":true})")));
+        assert(!memory.record_turn(eh::parse_observer_reply(R"({"key_event":"静态误报","changed":false})")));
+        assert(memory.record_turn(eh::parse_observer_reply(R"({"landmark":"红色灯塔"})")));
+        for (int index = 0; index < 24; ++index) {
+            eh::ParsedReply reply;
+            reply.goal = std::to_string(index);
+            reply.summary = std::string(200, 'x');
+            reply.changed = true;
+            memory.record_turn(reply);
+        }
+        for (const auto& summary : {memory.render(200), memory.render_anchors(200)}) {
+            assert(eh::utf8_codepoints(summary).size() <= 200);
+            assert(summary.find("守住南门") != std::string::npos);
+            assert(summary.find("红色灯塔") != std::string::npos);
+            assert(summary.find("河畔木桥") != std::string::npos);
+            assert(summary.find("静态误报") == std::string::npos);
+        }
+    }
     {
         using namespace std::chrono_literals;
         eh::PrefetchClock clock;
@@ -91,6 +172,10 @@ int main() {
         assert(eh::load_profile("profiles/hollow_knight", p, err));
         assert(p.name == "hollow_knight" && p.mode == "observe");
         assert(p.capture.pair_mode == true && p.capture.prefetch == true);
+        assert(p.inference.memory_write_hz == 3 && p.inference.vision_eviction == "auto");
+        eh::Profile dual;
+        assert(eh::load_profile("profiles/hollow_knight_dual", dual, err));
+        assert(dual.inference.token_watermark == 0 && dual.inference.reset_mode == "compact");
         assert(p.capture.fast_max_side == 480 && p.capture.max_side == 896 && p.capture.detail_max_side == 1024);
         assert(p.system_manual.find("严禁盲猜地名") != std::string::npos);
 

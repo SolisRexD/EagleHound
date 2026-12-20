@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 
 namespace eh {
@@ -61,6 +64,37 @@ MacroDef parse_macro_spec(const std::string& spec) {
 
 }  // namespace
 
+bool set_session_option(InferenceConfig& cfg, const std::string& key, const std::string& value, std::string& err) {
+    auto number = [&](auto& target, int minimum) {
+        auto parsed = target;
+        const auto end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, parsed);
+        if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(double(parsed)) || parsed < minimum)
+            return false;
+        target = parsed;
+        return true;
+    };
+    if (key == "context_tokens" && number(cfg.context_tokens, 1)) return true;
+    if (key == "token_watermark" && number(cfg.token_watermark, 0)) return true;
+    if (key == "memory_write_hz" && number(cfg.memory_write_hz, 0) && cfg.memory_write_hz <= 1000) return true;
+    if (key == "vision_keep" && number(cfg.vision_keep, 1)) return true;
+    if (key == "max_new" && number(cfg.max_new, 1)) return true;
+    if (key == "vision_eviction" && (value == "auto" || value == "on" || value == "off")) {
+        cfg.vision_eviction = value;
+        return true;
+    }
+    if (key == "reset_mode" && (value == "compact" || value == "soft_reset")) {
+        cfg.reset_mode = value;
+        return true;
+    }
+    if (key == "compact_every") {
+        std::cerr << "[WARN] compact_every ignored: compaction now uses KV tokens only\n";
+        return true;
+    }
+    err = "invalid [inference] " + key + " = " + value;
+    return false;
+}
+
 bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::string& err) {
     const auto toml_path = profile_dir / "profile.toml";
     std::ifstream in(toml_path, std::ios::binary);
@@ -114,10 +148,12 @@ bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::s
             else if (key == "idle_heartbeat_ms") out.capture.idle_heartbeat_ms = std::max(0, std::atoi(val.c_str()));
             else if (key == "prefetch") out.capture.prefetch = parse_bool(val, true);
         } else if (section == "inference") {
-            if (key == "max_new") out.inference.max_new = std::max(1, std::atoi(val.c_str()));
+            if (key == "context_tokens" || key == "token_watermark" || key == "max_new" ||
+                key == "memory_write_hz" || key == "vision_keep" || key == "vision_eviction" ||
+                key == "reset_mode" || key == "compact_every") {
+                if (!set_session_option(out.inference, key, unquote(val), err)) return false;
+            }
             else if (key == "effort") out.inference.effort = unquote(val);
-            else if (key == "compact_every") out.inference.compact_every = std::max(0, std::atoi(val.c_str()));
-            else if (key == "token_watermark") out.inference.token_watermark = std::max(0, std::atoi(val.c_str()));
             else if (key == "compact_max_chars") out.inference.compact_max_chars = std::max(200, std::atoi(val.c_str()));
             else if (key == "temperature") out.inference.temperature = std::max(0.0f, std::strtof(val.c_str(), nullptr));
             else if (key == "top_p") out.inference.top_p = std::clamp(std::strtof(val.c_str(), nullptr), 0.05f, 1.0f);

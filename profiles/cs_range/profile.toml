@@ -30,8 +30,10 @@ idle_heartbeat_ms = 500
 [inference]
 max_new = 36
 effort = "off"
-compact_every = 12
-token_watermark = 16000
+memory_write_hz = 3.0
+vision_keep = 32
+vision_eviction = "auto"
+reset_mode = "compact"
 compact_max_chars = 400
 temperature = 0.05
 top_p = 0.9

@@ -30,8 +30,12 @@ struct CaptureConfig {
 struct InferenceConfig {
     int max_new = 144;
     std::string effort = "off";
-    int compact_every = 35;
-    int token_watermark = 22000;
+    int context_tokens = 0;
+    int token_watermark = 0;
+    double memory_write_hz = 3.0;
+    int vision_keep = 32;
+    std::string vision_eviction = "auto";
+    std::string reset_mode = "compact";
     int compact_max_chars = 800;
     float temperature = 0.2f;
     float top_p = 0.9f;
@@ -68,6 +72,7 @@ struct Profile {
     std::map<std::string, MacroDef> macros;
 };
 
+bool set_session_option(InferenceConfig& cfg, const std::string& key, const std::string& value, std::string& err);
 bool load_profile(const std::filesystem::path& profile_dir, Profile& out, std::string& err);
 
 }  // namespace eh
