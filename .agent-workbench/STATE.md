@@ -1,6 +1,13 @@
 # EagleHound 工程状态（2026-12-20）
 
-## 当前基线：双流与路线 A 收口
+## 已验收基线：双卡视觉、训练数据与冻结基准
+
+- Basalt 双卡收口点 `083c41a`，补丁栈 `68de86b..083c41a` 共 11 份，未推送。FlowTrainer 为独立 uv/Git 工程，冻结 `benchmarks/eval_suite.json` 与 `benchmarks/baseline_eval.json`，不得用评测录像及其衍生数据训练。
+- 双卡隔离目录 `/root/basalt2flow/hetero`。见 `docs/basalt2flow/benchmarks/dual_gpu_vision.md` 及未入库的 `verification/hc-evidence.tar.gz`、`verification/hc-long2.tar.gz`。1024 档 23.93 个视觉包/s，14.00 决策/s；720p 档未达 24 Hz。限速 3 Hz 测 32K 连续约 40 s，不代表已验证 60 s。服务、隧道及临时映像均已关闭。
+- 下一轮先审 `docs/basalt2flow/ROUTE_B_COMPRESSOR_DESIGN.md`：16 个时序摘要 + 16×9 网格，64–128 无坐标 latent 仅作消融；记忆改造先按 KV 水位，后做 GDN/QSA 分离与长跑。原生方向/时间有明显选项偏置，不可直接蒸馏字母结果。
+- 数据以 `E:\Data\manifests\catalog.json`、`E:\Data\web_clean\dataset_stats.json` 和 `report.html` 为准。训练排除冻结题源及副本（含 clip_001/006）；重标以 `quality_review.json` 区分证据，非动作真值。源许可须单独复核，未启动训练。
+
+## 已提交基线：双流与路线 A 收口
 
 - EagleHound `5200f47`（录制器和 FlowEpisode v1）、`a389edd`（路线 A）；Basalt `ae9e56a`，均在 `basalt2flow`。补丁栈 `68de86b..ae9e56a` 共 10 份。独立 FlowDataKit `1c62e9d` 包含清洗、事后重标和 33 项测试。
 - 详见 `docs/basalt2flow/benchmarks/{dualstream,route_a_fusion}.md`。单卡 A2 高清生产者接近 24 Hz，但 pp 从 55.9 升至 97.0 ms；不能将编码吞吐视为决策频率或时序理解质量。
