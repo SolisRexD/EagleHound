@@ -1,5 +1,11 @@
 # EagleHound 工程状态（2026-12-21）
 
+## 路线 B 首轮试训、部署与同域回放收口
+
+- Basalt `89d2ad3`（`68de86b..89d2ad3`，14 份补丁），FlowTrainer `7d80c52`，Minecraft 回放 `5b389a7`。本地提交，不推送。
+- 见 `docs/basalt2flow/benchmarks/{route_b_pilot_results,route_b_deploy,mc_memory_replay}.md`。首轮 1,000 步，最低验证损失在第 600 步；空间残差偏离导致质量闸未通过。首版权重仅供诊断，不入库，不替代 A2。双卡插件逐行余弦 > 0.99999，部署 GUI 2/64，速度不能代替精度验收。MC 联动驱逐增加多样性，但真人方向一致率 24.40% → 20.77%。
+- 后续仅在 FlowTrainer 做零训练空间归因、有界残差与轻量 LoRA 对照，保留冻结测试资产，选模使用独立源。
+
 ## 已验收：联动驱逐、双卡常驻底座与扩容
 
 - Basalt `0a57aeb`，补丁栈 `68de86b..0a57aeb` 共 13 份；客户端 `b3257a4`；FlowTrainer `ba03147`、`8206ec5`。均仅本地提交。

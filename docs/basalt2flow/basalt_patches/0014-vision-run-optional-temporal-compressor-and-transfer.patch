@@ -1,0 +1,2170 @@
+From 89d2ad380fc230bb2f7d0dd9b2c25eae26bcbc3a Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Mon, 21 Dec 2026 15:31:53 +0800
+Subject: [PATCH] vision: run optional temporal compressor and transfer compact
+ BF16 packets
+
+---
+ cmake/programs.cmake                         |   5 +
+ data/flags.toml                              |   2 +
+ docs/architecture/serving.md                 |  34 ++
+ docs/configuration/basalt_config.schema.json |   1 +
+ include/basalt/model/flag_table.inc          |   3 +-
+ include/basalt/program/options.hpp           |   1 +
+ include/basalt/vision/encoder_cuda.hpp       |   1 +
+ serve/engine/process_sess.py                 |  39 +-
+ serve/server.py                              |   2 +-
+ serve/stream.py                              |  30 +-
+ serve/tests/test_sess_client.py              |  23 +
+ serve/tests/test_vision_resident.py          |  10 +
+ src/models/qwen4exp/load/vision.cpp          |   8 +
+ src/program/cli/arguments.cpp                |   5 +
+ src/program/cli/flag_help.inc                |   2 +
+ src/program/serve/protocol.cpp               |  29 +-
+ src/program/serve/session_request.cpp        |  59 ++-
+ src/program/serve/state.hpp                  |   2 +
+ src/vision/compressor.cu                     | 482 +++++++++++++++++++
+ src/vision/compressor.hpp                    |  18 +
+ src/vision/compressor_position.hpp           |  14 +
+ src/vision/compressor_window.hpp             |  94 ++++
+ src/vision/encoder_cuda.cu                   |  25 +-
+ src/vision/flow_capture.hpp                  |   5 +
+ src/vision/flow_device.hpp                   |  72 ++-
+ src/vision/flow_selection.hpp                |  24 +-
+ tests/program/compressor_parity.cpp          | 334 +++++++++++++
+ tests/program/flag_dump.cpp                  |   1 +
+ tests/program/flag_table_test.py             |   6 +
+ tests/program/flow_selection_test.cpp        |  33 +-
+ tests/program/flow_session_test.py           |  73 ++-
+ tests/program/test_route_a_gateway.py        |  18 +
+ tools/vision/CMakeLists.txt                  |   1 +
+ 33 files changed, 1377 insertions(+), 79 deletions(-)
+ create mode 100644 src/vision/compressor.cu
+ create mode 100644 src/vision/compressor.hpp
+ create mode 100644 src/vision/compressor_position.hpp
+ create mode 100644 src/vision/compressor_window.hpp
+ create mode 100644 tests/program/compressor_parity.cpp
+
+diff --git a/cmake/programs.cmake b/cmake/programs.cmake
+index 2ed2f85..ea122cf 100644
+--- a/cmake/programs.cmake
++++ b/cmake/programs.cmake
+@@ -141,6 +141,11 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
+   target_link_libraries(dense PUBLIC vision_cuda)
+ endif()
+ if(BUILD_TESTING)
++  add_executable(compressor_parity tests/program/compressor_parity.cpp)
++  target_link_libraries(compressor_parity PRIVATE vision_cuda)
++  add_executable(flow_selection_test tests/program/flow_selection_test.cpp)
++  target_link_libraries(flow_selection_test PRIVATE warnings)
++  basalt_cpu_test(NAME flow_selection_test COMMAND flow_selection_test)
+   # the host half of the vision library needs no GPU: the decode guard is checked here
+   add_executable(vision_preprocess_test tests/vision/preprocess_limit_test.cpp)
+   target_link_libraries(vision_preprocess_test PRIVATE vision_core)
+diff --git a/data/flags.toml b/data/flags.toml
+index 9be24b3..343b23e 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -163,6 +163,8 @@ vision-resident.doc = {type = "merged tokens", default = "0", text = "With `--se
+ vision-gpu.flag = {value = "N", type = "int", default = -1, models = ["qwen4exp"]}
+ vision-gpu.help = "with --vision-resident: a separate visible GPU for the encoder alone, numbered\nas --gpu. Name one main GPU without --gpu-mode. Default: -1 (main GPU)"
+ vision-gpu.doc = {binary = "engine", default = "-1", text = "With a positive `--vision-resident` in `--serve` or `--gpu-plan`: reserve a distinct visible GPU for the encoder. `--gpu` selects the single model card. `-1` keeps the encoder on it."}
++vision-compressor.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
++vision-compressor.help = "with --serve and --vision-resident: load FLOWB001 weights for the asynchronous\nframe producer (160 tokens per observation; omitted: native sparse selection)"
+ no-prompt-skip.flag = {models = ["deepseek41"]}
+ no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
+ no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
+diff --git a/docs/architecture/serving.md b/docs/architecture/serving.md
+index 1067aa7..9bd8057 100644
+--- a/docs/architecture/serving.md
++++ b/docs/architecture/serving.md
+@@ -86,3 +86,37 @@ Attaching another engine also drops handles. The verified Python bytes share the
+ existing image cache budget and eviction lifetime. Engines without the capability,
+ sidecar vision and videos retain the SVE protocol. Mixed image/video requests use
+ SVE for every record. The existing KV checkpoint policy applies.
++
++## Streaming vision observations
++
++With Qwen4 resident vision, the asynchronous producer normally selects 224 sparse rows.
++`--vision-compressor FILE` loads a FLOWB001 projector compressor once on the encoder GPU.
++It changes only this producer, not ordinary images, pairs, foveal pairs or `ENC`.
++Use `--serve --gpu 0 --vision-resident 1024 --vision-gpu 1` for two visible devices;
++omit `--vision-gpu` for a single device. Invalid weights fail startup.
++
++After `SESS_START`, send `SESS_FRAME N 42 W H 0 pts_ms=P` followed by a newline and N encoded
++image bytes. For packed RGB24 add `rgb=1` before the newline. Input is 1024x576 or 1280x720
++(576 or 880 merged rows). Use strictly increasing finite timestamps in milliseconds, or
++omit them throughout for the engine's monotonic arrival time. An offer has no reply.
++
++For ordered replay, send `SESS_FLOW WAIT` after **each** offer, waiting for
++`SESS_FLOW_OK 0 SEQUENCE COMPLETED` before sending the next one. This neither consumes
++the observation nor adds pads. For example, offer times 0 and 200, wait for 1/1 then 2/2,
++then send `SESS_FRAME 0 44 1 1 N` and N bytes of closing text. This inserts only the final
++observation. For live input omit the waits; the producer can replace a pending offer.
++Format 43 takes the latest new completion, 44 waits for the last offer. A latch never
++replays a consumed packet. Start, end, compact and soft reset discard the window.
++
++Compressed observations use image pads between the two vision delimiters, followed by
++the supplied text without extra newlines. The 16 temporal and 144 spatial rows have
++an mRoPE span of 16. Up to 24 earlier encoded frames within 1000 ms contribute. The
++encoder sends 655360 BF16 bytes per observation; the main device widens them for prefill.
++
++The latch reply starts with `SESS_FRAME_OK 0 POS ROWS ENCODE_MS SEQUENCE COMPLETED
++HISTORY_ROWS AGE_MS WAIT_MS D2H_MS`. Two-card sparse replies add `XFER_MS TRANSPORT`.
++Compressed replies always add `XFER_MS TRANSPORT COMPRESS_MS PACKET_BYTES PTS_MS HISTORY_FRAMES`.
++Transport is `local`, `peer` or `pinned`. Packet size is the payload, not bus traffic on a local run.
++Compression is timed by events on the encoder stream. Transfer includes staging, not
++widening. Both are part of encode time; do not add them to it. The history row count
++is fixed at 16 even when the effective history frame count is zero.
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index 2a2a60a..928a5f2 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -147,6 +147,7 @@
+     "no-capture": {"type": "boolean", "description": "Run layers directly, not as graphs. Needs `--no-pool`."},
+     "vision-external": {"type": "boolean", "description": "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."},
+     "vision-resident": {"type": ["string", "number"], "description": "With `--serve` images: the in-engine encoder holds a standing arena for N merged tokens instead of borrowing expert-cache slots per image. The arena is allocated before the expert cache is sized; the start refuses a cap that would leave any expert off the card. Frames above N are downsampled to N. 0 (default): dynamic borrow."},
++    "vision-compressor": {"type": ["string", "number"], "description": "with --serve and --vision-resident: load FLOWB001 weights for the asynchronous frame producer (160 tokens per observation; omitted: native sparse selection)"},
+     "no-prompt-skip": {"type": "boolean", "description": "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"},
+     "prompt-cache": {"type": ["string", "number"], "description": "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."},
+     "checkpoint-pool-mib": {"type": ["string", "number"], "description": "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."},
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index 3d14194..838eea0 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 dc6740cdf21ba9a1f713842717d8c72e28327ad0719f26f8012d74446afb5bb5
++// table sha256 06fc443dd0f6aaa11bfb6d3668c6e3422c6148d79d7d77880b608c7d62411702
+ // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+@@ -151,6 +151,7 @@ BASALT_FLAG(trace_ring, "--trace-ring", Custom, true, true, 0x0, 0x0, 0, "", "",
+ BASALT_FLAG(turn_token, "--turn-token", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG_COMMAND(version, "--version")
+ BASALT_FLAG(vision, "--vision", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(vision_compressor, "--vision-compressor", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(vision_external, "--vision-external", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(vision_gpu, "--vision-gpu", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(vision_resident, "--vision-resident", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
+index 5bd4d6d..6c5cf75 100644
+--- a/include/basalt/program/options.hpp
++++ b/include/basalt/program/options.hpp
+@@ -175,6 +175,7 @@ struct CommonOptions {
+     /// load and never lent back; frames above N downsample to N. 0: each ENC borrows expert-cache slots (dynamic).
+     int vision_resident = 0;
+     int vision_gpu = model::flag_default::vision_gpu;
++    std::string vision_compressor;
+     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
+     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
+     /// RAM); the KV cache itself is positional and stays where it is.
+diff --git a/include/basalt/vision/encoder_cuda.hpp b/include/basalt/vision/encoder_cuda.hpp
+index 61fd754..4383a9a 100644
+--- a/include/basalt/vision/encoder_cuda.hpp
++++ b/include/basalt/vision/encoder_cuda.hpp
+@@ -30,6 +30,7 @@ public:
+     /// stream and forgets the region; the encoder can attach to another region (or this one again) afterwards.
+     bool stage(const Mmproj& mp, bool pinned, std::string& err);
+     bool create(std::string& err);
++    bool load_compressor(const char* path);
+     size_t weights_bytes() const;
+     size_t arena_bytes(int max_tokens) const;
+     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
+diff --git a/serve/engine/process_sess.py b/serve/engine/process_sess.py
+index 9121a6f..dc42e47 100644
+--- a/serve/engine/process_sess.py
++++ b/serve/engine/process_sess.py
+@@ -122,11 +122,48 @@ class SessClient:
+     def frame_send(self, rgb: bytes, w: int, h: int, close_text: str, fmt: int = 0) -> None:
+         data = close_text.encode("utf-8")
+         head = f"SESS_FRAME {len(rgb)} {fmt} {w} {h} {len(data)}"
++        self._write_frame(head, rgb + data)
++
++    def _write_frame(self, head: str, payload: bytes) -> None:
+         with self._lock:
+             self._in.flush()
+-            self._in.buffer.write(head.encode("utf-8") + b"\n" + rgb + data)
++            self._in.buffer.write(head.encode("utf-8") + b"\n" + payload)
+             self._in.buffer.flush()
+ 
++    def vision_offer(self, payload: bytes, width: int, height: int, *, pts_ms=None, rgb=False) -> None:
++        if (width, height) not in ((1024, 576), (1280, 720)) or not payload:
++            raise SessError("vision_offer requires a 1024x576 or 1280x720 image")
++        head = f"SESS_FRAME {len(payload)} 42 {int(width)} {int(height)} 0"
++        if pts_ms is not None:
++            if type(pts_ms) not in (float, int) or not math.isfinite(pts_ms):
++                raise SessError("vision_offer requires finite pts_ms")
++            head += f" pts_ms={pts_ms}"
++        if rgb:
++            if len(payload) != width * height * 3:
++                raise SessError("vision_offer RGB size mismatch")
++            head += " rgb=1"
++        self._write_frame(head, payload)
++
++    def vision_wait(self) -> tuple[int, int]:
++        self._send("SESS_FLOW WAIT")
++        return self._result("SESS_FLOW", 2)
++
++    def vision_latch(self, close_text: str, *, exact=False) -> dict:
++        self.frame_send(b"", 1, 1, close_text, fmt=44 if exact else 43)
++        fields = self._read()
++        if len(fields) not in (11, 13, 17) or fields[:2] != ["SESS_FRAME_OK", "0"]:
++            raise SessError("unexpected vision latch reply: " + " ".join(fields))
++        packet = {"fusion": "b" if len(fields) == 17 else "a2", "pos": int(fields[2]), "vis_tokens": int(fields[3]),
++                  "encode_ms": float(fields[4]), "source_seq": int(fields[5]), "completed": int(fields[6]),
++                  "history_rows": int(fields[7]), "age_ms": float(fields[8]), "wait_ms": float(fields[9]),
++                  "d2h_ms": float(fields[10])}
++        if len(fields) >= 13:
++            packet.update(xfer_ms=float(fields[11]), transport=fields[12])
++        if len(fields) == 17:
++            packet.update(compress_ms=float(fields[13]), packet_bytes=int(fields[14]), pts_ms=float(fields[15]),
++                          history_frames=int(fields[16]))
++        return packet
++
+     def frame(self, rgb: bytes, w: int, h: int, close_text: str, fmt: int = 0) -> tuple[int, int, float]:
+         """SESS_FRAME: append a picture and its closing text. Returns (position, visual tokens, encode ms)."""
+         self.frame_send(rgb, w, h, close_text, fmt)
+diff --git a/serve/server.py b/serve/server.py
+index d7ab8e0..4339230 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -272,7 +272,7 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
+         if gpu_text(a.gpu_mode) == "pool":
+             return pool_plans(a.engine_bin, a.model, a.gpu, file_engine + cli_engine)
+         words = file_engine + cli_engine
+-        if a.vision == "resident" and a.vision_gpu >= 0:
++        if a.vision == "resident" and (a.vision_gpu >= 0 or "--vision-compressor" in words):
+             words = serving_plan_words(a, words)
+         return model_plan(a.engine_bin, a.model, a.gpu, words, a.gpu_mode, a.gpu_share)
+     except ValueError as e:
+diff --git a/serve/stream.py b/serve/stream.py
+index 3b51451..35e3d0f 100644
+--- a/serve/stream.py
++++ b/serve/stream.py
+@@ -190,6 +190,9 @@ class StreamSession:
+                     self._frame_pair_wait(arg)
+                 elif kind == "vision_latch":
+                     self._latch(arg)
++                elif kind == "vision_wait":
++                    sequence, completed = self.sess.vision_wait()
++                    self.emit({"type": "vision_wait_ok", "source_seq": sequence, "completed": completed})
+                 elif kind == "binary":
+                     if pending is not None:
+                         pkind, parg = pending
+@@ -322,35 +325,18 @@ class StreamSession:
+         self._frame_pair_wait(meta)
+ 
+     def _offer(self, meta: dict, payload: bytes) -> None:
+-        size = meta.get("w"), meta.get("h")
+-        if meta.get("fmt") != "jpeg" or size not in ((1024, 576), (1280, 720)) or not payload:
+-            raise SessError("vision_offer requires a 1024x576 or 1280x720 JPEG")
+-        self._write_vision(f"SESS_FRAME {len(payload)} 42 {int(size[0])} {int(size[1])} 0", payload)
+-
+-    def _write_vision(self, header: str, payload: bytes) -> None:
+-        engine = self.svc.engine
+-        with engine.wlock:
+-            stdin = engine.proc.stdin
+-            stdin.flush()
+-            stdin.buffer.write(header.encode("ascii") + b"\n" + payload)
+-            stdin.buffer.flush()
++        if meta.get("fmt") not in ("jpeg", "rgb"):
++            raise SessError("vision_offer requires JPEG or RGB24")
++        self.sess.vision_offer(payload, meta.get("w"), meta.get("h"), pts_ms=meta.get("pts_ms"), rgb=meta["fmt"] == "rgb")
+ 
+     def _latch(self, meta: dict) -> None:
+         if not self.user_open:
+             from serve.models.qwen4_encoding import IM_START
+             self.sess.user(f"\n{IM_START}user\n", plain=False, keep_stop=True)
+-        mode = 44 if meta.get("exact") else 43
+-        self._write_vision(f"SESS_FRAME 0 {mode} 1 1 1", b"\n")
+-        fields = self.sess.step_line()
+-        if len(fields) not in (11, 13) or fields[:2] != ["SESS_FRAME_OK", "0"]:
+-            raise SessError("unexpected A2 reply: " + " ".join(fields))
++        packet = self.sess.vision_latch("\n", exact=meta.get("exact"))
+         self.user_open = True
+         self.assistant_open = False
+-        self.emit({"type": "frame_ok", "fusion": "a2", "pos": int(fields[2]), "vis_tokens": int(fields[3]),
+-                   "encode_ms": float(fields[4]), "source_seq": int(fields[5]), "completed": int(fields[6]),
+-                   "history_rows": int(fields[7]), "age_ms": float(fields[8]), "wait_ms": float(fields[9]),
+-                   "d2h_ms": float(fields[10]),
+-                   **({"xfer_ms": float(fields[11]), "transport": fields[12]} if len(fields) == 13 else {})})
++        self.emit({"type": "frame_ok", **packet})
+ 
+     def _step(self, msg: dict) -> None:
+         from serve.models.qwen4_encoding import IM_END, IM_START, THINK_C, THINK_O, Qwen4ChatEncoder
+diff --git a/serve/tests/test_sess_client.py b/serve/tests/test_sess_client.py
+index b330f32..1cad745 100644
+--- a/serve/tests/test_sess_client.py
++++ b/serve/tests/test_sess_client.py
+@@ -37,6 +37,29 @@ def client(lines):
+ 
+ 
+ class SessWire(unittest.TestCase):
++    def test_ordered_flow_does_not_append_until_latched(self):
++        session, stdin = client(["SESS_FLOW_OK 0 1 1", "SESS_FLOW_OK 0 2 2",
++                                 "SESS_FRAME_OK 0 282 160 21.5 2 2 16 24 0.3 0.1 0.4 pinned 1.75 655360 200.125 1"])
++        image = bytes(1024 * 576 * 3)
++        for sequence, pts in enumerate((0, 200.125), 1):
++            session.vision_offer(image, 1024.0, 576.0, pts_ms=pts, rgb=True)
++            self.assertEqual(session.vision_wait(), (sequence, sequence))
++        packet = session.vision_latch("\n", exact=True)
++        expected = b"".join(f"SESS_FRAME {len(image)} 42 1024 576 0 pts_ms={pts} rgb=1\n".encode() + image
++                            for pts in (0, 200.125))
++        self.assertEqual(stdin.buffer.getvalue(), expected + b"SESS_FRAME 0 44 1 1 1\n\n")
++        self.assertEqual(stdin.text_writes, ["SESS_FLOW WAIT\n"] * 2)
++        self.assertEqual(packet, dict(fusion="b", pos=282, vis_tokens=160, encode_ms=21.5, source_seq=2, completed=2,
++                                      history_rows=16, age_ms=24, wait_ms=0.3, d2h_ms=0.1, xfer_ms=0.4, transport="pinned",
++                                      compress_ms=1.75, packet_bytes=655360, pts_ms=200.125, history_frames=1))
++
++    def test_invalid_offers_never_reach_pipe(self):
++        session, stdin = client([])
++        for extra in ({"pts_ms": float("nan")}, {"pts_ms": float("inf")}, {"pts_ms": "1\nSTOP"}, {"rgb": True}):
++            with self.subTest(extra=extra), self.assertRaises(SessError):
++                session.vision_offer(b"short", 1024, 576, **extra)
++        self.assertFalse(stdin.buffer.getvalue())
++
+     def test_frame_binary_after_text_flush(self):
+         c, stdin = client(["SESS_FRAME_OK 0 100 64 9.5\n"])
+         rgb = bytes(64 * 64 * 3)
+diff --git a/serve/tests/test_vision_resident.py b/serve/tests/test_vision_resident.py
+index d6a2abf..a498003 100644
+--- a/serve/tests/test_vision_resident.py
++++ b/serve/tests/test_vision_resident.py
+@@ -61,6 +61,16 @@ class VisionGpu(unittest.TestCase):
+         planner.assert_called_once_with("engine", "m.basalt", "3",
+                                         ["--serve", "--vision-resident", "1024", "--vision-gpu", "6"], None, None)
+ 
++    def test_compressor_plan_includes_resident_arena(self):
++        for gpu in ([], ["--vision-gpu", "0"]):
++            args, _, file_words, cli_words = self.settings("--vision-compressor", "weights.bin", *gpu)
++            server.check_settings(args, file_words, cli_words)
++            with mock.patch.object(server, "model_plan", return_value={}) as planner:
++                server.plan_of(args, file_words, cli_words)
++                planner.assert_called_once_with("engine", "m.basalt", "3",
++                                                ["--serve", "--vision-compressor", "weights.bin",
++                                                 "--vision-resident", "1024", *gpu], None, None)
++
+     def test_no_silent_fallback_for_a_missing_or_misordered_card(self):
+         args, argv, file_words, cli_words = self.settings("--vision-gpu", "0")
+         plan = {"devices": "1", "cards": [{"visible": 3, "token": "1", "smi": 1}]}
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+index ba6ef42..281ee3a 100644
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -189,6 +189,14 @@ int vision(Context& context) {
+             return 1;
+         }
+         mp.release();
++        if (!o.vision_compressor.empty()) {
++            if (g.n_embd != 2048 || !vis_enc.load_compressor(o.vision_compressor.c_str())) {
++                basalt::log::error("basalt serve", "--vision-compressor requires a 2048-wide projector and valid FLOWB001 weights: %s",
++                                   o.vision_compressor.c_str());
++                return 1;
++            }
++            basalt::log::info("basalt serve", "FLOWB001 on CUDA%d: 160 x 2048 BF16, %s", tower, o.vision_compressor.c_str());
++        }
+         void* tmp = nullptr;
+         const bool resident = o.vision_resident > 0;
+         const int enc_tokens = resident ? o.vision_resident : vis_max_tokens;
+diff --git a/src/program/cli/arguments.cpp b/src/program/cli/arguments.cpp
+index e3fd0ca..fea4a0a 100644
+--- a/src/program/cli/arguments.cpp
++++ b/src/program/cli/arguments.cpp
+@@ -210,6 +210,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
+     case Flag::vision_external: o.vision = true; break;
+     case Flag::vision_resident: o.vision_resident = (int) v.number; o.vision = true; o.vision_in_engine = true; break;
+     case Flag::vision_gpu: o.vision_gpu = (int) v.number; break;
++    case Flag::vision_compressor: o.vision_compressor = text; break;
+     case Flag::prompt_cache: o.prompt_cache = (int) v.number; break;
+     case Flag::conversation_cache_dir: o.conversation_cache_dir = text; break;
+     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
+@@ -341,6 +342,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const
+         if (row->id == Flag::vision || row->id == Flag::vision_external) other_vision = true;
+         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
+     }
++    if (!o.vision_compressor.empty() && ((!o.serve && !o.gpu_plan) || o.vision_resident < 576 || other_vision)) {
++        basalt::log::error("basalt", "--vision-compressor needs --serve or --gpu-plan and --vision-resident >= 576, without --vision or --vision-external");
++        return 2;
++    }
+     if (o.vision_gpu >= 0 && ((!o.serve && !o.gpu_plan) || o.vision_resident <= 0 || other_vision)) {
+         basalt::log::error("basalt", "--vision-gpu needs --serve or --gpu-plan and a positive --vision-resident, without --vision or --vision-external");
+         return 2;
+diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
+index c255c17..fad25ff 100644
+--- a/src/program/cli/flag_help.inc
++++ b/src/program/cli/flag_help.inc
+@@ -79,6 +79,8 @@
+ "                       downsample to N. 0 (default): each image borrows cache slots (dynamic)\n"
+ "  --vision-gpu N       with --vision-resident: a separate visible GPU for the encoder alone, numbered\n"
+ "                       as --gpu. Name one main GPU without --gpu-mode. Default: -1 (main GPU)\n"
++"  --vision-compressor FILE  with --serve and --vision-resident: load FLOWB001 weights for the asynchronous\n"
++"                       frame producer (160 tokens per observation; omitted: native sparse selection)\n"
+ "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
+ "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
+ "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
+diff --git a/src/program/serve/protocol.cpp b/src/program/serve/protocol.cpp
+index 3ab37fd..9efba09 100644
+--- a/src/program/serve/protocol.cpp
++++ b/src/program/serve/protocol.cpp
+@@ -6,6 +6,7 @@
+ #include "basalt_version.h"
+ #include "basalt/platform/cpu.hpp"
+ #include "basalt/platform/memory.hpp"
++#include <charconv>
+ 
+ namespace basalt::program::serve {
+ 
+@@ -491,11 +492,22 @@ int Runtime::init_protocol() {
+                 }
+                 long long n_img = -1, n_text = -1;
+                 int fmt = 0, fw = 0, fh = 0, num = 0;
++                SessIn frame;
++                bool has_pts = false;
+                 std::string plain_text, cut_text;
+                 for (size_t i = 1; i < tk.size(); ++i) {
+                     if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
+                     else if (tk[i].rfind("cut=", 0) == 0) cut_text = tk[i].substr(4);
+-                    else if (tk[i].find('=') != std::string::npos) continue;
++                    else if (tk[i].starts_with("pts_ms=")) {
++                        const auto* end = tk[i].data() + tk[i].size();
++                        const auto parsed = std::from_chars(tk[i].data() + 7, end, frame.pts_ms);
++                        if (has_pts || parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(frame.pts_ms))
++                            frame.error = "SESS_FRAME: expected one finite pts_ms";
++                        has_pts = true;
++                    } else if (tk[i].starts_with("rgb=")) {
++                        if (tk[i] != "rgb=1" && tk[i] != "rgb=0") frame.error = "SESS_FRAME: expected rgb=0|1";
++                        frame.rgb = tk[i] == "rgb=1";
++                    } else if (tk[i].find('=') != std::string::npos) continue;
+                     else {
+                         char* e = nullptr;
+                         errno = 0;
+@@ -533,13 +545,14 @@ int Runtime::init_protocol() {
+                     frame_err("tokenizer: " + terr);
+                     continue;
+                 }
+-                SessIn s;
+-                s.img = std::move(img);
+-                s.fmt = fmt;
+-                s.w = fw;
+-                s.h = fh;
+-                s.text = std::move(tids);
+-                queue_frame(std::move(s));
++                if (!has_pts)
++                    frame.pts_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
++                frame.img = std::move(img);
++                frame.fmt = fmt;
++                frame.w = fw;
++                frame.h = fh;
++                frame.text = std::move(tids);
++                queue_frame(std::move(frame));
+                 continue;
+             }
+             if (l.rfind("SESS_FRAME_PAIR ", 0) == 0) {
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index 7b7abc3..43c8bda 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -330,20 +330,42 @@ struct Producer {
+     bool stepping = false;
+     uint64_t submitted = 0, completed = 0, consumed = 0;
+     std::string pending, error;
++    double pts_ms = 0;
++    bool rgb = false;
+     fusion::CompactVisionPacket latest;
+     int offered_width = 0;
+ 
+     void submit(Runtime::SessIn& input) {
++        if (!error.empty()) return;
++        if (!input.error.empty()) error = input.error;
+         if (input.is_pair || !input.text.empty() || !input.pre_text.empty() || input.img.empty() ||
+             !((input.w == 1024 && input.h == 576) || (input.w == 1280 && input.h == 720)))
+             error = "invalid A2 offer";
+         if (offered_width && offered_width != input.w) error = "compact before resizing A2";
++        if (submitted && input.pts_ms <= pts_ms) error = "pts_ms must strictly increase";
++        if (input.rgb && input.img.size() != (size_t) input.w * input.h * 3) error = "RGB size mismatch";
++        if (!error.empty()) {
++            work.notify_one();
++            ready.notify_all();
++            return;
++        }
+         offered_width = input.w;
++        pts_ms = input.pts_ms;
++        rgb = input.rgb;
+         pending = std::move(input.img);
+         ++submitted;
+         work.notify_one();
+     }
+ 
++    std::string wait(std::unique_lock<std::mutex>& lock, bool exact) {
++        if (!error.empty()) return error;
++        if (submitted <= consumed) return "no new A2 input";
++        const uint64_t need = exact ? submitted : consumed + 1;
++        if (!ready.wait_for(lock, std::chrono::seconds(15), [&] { return !error.empty() || latest.sequence >= need; }))
++            return "A2 encode timeout";
++        return error;
++    }
++
+     void drain(Runtime& runtime) {
+         std::lock_guard lock(runtime.sess_in_mu);
+         while (!runtime.in_lines.empty()) {
+@@ -361,7 +383,7 @@ struct Producer {
+     void run(std::stop_token stop, SessionRuntime& runtime) {
+         const int tower = std::max(runtime.o.vision_gpu, 0);
+         const basalt::core::OnDevice device(tower);
+-        fusion::DeviceRing ring(tower);
++        fusion::DeviceRing ring(tower, !runtime.o.vision_compressor.empty());
+         std::unique_lock lock(runtime.in_mu);
+         while (!stop.stop_requested()) {
+             if (stepping) drain(runtime);
+@@ -375,12 +397,15 @@ struct Producer {
+                     work.wait(lock, stop, [&] { return stepping || !pending.empty() || !error.empty(); });
+                 continue;
+             }
+-            auto jpeg = std::exchange(pending, {});
++            auto bytes = std::exchange(pending, {});
+             const uint64_t sequence = submitted;
+             const bool hd = offered_width == 1280;
++            const bool raw = rgb;
++            const double timestamp = pts_ms;
+             lock.unlock();
+             try {
+-                auto packet = ring.encode(runtime.slot_session(0), (size_t) runtime.desc().n_embd, sequence, jpeg, hd);
++                auto packet = ring.encode(runtime.slot_session(0), (size_t) runtime.desc().n_embd, sequence,
++                                          bytes, hd, raw, timestamp);
+                 lock.lock();
+                 latest = std::move(packet);
+                 ++completed;
+@@ -430,7 +455,7 @@ std::string bmp_wrap(const std::string& rgb, int w, int h) {
+ }  // namespace
+ 
+ void SessionRuntime::encode_frame(SessIn& in, basalt::model::ModelSession& target) {
+-    if (!in.is_pair && in.fmt == offer_frame) return;
++    if (!in.error.empty() || (!in.is_pair && in.fmt == offer_frame)) return;
+     const auto start = std::chrono::steady_clock::now();
+     auto& frame = in.frame;
+     const char* prefix = in.is_pair ? "SESS_FRAME_PAIR: " : "SESS_FRAME: ";
+@@ -596,13 +621,8 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         if (latch) {
+             const auto began = Clock::now();
+             std::unique_lock lock(in_mu);
+-            const uint64_t need = in.fmt == exact_frame ? producer->submitted : producer->consumed + 1;
+-            if (producer->error.empty() && producer->submitted <= producer->consumed)
+-                return err("SESS_FRAME: no new A2 input");
+-            if (!producer->ready.wait_for(lock, std::chrono::seconds(15), [&] {
+-                    return !producer->error.empty() || producer->latest.sequence >= need;
+-                })) return err("SESS_FRAME: A2 encode timeout");
+-            if (!producer->error.empty()) return err("SESS_FRAME: A2: " + producer->error);
++            if (auto failure = producer->wait(lock, in.fmt == exact_frame); !failure.empty())
++                return err("SESS_FRAME: A2: " + failure);
+             packet = std::move(producer->latest);
+             producer->consumed = packet.sequence;
+             completed = producer->completed;
+@@ -644,7 +664,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             append({0, 132, 12, 11, frame_identity(), std::move(detail), {}}, false);
+             sess.frames.back().joins_previous = true;
+         } else {
+-            append(std::move(in.frame), in.is_pair || latch);
++            append(std::move(in.frame), in.is_pair || (latch && o.vision_compressor.empty()));
+         }
+         sess.ids.insert(sess.ids.end(), in.text.begin(), in.text.end());
+         sess.pending_visual = true;
+@@ -653,7 +673,10 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+                         (long long) sess.ids.size(), n_rows, in.encode_ms, (unsigned long long) packet.sequence,
+                         (unsigned long long) completed, packet.layout.old, fusion::elapsed(packet.began),
+                         wait_ms, packet.download_ms);
+-            if (o.vision_gpu > 0) std::printf(" %.3f %s", packet.xfer_ms, packet.transport);
++            if (o.vision_gpu > 0 || !o.vision_compressor.empty()) std::printf(" %.3f %s", packet.xfer_ms, packet.transport);
++            if (!o.vision_compressor.empty())
++                std::printf(" %.6f %zu %.17g %d", packet.compress_ms, fusion::compressed_bytes,
++                            packet.pts_ms, packet.history_frames);
+             std::printf("\n");
+         } else
+             std::printf("SESS_FRAME_OK 0 %lld %d %.1f\n", (long long) sess.ids.size(), n_rows, in.encode_ms);
+@@ -661,6 +684,16 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         return Flow::next;
+     }
+     if (!sess.active && l.rfind("SESSSTART ", 0) != 0) return err("SESS: no session; SESS_START first");
++    if (l.starts_with("SESS_FLOW")) {
++        if (l != "SESS_FLOW WAIT") return err("SESS_FLOW: expected WAIT");
++        if (!producer) return err("SESS_FLOW: offer a frame first");
++        std::unique_lock lock(in_mu);
++        if (auto failure = producer->wait(lock, true); !failure.empty()) return err("SESS_FLOW: " + failure);
++        std::printf("SESS_FLOW_OK 0 %llu %llu\n", (unsigned long long) producer->latest.sequence,
++                    (unsigned long long) producer->completed);
++        std::fflush(stdout);
++        return Flow::next;
++    }
+     if (l.rfind("SESS_EVICT_VISION", 0) == 0) {
+         EvictRequest options;
+         if (!options.parse(l))
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index b5ee449..5c24e1b 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -444,6 +444,8 @@ public:
+     struct SessIn {
+         std::string img;
+         std::string img2;                ///< second frame when is_pair=true (native 2-frame temporal video group)
++        double pts_ms = 0;
++        bool rgb = false;
+         int fmt = 0;                     ///< 0: raw RGB, 1: JPEG/PNG bytes
+         int w = 0, h = 0;
+         std::vector<int32_t> pre_text;   ///< optional prefix tokens before <|vision_start|> (e.g. "<12.4 seconds>")
+diff --git a/src/vision/compressor.cu b/src/vision/compressor.cu
+new file mode 100644
+index 0000000..65ecb38
+--- /dev/null
++++ b/src/vision/compressor.cu
+@@ -0,0 +1,482 @@
++#include "compressor.hpp"
++#include "compressor_window.hpp"
++#include "vision_kernels.cuh"
++
++#include "basalt/log.hpp"
++#include "basalt/platform/file.hpp"
++
++#include <cublas_v2.h>
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++#include <math_constants.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include <stdexcept>
++#include <string>
++
++namespace basalt::vision {
++namespace compressor_detail {
++
++using BFloat = __nv_bfloat16;
++using Pair = __nv_bfloat162;
++
++constexpr int width = 2048, dim = 1024, hidden = 4352;
++constexpr int heads = 16, head_dim = dim / heads;
++constexpr int max_rows = 880, max_memory = max_rows + capacity * anchors;
++constexpr int threads = 256, warps = threads / 32;
++constexpr uint32_t parameters = 49998848;
++
++struct AttentionWeights {
++    BFloat query[dim * dim], key_value[2 * dim * dim], output[dim * dim];
++};
++
++struct LayerWeights {
++    BFloat cross_norm[dim], memory_norm[dim], self_norm[dim], ff_norm[dim];
++    AttentionWeights cross_attention, self_attention;
++    BFloat gate_up[2 * hidden * dim], down[dim * hidden];
++};
++
++struct Weights {
++    BFloat queries[176 * dim], input_projection[dim * width], input_norm[dim];
++    LayerWeights layers[2];
++    BFloat summary_norm[dim], gate[dim * 2 * dim], output_norm[dim], output_projection[width * dim];
++};
++
++static_assert(sizeof(Weights) == parameters * sizeof(uint16_t));
++
++struct Positions {
++    CompressorPosition rows[tokens];
++};
++
++struct Tables {
++    BFloat position[tokens * dim], native[(576 + 880) * dim];
++    float anchor[anchors * dim];
++};
++
++struct Workspace {
++    Tables tables;
++    BFloat ring[capacity * anchors * dim], summary[temporal * dim];
++    BFloat direct[spatial * width], state[tokens * dim];
++    BFloat memory[(max_memory + anchors) * dim], normalized[max_memory * dim];
++    BFloat wide[(max_rows + anchors) * width], key_value[max_memory * 2 * dim];
++    BFloat work[tokens * dim], query[tokens * dim], attended[tokens * dim];
++};
++
++static_assert((max_rows + anchors) * width >= tokens * 2 * hidden);
++static_assert(max_memory * dim >= tokens * hidden);
++static_assert(head_dim == 64 && dim == 4 * threads);
++
++__device__ float rounded(float value) {
++    return __bfloat162float(__float2bfloat16_rn(value));
++}
++
++__device__ float phase(float first, float second, int channel) {
++    const float frequency = expf(-9.210340372f * (channel % 256) / 256.f);
++    const float angle = (channel < 512 ? first : second) * frequency;
++    return channel % 512 < 256 ? sinf(angle) : cosf(angle);
++}
++
++__device__ void make_position(Tables* tables, const Positions& positions, int row, int channel) {
++    if (row < tokens) {
++        const auto coords = positions.rows[row];
++        const float value = phase(coords.height, coords.width, channel);
++        tables->position[row * dim + channel] = __float2bfloat16_rn(value);
++        if (row < anchors) tables->anchor[row * dim + channel] = value;
++        return;
++    }
++    const int index = row - tokens;
++    const int height = index < 576 ? 18 : 22, columns = index < 576 ? 32 : 40;
++    const int patch = index < 576 ? index : index - 576;
++    const float vertical = (patch / columns + 0.5f) * 9 / height - 0.5f;
++    const float horizontal = (patch % columns + 0.5f) * 16 / columns - 0.5f;
++    tables->native[index * dim + channel] = __float2bfloat16_rn(phase(vertical, horizontal, channel));
++}
++
++__global__ void compressor_positions(Tables* tables, Positions positions) {
++    make_position(tables, positions, blockIdx.y, blockIdx.x * threads + threadIdx.x);
++}
++
++__device__ void coarse_mean(const float* input, BFloat* output, int rows, int cell, int channel) {
++    const int height = rows == 576 ? 9 : 11, columns = rows == 576 ? 8 : 10;
++    const int first = cell / 4 * height * columns * 4 + cell % 4 * columns;
++    float sum = 0;
++    for (int vertical = 0; vertical < height; ++vertical)
++        for (int horizontal = 0; horizontal < columns; ++horizontal)
++            sum += input[(first + vertical * columns * 4 + horizontal) * width + channel];
++    output[cell * width + channel] = __float2bfloat16_rn(sum / (height * columns));
++}
++
++__global__ void compressor_coarse(const float* input, BFloat* output, int rows) {
++    coarse_mean(input, output, rows, blockIdx.y, blockIdx.x * threads + threadIdx.x);
++}
++
++__device__ float overlap(int source, int target, int patch, int cell) {
++    const int length = min((patch + 1) * target, (cell + 1) * source) - max(patch * target, cell * source);
++    return rounded(static_cast<float>(length) / source);
++}
++
++__device__ float area(const BFloat* input, int rows, int channels, int cell, int channel) {
++    const int vertical = cell / 16, horizontal = cell % 16;
++    if (rows == 576) {
++        const BFloat* start = input + (vertical * 64 + horizontal * 2) * channels + channel;
++        return rounded((__bfloat162float(start[0]) + __bfloat162float(start[channels]) +
++                        __bfloat162float(start[32 * channels]) + __bfloat162float(start[33 * channels])) * 0.25f);
++    }
++    float sum = 0;
++    for (int column = horizontal * 40 / 16; column * 16 < (horizontal + 1) * 40; ++column) {
++        float stripe = 0;
++        for (int row = vertical * 22 / 9; row * 9 < (vertical + 1) * 22; ++row)
++            stripe += overlap(22, 9, row, vertical) * __bfloat162float(input[(row * 40 + column) * channels + channel]);
++        sum += overlap(40, 16, column, horizontal) * rounded(stripe);
++    }
++    return rounded(sum);
++}
++
++__device__ void pool(Workspace* workspace, const BFloat* projected, const BFloat* queries, int rows,
++                     int cell, int channel) {
++    if (channel < width) {
++        const float direct = area(workspace->wide, rows, width, cell, channel);
++        workspace->direct[cell * width + channel] = __float2bfloat16_rn(direct);
++        return;
++    }
++    channel -= width;
++    const int index = (temporal + cell) * dim + channel;
++    const float local = area(projected, rows, dim, cell, channel);
++    const float query = rounded(local + __bfloat162float(queries[(32 + cell) * dim + channel]));
++    workspace->state[index] = __float2bfloat16_rn(query + __bfloat162float(workspace->tables.position[index]));
++}
++
++__global__ void compressor_pool(Workspace* workspace, const BFloat* projected, const BFloat* queries, int rows) {
++    pool(workspace, projected, queries, rows, blockIdx.y, blockIdx.x * threads + threadIdx.x);
++}
++
++__device__ float warp_sum(float value) {
++    for (int offset = 16; offset; offset >>= 1) value += __shfl_xor_sync(0xffffffff, value, offset);
++    return value;
++}
++
++__device__ void norm_row(const BFloat* input, const BFloat* weight, BFloat* output, const BFloat* candidate,
++                         int row, int lane) {
++    float sum = 0;
++    for (int channel = lane; channel < dim; channel += 32) {
++        const float value = __bfloat162float(input[row * dim + channel]);
++        sum += value * value;
++    }
++    const float scale = rsqrtf(warp_sum(sum) / dim + 1e-6f);
++    const int base = row * (candidate ? 2 * dim : dim);
++    for (int channel = lane; channel < dim; channel += 32) {
++        const float value = __bfloat162float(input[row * dim + channel]) * scale * __bfloat162float(weight[channel]);
++        if (candidate) output[base + channel] = candidate[row * dim + channel];
++        output[base + channel + (candidate ? dim : 0)] = __float2bfloat16_rn(value);
++    }
++}
++
++__global__ void compressor_norm(const BFloat* input, const BFloat* weight, BFloat* output, const BFloat* candidate) {
++    norm_row(input, weight, output, candidate, blockIdx.x * warps + threadIdx.x / 32, threadIdx.x % 32);
++}
++
++__device__ void history(Workspace* workspace, const Window& window, int frame, int channel) {
++    const int slot = (window.first + frame) % capacity;
++    const int previous = frame ? (slot + capacity - 1) % capacity : slot;
++    const float timing = phase(window.age[frame], window.elapsed[frame], channel);
++    for (int cell = 0; cell < anchors; ++cell) {
++        const int index = cell * dim + channel;
++        const float content = __bfloat162float(workspace->ring[slot * anchors * dim + index]);
++        const float delta = rounded(content - __bfloat162float(workspace->ring[previous * anchors * dim + index]));
++        const float position = rounded(timing + workspace->tables.anchor[index]);
++        workspace->memory[frame * anchors * dim + index] = __float2bfloat16_rn(rounded(content + delta) + position);
++    }
++}
++
++__global__ void compressor_history(Workspace* workspace, Window window) {
++    history(workspace, window, blockIdx.y, blockIdx.x * threads + threadIdx.x);
++}
++
++__device__ void summarize(Workspace* workspace, const BFloat* queries, Layout layout, int index) {
++    const int first = index < anchors * dim ? 0 : layout.older;
++    const int end = index < anchors * dim ? layout.older : layout.frames;
++    const float weight = rounded(1.f / max(1, end - first));
++    float sum = 0;
++    for (int frame = first; frame < end; ++frame)
++        sum += weight * __bfloat162float(workspace->memory[frame * anchors * dim + index % (anchors * dim)]);
++    workspace->summary[index] = __float2bfloat16_rn(sum);
++    const BFloat initial = __hadd(queries[index], workspace->tables.position[index]);
++    workspace->state[index] = __hadd(initial, workspace->summary[index]);
++}
++
++__global__ void compressor_queries(Workspace* workspace, const BFloat* queries, Layout layout) {
++    summarize(workspace, queries, layout, blockIdx.x * threads + threadIdx.x);
++}
++
++__device__ void add_pair(Pair* destination, const Pair* source, int index) {
++    destination[index] = __hadd2(destination[index], source[index]);
++}
++
++__global__ void compressor_add(BFloat* destination, const BFloat* source) {
++    add_pair(reinterpret_cast<Pair*>(destination), reinterpret_cast<const Pair*>(source),
++             blockIdx.x * threads + threadIdx.x);
++}
++
++constexpr int attention_warps = 4;
++constexpr int max_keys = capacity * anchors;
++static_assert(max_keys >= tokens);
++
++struct AttentionScratch {
++    float scores[max_keys];
++    float2 partial[attention_warps][32];
++    float inverse;
++};
++
++__device__ void attention_head(const Pair* query, const Pair* key_value, Pair* output, Keys keys,
++                               AttentionScratch& scratch, int row, int head, int warp, int lane) {
++    const int channel = head * 32 + lane;
++    const int index = row * (dim / 2) + channel;
++    if (!keys.count) {
++        if (!warp) output[index] = __floats2bfloat162_rn(0.f, 0.f);
++        return;
++    }
++    const float2 vector = __bfloat1622float2(query[index]);
++    for (int item = warp; item < keys.count; item += attention_warps) {
++        const float2 key = __bfloat1622float2(key_value[keys.at(item) * dim + channel]);
++        const float score = warp_sum(vector.x * key.x + vector.y * key.y) * 0.125f;
++        if (!lane) scratch.scores[item] = score;
++    }
++    __syncthreads();
++    if (!warp) {
++        float peak = -CUDART_INF_F;
++        for (int item = lane; item < keys.count; item += 32) peak = fmaxf(peak, scratch.scores[item]);
++        for (int offset = 16; offset; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, offset));
++        float total = 0;
++        for (int item = lane; item < keys.count; item += 32) {
++            const float weight = expf(scratch.scores[item] - peak);
++            scratch.scores[item] = weight;
++            total += weight;
++        }
++        const float denominator = warp_sum(total);
++        if (!lane) scratch.inverse = 1.f / denominator;
++    }
++    __syncthreads();
++    float2 sum = make_float2(0, 0);
++    for (int item = warp; item < keys.count; item += attention_warps) {
++        const float2 value = __bfloat1622float2(key_value[keys.at(item) * dim + dim / 2 + channel]);
++        sum.x += scratch.scores[item] * value.x;
++        sum.y += scratch.scores[item] * value.y;
++    }
++    scratch.partial[warp][lane] = sum;
++    __syncthreads();
++    if (!warp) {
++        for (int part = 1; part < attention_warps; ++part) {
++            sum.x += scratch.partial[part][lane].x;
++            sum.y += scratch.partial[part][lane].y;
++        }
++        output[index] = __floats2bfloat162_rn(sum.x * scratch.inverse, sum.y * scratch.inverse);
++    }
++}
++
++__global__ void compressor_attention(Workspace* workspace, Layout layout, int rows) {
++    __shared__ AttentionScratch scratch;
++    const int row = blockIdx.y;
++    const Keys keys = rows ? layout.cross(row, rows) : layout.self(row);
++    attention_head(reinterpret_cast<const Pair*>(workspace->query), reinterpret_cast<const Pair*>(workspace->key_value),
++                   reinterpret_cast<Pair*>(workspace->attended), keys, scratch, row, blockIdx.x, threadIdx.x / 32, threadIdx.x % 32);
++}
++
++__device__ void gated_silu(const BFloat* gate_up, BFloat* output, int index) {
++    const int base = index + index / hidden * hidden;
++    const float gate = __bfloat162float(gate_up[base]);
++    const float silu = rounded(gate / (1.f + expf(-gate)));
++    output[index] = __float2bfloat16_rn(silu * __bfloat162float(gate_up[base + hidden]));
++}
++
++__global__ void compressor_silu(const BFloat* gate_up, BFloat* output) {
++    gated_silu(gate_up, output, blockIdx.x * threads + threadIdx.x);
++}
++
++__device__ void fuse(Workspace* workspace, const BFloat* queries, Layout layout, int index) {
++    const int row = index / dim;
++    if (!layout.present(row)) {
++        workspace->state[index] = __hadd(queries[index], workspace->tables.position[index]);
++        return;
++    }
++    const float gate = rounded(1.f / (1.f + expf(-__bfloat162float(workspace->work[index]))));
++    const float candidate = __bfloat162float(workspace->state[index]);
++    const float pooled = __bfloat162float(workspace->wide[index + (row + 1) * dim]);
++    workspace->state[index] = __float2bfloat16_rn(rounded(gate * candidate) + rounded(rounded(1.f - gate) * pooled));
++}
++
++__global__ void compressor_fuse(Workspace* workspace, const BFloat* queries, Layout layout) {
++    fuse(workspace, queries, layout, blockIdx.x * threads + threadIdx.x);
++}
++
++void check(cudaError_t status) {
++    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
++}
++
++void check(cublasStatus_t status) {
++    if (status != CUBLAS_STATUS_SUCCESS)
++        throw std::runtime_error("cuBLAS status " + std::to_string(static_cast<int>(status)));
++}
++
++std::unique_ptr<Weights> read_weights(const char* path) {
++    struct Header {
++        char magic[8];
++        uint32_t elements, span;
++    } header{};
++    static_assert(sizeof(Header) == 16);
++    uint64_t bytes = 0;
++    if (!path || !platform::file_size(path, bytes) || bytes != sizeof(Header) + sizeof(Weights))
++        throw std::runtime_error("missing file or wrong weight size");
++    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(platform::open_file_utf8(path, "rb"), &std::fclose);
++    if (!file || std::fread(&header, sizeof(header), 1, file.get()) != 1 ||
++        std::memcmp(header.magic, "FLOWB001", 8) || header.elements != parameters || header.span != history_ms)
++        throw std::runtime_error("invalid FLOWB001 header");
++    std::unique_ptr<Weights> host(new Weights);
++    if (std::fread(host.get(), sizeof(Weights), 1, file.get()) != 1)
++        throw std::runtime_error("incomplete compressor weights");
++    return host;
++}
++
++}
++
++using namespace compressor_detail;
++
++struct Compressor {
++    cudaStream_t stream = nullptr;
++    cublasHandle_t blas = nullptr;
++    Weights* weights = nullptr;
++    Workspace* scratch = nullptr;
++    Timeline timeline;
++    int history_frames = 0;
++
++    ~Compressor() {
++        if (blas) cublasDestroy(blas);
++        if (scratch) cudaFree(scratch);
++        if (weights) cudaFree(weights);
++    }
++
++    void load(const char* path) {
++        const auto host = read_weights(path);
++        check(cudaMalloc(&weights, sizeof(Weights)));
++        check(cudaMalloc(&scratch, sizeof(Workspace)));
++        check(cublasCreate(&blas));
++        check(cublasSetStream(blas, stream));
++        check(cublasSetMathMode(blas, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
++        Positions positions;
++        for (int row = 0; row < tokens; ++row) positions.rows[row] = compressor_position(row);
++        check(cudaMemcpyAsync(weights, host.get(), sizeof(Weights), cudaMemcpyHostToDevice, stream));
++        compressor_positions<<<dim3(dim / threads, tokens + 576 + 880), threads, 0, stream>>>(&scratch->tables, positions);
++        check(cudaGetLastError());
++        check(cudaStreamSynchronize(stream));
++    }
++
++    void linear(const BFloat* input, const BFloat* matrix, BFloat* output, int rows, int in_dim, int out_dim) const {
++        check(cudaGetLastError());
++        const float one = 1.f, zero = 0.f;
++        check(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out_dim, rows, in_dim, &one, matrix, CUDA_R_16BF, in_dim,
++                           input, CUDA_R_16BF, in_dim, &zero, output, CUDA_R_16BF, out_dim,
++                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
++    }
++
++    void norm(const BFloat* input, const BFloat* weight, BFloat* output, int rows, const BFloat* candidate = nullptr) const {
++        compressor_norm<<<rows / warps, threads, 0, stream>>>(input, weight, output, candidate);
++    }
++
++    void add(BFloat* destination, const BFloat* source, int count) const {
++        compressor_add<<<count / (2 * threads), threads, 0, stream>>>(destination, source);
++    }
++
++    void attention(const AttentionWeights& matrices, const BFloat* source, int length, Layout layout, int rows) const {
++        linear(scratch->work, matrices.query, scratch->query, tokens, dim, dim);
++        linear(source, matrices.key_value, scratch->key_value, length, dim, 2 * dim);
++        compressor_attention<<<dim3(heads, tokens), attention_warps * 32, 0, stream>>>(scratch, layout, rows);
++        linear(scratch->attended, matrices.output, scratch->work, tokens, dim, dim);
++        add(scratch->state, scratch->work, tokens * dim);
++    }
++
++    void layer(const LayerWeights& matrices, Layout layout, int rows) const {
++        const int length = layout.frames * anchors + rows;
++        norm(scratch->state, matrices.cross_norm, scratch->work, tokens);
++        norm(scratch->memory, matrices.memory_norm, scratch->normalized, length);
++        attention(matrices.cross_attention, scratch->normalized, length, layout, rows);
++        norm(scratch->state, matrices.self_norm, scratch->work, tokens);
++        attention(matrices.self_attention, scratch->work, tokens, layout, 0);
++        norm(scratch->state, matrices.ff_norm, scratch->work, tokens);
++        linear(scratch->work, matrices.gate_up, scratch->wide, tokens, dim, 2 * hidden);
++        compressor_silu<<<tokens * hidden / threads, threads, 0, stream>>>(scratch->wide, scratch->normalized);
++        linear(scratch->normalized, matrices.down, scratch->work, tokens, hidden, dim);
++        add(scratch->state, scratch->work, tokens * dim);
++    }
++
++    void forward(const float* input, int rows, double pts_ms, BFloat* output) {
++        const Window window = timeline.window(pts_ms);
++        const Layout layout = window.layout;
++        BFloat* projected = scratch->memory + layout.frames * anchors * dim;
++        launch_to_bf16(input, scratch->wide, rows * width, stream);
++        compressor_coarse<<<dim3(width / threads, anchors), threads, 0, stream>>>(input, scratch->wide + rows * width, rows);
++        linear(scratch->wide, weights->input_projection, projected, rows + anchors, width, dim);
++        norm(projected, weights->input_norm, projected, rows + anchors);
++        compressor_pool<<<dim3((width + dim) / threads, spatial), threads, 0, stream>>>(scratch, projected, weights->queries, rows);
++        add(projected, scratch->tables.native + (rows == 576 ? 0 : 576 * dim), rows * dim);
++        if (layout.frames)
++            compressor_history<<<dim3(dim / threads, layout.frames), threads, 0, stream>>>(scratch, window);
++        compressor_queries<<<temporal * dim / threads, threads, 0, stream>>>(scratch, weights->queries, layout);
++        for (int index = 0; index < 2; ++index) layer(weights->layers[index], layout, rows);
++        norm(scratch->summary, weights->summary_norm, scratch->wide, temporal, scratch->state);
++        linear(scratch->wide, weights->gate, scratch->work, temporal, 2 * dim, dim);
++        compressor_fuse<<<temporal * dim / threads, threads, 0, stream>>>(scratch, weights->queries, layout);
++        norm(scratch->state, weights->output_norm, scratch->work, tokens);
++        linear(scratch->work, weights->output_projection, output, tokens, dim, width);
++        add(output + temporal * width, scratch->direct, spatial * width);
++        check(cudaGetLastError());
++        check(cudaMemcpyAsync(scratch->ring + timeline.next * anchors * dim, projected + rows * dim,
++                              anchors * dim * sizeof(BFloat), cudaMemcpyDeviceToDevice, stream));
++        timeline.append(rows, pts_ms, layout.frames);
++        history_frames = layout.frames;
++    }
++};
++
++Compressor* compressor_open(const char* path, cudaStream_t stream) {
++    try {
++        auto compressor = std::make_unique<Compressor>();
++        compressor->stream = stream;
++        compressor->load(path);
++        return compressor.release();
++    } catch (const std::exception& error) {
++        log::error("basalt compressor", "%s: %s", path ? path : "(null)", error.what());
++        return nullptr;
++    }
++}
++
++void compressor_close(Compressor* compressor) {
++    delete compressor;
++}
++
++void compressor_reset(Compressor* compressor) {
++    if (!compressor) return;
++    compressor->timeline = {};
++    compressor->history_frames = 0;
++}
++
++int compressor_history_frames(const Compressor* compressor) {
++    return compressor ? compressor->history_frames : 0;
++}
++
++bool compressor_forward(Compressor* compressor, const float* device_input, int rows, double pts_ms,
++                        void* device_bf16_output) {
++    if (!compressor || !device_input || !device_bf16_output || !compressor->timeline.accepts(rows, pts_ms)) {
++        log::error("basalt compressor", "invalid buffers, grid or non-increasing PTS (rows=%d, pts_ms=%.9g)", rows, pts_ms);
++        return false;
++    }
++    try {
++        compressor->forward(device_input, rows, pts_ms, static_cast<BFloat*>(device_bf16_output));
++        return true;
++    } catch (const std::exception& error) {
++        log::error("basalt compressor", "forward: %s", error.what());
++        return false;
++    }
++}
++
++}
+diff --git a/src/vision/compressor.hpp b/src/vision/compressor.hpp
+new file mode 100644
+index 0000000..460bdca
+--- /dev/null
++++ b/src/vision/compressor.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include "compressor_position.hpp"
++
++#include <cuda_runtime_api.h>
++
++namespace basalt::vision {
++
++struct Compressor;
++
++Compressor* compressor_open(const char* path, cudaStream_t stream);
++void compressor_close(Compressor* compressor);
++void compressor_reset(Compressor* compressor);
++int compressor_history_frames(const Compressor* compressor);
++bool compressor_forward(Compressor* compressor, const float* device_input, int rows, double pts_ms,
++                        void* device_bf16_output);
++
++}
+diff --git a/src/vision/compressor_position.hpp b/src/vision/compressor_position.hpp
+new file mode 100644
+index 0000000..224d5cc
+--- /dev/null
++++ b/src/vision/compressor_position.hpp
+@@ -0,0 +1,14 @@
++#pragma once
++
++namespace basalt::vision {
++
++struct CompressorPosition {
++    int time, height, width;
++};
++
++constexpr CompressorPosition compressor_position(int row) {
++    if (row < 16) return {row / 8, 2 + 4 * (row % 8 / 4), 2 + 4 * (row % 4)};
++    return {2, (row - 16) / 16, (row - 16) % 16};
++}
++
++}
+diff --git a/src/vision/compressor_window.hpp b/src/vision/compressor_window.hpp
+new file mode 100644
+index 0000000..3b47e47
+--- /dev/null
++++ b/src/vision/compressor_window.hpp
+@@ -0,0 +1,94 @@
++#pragma once
++
++#include <cuda_runtime_api.h>
++
++#include <cmath>
++
++namespace basalt::vision::compressor_detail {
++
++constexpr int capacity = 24;
++constexpr int history_ms = 1000;
++constexpr int anchors = 8;
++constexpr int temporal = 2 * anchors;
++constexpr int spatial = 9 * 16;
++constexpr int tokens = temporal + spatial;
++
++struct Keys {
++    int count, first;
++    int columns = 0, stride = 0, spatial_begin = -1;
++
++    __host__ __device__ int at(int index) const {
++        if (spatial_begin >= 0 && index >= spatial_begin) return temporal + index - spatial_begin;
++        if (!columns) return first + index;
++        return first + index / columns * stride + index % columns;
++    }
++};
++
++struct Layout {
++    int frames = 0, older = 0;
++
++    __host__ __device__ bool present(int row) const {
++        return row < anchors ? older > 0 : frames > older;
++    }
++
++    __host__ __device__ Keys self(int row) const {
++        if (row < temporal && !present(row)) return {1, row};
++        const int prefix = (older ? anchors : 0) + (row >= anchors && frames > older ? anchors : 0);
++        return {prefix + (row >= temporal ? spatial : 0), older ? 0 : anchors, 0, 0, prefix};
++    }
++
++    __host__ __device__ Keys cross(int row, int rows) const {
++        if (row < temporal) {
++            const int count = row < anchors ? older : frames;
++            return {present(row) ? count * anchors : 0, 0};
++        }
++        const int height = rows == 576 ? 18 : 22, width = rows == 576 ? 32 : 40;
++        const int vertical = (row - temporal) / 16, horizontal = (row - temporal) % 16;
++        const int top = vertical == 0 ? 0 : (vertical - 1) * height / 9;
++        const int left = horizontal == 0 ? 0 : (horizontal - 1) * width / 16;
++        const int bottom = vertical == 8 ? height : ((vertical + 2) * height + 8) / 9;
++        const int right = horizontal == 15 ? width : ((horizontal + 2) * width + 15) / 16;
++        return {(bottom - top) * (right - left), frames * anchors + top * width + left, right - left, width};
++    }
++};
++
++struct Window {
++    Layout layout;
++    int first = 0;
++    float age[capacity]{}, elapsed[capacity]{};
++};
++
++struct Timeline {
++    double pts[capacity]{};
++    int next = 0, count = 0, grid = 0;
++
++    bool accepts(int rows, double now) const {
++        return (rows == 576 || rows == 880) && std::isfinite(now) &&
++               (!count || (grid == rows && now > pts[(next + capacity - 1) % capacity]));
++    }
++
++    Window window(double now) const {
++        Window result;
++        for (int index = 0; index < count; ++index) {
++            const int slot = (next + capacity - count + index) % capacity;
++            const double age = now - pts[slot];
++            if (age > history_ms) continue;
++            const int frame = result.layout.frames++;
++            if (!frame) result.first = slot;
++            if (age > history_ms / 2) ++result.layout.older;
++            const double elapsed = frame ? (now - pts[(slot + capacity - 1) % capacity]) - age : 0;
++            result.age[frame] = static_cast<float>(age * 0.024);
++            result.elapsed[frame] = static_cast<float>(elapsed * 0.024);
++        }
++        return result;
++    }
++
++    void append(int rows, double now, int kept) {
++        pts[next] = now;
++        next = (next + 1) % capacity;
++        grid = rows;
++        count = kept < capacity ? kept + 1 : capacity;
++    }
++};
++
++}
+diff --git a/src/vision/encoder_cuda.cu b/src/vision/encoder_cuda.cu
+index 7792308..47dc3df 100644
+--- a/src/vision/encoder_cuda.cu
++++ b/src/vision/encoder_cuda.cu
+@@ -15,6 +15,7 @@
+ #include <cstring>
+ 
+ #include "basalt/vision/preprocess.hpp"
++#include "compressor.hpp"
+ #include "flow_capture.hpp"
+ #include "hy4_weights.hpp"
+ #include "vision_kernels.cuh"
+@@ -124,6 +125,7 @@ struct CudaEncoder::Impl {
+     size_t o_stdb = 0, o_stds = 0;
+     float *stdb = nullptr, *stds = nullptr;
+     cudaStream_t stream = nullptr;
++    Compressor* compressor = nullptr;
+     cublasHandle_t blas = nullptr;
+     int device = -1;
+     int image_device = -1;
+@@ -163,6 +165,7 @@ struct CudaEncoder::Impl {
+     ~Impl() {
+         const basalt::core::OnDevice od(device);
+         if (stream) (void) cudaStreamSynchronize(stream);
++        if (compressor) compressor_close(compressor);
+         if (own) {
+             cudaFree(own);
+             own = nullptr;
+@@ -773,7 +776,22 @@ struct CudaEncoder::Impl {
+                 return false;
+             }
+             capture.stream = stream;
+-            CK(cudaMemcpyAsync(capture.dst, d_out, capture.elements * sizeof(float), cudaMemcpyDeviceToDevice, stream));
++            if (capture.bf16_output) {
++                if (!compressor || proj != 2048) {
++                    fail("FLOWB001 needs a loaded compressor and 2048-wide projector");
++                    return false;
++                }
++                if (capture.reset) compressor_reset(compressor);
++                CK(cudaEventRecord(capture.begin, stream));
++                if (!compressor_forward(compressor, d_out, out_rows, capture.pts_ms, capture.bf16_output)) {
++                    fail("FLOWB001 forward failed");
++                    return false;
++                }
++                CK(cudaEventRecord(capture.end, stream));
++                capture.history_frames = compressor_history_frames(compressor);
++            } else {
++                CK(cudaMemcpyAsync(capture.dst, d_out, capture.elements * sizeof(float), cudaMemcpyDeviceToDevice, stream));
++            }
+         } else {
+             out.resize((size_t) out_rows * proj);
+             CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
+@@ -960,6 +978,11 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
+ 
+ bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
+ bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
++bool CudaEncoder::load_compressor(const char* path) {
++    if (!impl_->stream || impl_->compressor || impl_->proj != 2048) return false;
++    impl_->compressor = compressor_open(path, impl_->stream);
++    return impl_->compressor != nullptr;
++}
+ size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
+ size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
+ bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string& err) {
+diff --git a/src/vision/flow_capture.hpp b/src/vision/flow_capture.hpp
+index 5952e6e..d727245 100644
+--- a/src/vision/flow_capture.hpp
++++ b/src/vision/flow_capture.hpp
+@@ -9,6 +9,11 @@ struct Capture {
+     float* dst;
+     size_t elements;
+     cudaStream_t stream = nullptr;
++    void* bf16_output = nullptr;
++    double pts_ms = 0;
++    bool reset = false;
++    cudaEvent_t begin = nullptr, end = nullptr;
++    int history_frames = 0;
+ };
+ 
+ inline thread_local Capture* capture = nullptr;
+diff --git a/src/vision/flow_device.hpp b/src/vision/flow_device.hpp
+index 36238b6..5eee9f8 100644
+--- a/src/vision/flow_device.hpp
++++ b/src/vision/flow_device.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "basalt/model/adapter.hpp"
+ #include "basalt/core/on_device.hpp"
++#include "basalt/kernels/dense_ops.hpp"
+ #include "basalt/vision/preprocess.hpp"
+ #include "flow_capture.hpp"
+ #include "flow_selection.hpp"
+@@ -18,6 +19,9 @@ struct CompactVisionPacket {
+     int count = 0;
+     const char* transport = "local";
+     double encode_ms = 0, download_ms = 0, xfer_ms = 0;
++    double pts_ms = 0;
++    float compress_ms = 0;
++    int history_frames = 0;
+ 
+     bool valid() const {
+         if (!rows) return false;
+@@ -34,6 +38,10 @@ class DeviceRing {
+     Selector selector_;
+     HdSelector hd_selector_;
+     const int device_;
++    const bool compressed_;
++    cudaEvent_t begin_ = nullptr, end_ = nullptr;
++    uint16_t* encoded_ = nullptr;
++    uint16_t* received_ = nullptr;
+     int peer_ = 0, grid_ = 0;
+     cudaStream_t receive_ = nullptr;
+     void* staging_ = nullptr;
+@@ -63,17 +71,26 @@ class DeviceRing {
+ 
+     void initialize(int grid, size_t columns) {
+         const size_t packet_elements = (history + live) * columns;
+-        check(cudaMalloc((void**) &ring_, (grid * depth * columns + (device_ ? 2 * packet_elements : 0)) * sizeof(float)));
++        if (compressed_) {
++            if (columns != compressed_width) throw std::runtime_error("FLOWB001 requires 2048 columns");
++            check(cudaEventCreate(&begin_));
++            check(cudaEventCreate(&end_));
++            check(cudaMalloc((void**) &encoded_, compressed_bytes));
++        } else {
++            check(cudaMalloc((void**) &ring_, (grid * depth * columns + (device_ ? 2 * packet_elements : 0)) * sizeof(float)));
++        }
+         if (device_) {
+             check(cudaDeviceCanAccessPeer(&peer_, 0, device_));
+-            if (!peer_) check(cudaHostAlloc(&staging_, packet_elements * sizeof(float), cudaHostAllocPortable));
++            const size_t bytes = compressed_ ? compressed_bytes : packet_elements * sizeof(float);
++            if (!peer_) check(cudaHostAlloc(&staging_, bytes, cudaHostAllocPortable));
+         }
+         const basalt::core::OnDevice main_device(0);
+         check(cudaStreamCreateWithFlags(&receive_, cudaStreamNonBlocking));
++        if (compressed_ && device_) check(cudaMalloc((void**) &received_, compressed_bytes));
+         grid_ = grid;
+     }
+ 
+-    void transfer(CompactVisionPacket& packet, float* dst, const float* src, size_t bytes, cudaStream_t stream) {
++    void transfer(CompactVisionPacket& packet, void* dst, const void* src, size_t bytes, cudaStream_t stream) {
+         if (!device_) return;
+         const auto start = std::chrono::steady_clock::now();
+         if (!peer_) {
+@@ -90,27 +107,37 @@ class DeviceRing {
+     }
+ 
+ public:
+-    explicit DeviceRing(int device) : device_(device) {}
++    DeviceRing(int device, bool compressed) : device_(device), compressed_(compressed) {}
+     DeviceRing(const DeviceRing&) = delete;
+     DeviceRing& operator=(const DeviceRing&) = delete;
+     ~DeviceRing() {
+         if (ring_) cudaFree(ring_);
++        if (encoded_) cudaFree(encoded_);
++        if (begin_) cudaEventDestroy(begin_);
++        if (end_) cudaEventDestroy(end_);
+         const basalt::core::OnDevice main_device(0);
+         if (receive_) {
+             cudaStreamSynchronize(receive_);
+             cudaStreamDestroy(receive_);
+         }
++        if (received_) cudaFree(received_);
+         if (staging_) cudaFreeHost(staging_);
+     }
+ 
+     CompactVisionPacket encode(basalt::model::ModelSession& target, size_t columns, uint64_t sequence,
+-                               const std::string& jpeg, bool hd) {
++                               const std::string& bytes, bool hd, bool rgb, double pts_ms) {
+         CompactVisionPacket packet;
+         packet.sequence = sequence;
++        packet.pts_ms = pts_ms;
+         packet.began = std::chrono::steady_clock::now();
+         Image image;
+         std::string error;
+-        if (!decode_image((const uint8_t*) jpeg.data(), jpeg.size(), image, error, 1280 * 720))
++        if (rgb) {
++            image.w = hd ? 1280 : 1024;
++            image.h = hd ? 720 : 576;
++            const auto* pixels = reinterpret_cast<const uint8_t*>(bytes.data());
++            image.rgb.assign(pixels, pixels + bytes.size());
++        } else if (!decode_image((const uint8_t*) bytes.data(), bytes.size(), image, error, 1280 * 720))
+             throw std::runtime_error(error);
+         if (image.w != (hd ? 1280 : 1024) || image.h != (hd ? 720 : 576))
+             throw std::runtime_error("A2 image dimensions disagree with header");
+@@ -118,12 +145,22 @@ public:
+         const int grid = hd ? hd_cells : cells;
+         if (image.w != (hd ? 40 : width) * 32 || image.h != (hd ? 22 : height) * 32 || (grid_ && grid_ != grid))
+             throw std::runtime_error("A2 grid changed; compact before resizing");
+-        if (!ring_) initialize(grid, columns);
+-        packet.layout = hd ? hd_selector_.select(image.rgb.data(), packet.began)
+-                           : selector_.select(image.rgb.data(), packet.began);
++        const bool initial = !grid_;
++        if (initial) initialize(grid, columns);
++        Capture output{nullptr, grid * columns};
++        if (compressed_) {
++            output.bf16_output = encoded_;
++            output.pts_ms = pts_ms;
++            output.reset = initial;
++            output.begin = begin_;
++            output.end = end_;
++            packet.layout = compressed_layout();
++        } else {
++            packet.layout = hd ? hd_selector_.select(image.rgb.data(), pts_ms) : selector_.select(image.rgb.data(), pts_ms);
++            output.dst = ring_ + packet.layout.points.back().slot * grid * columns;
++        }
+         normalize_planar(image, planar_);
+         patchify(planar_, {image.w, image.h}, {}, patches_);
+-        Capture output{ring_ + packet.layout.points.back().slot * grid * columns, grid * columns};
+         {
+             struct Reset {
+                 ~Reset() { capture = nullptr; }
+@@ -134,7 +171,19 @@ public:
+             if (!result.ok()) throw std::runtime_error(result.message);
+             if (!output.stream) throw std::runtime_error("projector does not support device capture");
+         }
+-        auto receipt = acquire((history + live) * columns);
++        packet.count = (int) packet.layout.points.size();
++        auto receipt = acquire(packet.count * columns);
++        if (compressed_) {
++            check(cudaEventElapsedTime(&packet.compress_ms, begin_, end_));
++            packet.history_frames = output.history_frames;
++            transfer(packet, received_, encoded_, compressed_bytes, output.stream);
++            const basalt::core::OnDevice main_device(0);
++            basalt::kernels::to_f32(device_ ? received_ : encoded_, receipt.get(), compressed_rows * compressed_width, receive_);
++            check(cudaStreamSynchronize(receive_));
++            packet.rows = std::move(receipt);
++            packet.encode_ms = elapsed(packet.began);
++            return packet;
++        }
+         float* compact = device_ ? ring_ + (grid * depth + buffer_ * (history + live)) * columns : receipt.get();
+         buffer_ ^= 1;
+         const auto& points = packet.layout.points;
+@@ -150,7 +199,6 @@ public:
+         check(cudaStreamSynchronize(output.stream));
+         transfer(packet, receipt.get(), compact, points.size() * columns * sizeof(float), output.stream);
+         packet.rows = std::move(receipt);
+-        packet.count = (int) points.size();
+         packet.encode_ms = elapsed(packet.began);
+         return packet;
+     }
+diff --git a/src/vision/flow_selection.hpp b/src/vision/flow_selection.hpp
+index c350343..d856e71 100644
+--- a/src/vision/flow_selection.hpp
++++ b/src/vision/flow_selection.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "compressor_position.hpp"
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
+@@ -17,6 +18,9 @@ constexpr int hd_cells = 40 * 22;
+ constexpr int depth = 13;
+ constexpr int history = 48;
+ constexpr int live = 176;
++constexpr int compressed_rows = 160;
++constexpr int compressed_width = 2048;
++constexpr size_t compressed_bytes = compressed_rows * compressed_width * sizeof(uint16_t);
+ using Time = std::chrono::steady_clock::time_point;
+ 
+ struct Point {
+@@ -38,6 +42,18 @@ struct Layout {
+     }
+ };
+ 
++inline Layout compressed_layout() {
++    Layout result;
++    result.columns = 16;
++    result.old = 16;
++    result.points.reserve(compressed_rows);
++    for (int row = 0; row < compressed_rows; ++row) {
++        const auto position = compressor_position(row);
++        result.points.push_back({position.time, position.height * result.columns + position.width, 0});
++    }
++    return result;
++}
++
+ inline thread_local std::vector<Layout> layouts;
+ 
+ inline const Layout* lookup(int key, int count) {
+@@ -52,7 +68,7 @@ class GridSelector {
+     using Sample = std::array<int, cells>;
+     struct Frame {
+         int slot;
+-        Time at;
++        double pts_ms;
+         Sample light{}, motion{};
+     };
+     std::deque<Frame> frames_;
+@@ -72,10 +88,10 @@ class GridSelector {
+     }
+ 
+ public:
+-    Layout select(const uint8_t* rgb, Time now) {
+-        while (!frames_.empty() && (frames_.size() >= depth || now - frames_.front().at > std::chrono::milliseconds(500)))
++    Layout select(const uint8_t* rgb, double pts_ms) {
++        while (!frames_.empty() && (frames_.size() >= depth || pts_ms - frames_.front().pts_ms > 500))
+             frames_.pop_front();
+-        Frame current{next_, now};
++        Frame current{next_, pts_ms};
+         next_ = (next_ + 1) % depth;
+         for (int cell = 0; cell < cells; ++cell) {
+             const int top = cell / width * 32, left = cell % width * 32;
+diff --git a/tests/program/compressor_parity.cpp b/tests/program/compressor_parity.cpp
+new file mode 100644
+index 0000000..6afbed9
+--- /dev/null
++++ b/tests/program/compressor_parity.cpp
+@@ -0,0 +1,334 @@
++#include "compressor.hpp"
++#include "compressor_window.hpp"
++#include "basalt/log.hpp"
++#include "basalt/platform/file.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++
++using namespace basalt::vision;
++using namespace basalt::vision::compressor_detail;
++
++constexpr int width = 2048, dim = 1024, elements = 160 * width;
++constexpr int guard = 128;
++constexpr double threshold = 0.9995;
++static_assert(std::endian::native == std::endian::little);
++static_assert(temporal == 16 && tokens == 160 && capacity == 24);
++
++void require(bool condition, const char* message) {
++    if (!condition) throw std::runtime_error(message);
++}
++
++void check(cudaError_t error) {
++    require(error == cudaSuccess, cudaGetErrorString(error));
++}
++
++float decode(uint16_t bits) {
++    return std::bit_cast<float>(static_cast<uint32_t>(bits) << 16);
++}
++
++uint16_t encode(double value) {
++    const auto bits = std::bit_cast<uint32_t>(static_cast<float>(value));
++    return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
++}
++
++struct File {
++    std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle;
++    uint64_t size = 0;
++    uint32_t count = 0, rows = 0;
++
++    File(const char* path, const char* magic)
++        : handle(basalt::platform::open_file_utf8(path, "rb"), &std::fclose) {
++        require(handle && basalt::platform::file_size(path, size), "cannot open binary");
++        char signature[8];
++        read(signature, sizeof(signature));
++        require(!std::memcmp(signature, magic, 8), "wrong binary signature");
++        read(&count, sizeof(count));
++        read(&rows, sizeof(rows));
++    }
++
++    void read(void* output, size_t bytes) const {
++        require(std::fread(output, 1, bytes, handle.get()) == bytes, "truncated binary");
++    }
++};
++
++std::vector<uint16_t> empty_history(const char* path) {
++    File file(path, "FLOWB001");
++    require(file.count == 49998848 && file.rows == 1000 && file.size == 16 + file.count * 2ull,
++            "wrong weight count, history span or payload length");
++    std::vector<uint16_t> weights(file.count);
++    file.read(weights.data(), weights.size() * sizeof(uint16_t));
++    for (const auto value : weights) require(std::isfinite(decode(value)), "nonfinite BF16 weight");
++    const auto projection = weights.data() + weights.size() - width * dim;
++    const auto norm = projection - dim;
++    std::vector<uint16_t> result(temporal * width);
++    for (int row = 0; row < temporal; ++row) {
++        const auto position = compressor_position(row);
++        double initial[dim], squares = 0;
++        for (int channel = 0; channel < dim; ++channel) {
++            const int coord = channel < 512 ? position.height : position.width;
++            const double angle = coord * std::pow(10000., -(channel % 256) / 256.);
++            const double phase = channel % 512 < 256 ? std::sin(angle) : std::cos(angle);
++            initial[channel] = decode(encode(decode(weights[row * dim + channel]) + decode(encode(phase))));
++            squares += initial[channel] * initial[channel];
++        }
++        const double scale = 1. / std::sqrt(squares / dim + 1e-6);
++        for (int channel = 0; channel < dim; ++channel)
++            initial[channel] = decode(encode(initial[channel] * scale * decode(norm[channel])));
++        for (int column = 0; column < width; ++column) {
++            double product = 0;
++            for (int channel = 0; channel < dim; ++channel)
++                product += initial[channel] * decode(projection[column * dim + channel]);
++            result[row * width + column] = encode(product);
++        }
++    }
++    return result;
++}
++
++void check_masks(int rows, Layout layout) {
++    const int height = rows == 576 ? 18 : 22, columns = rows == 576 ? 32 : 40;
++    const int old = layout.frames * 8;
++    const auto valid = [layout](int row) {
++        return row < 8 ? layout.older > 0 : row >= 16 || layout.older < layout.frames;
++    };
++    for (int row = 0; row < tokens; ++row) {
++        const auto position = compressor_position(row);
++        const int vertical = row < 16 ? ((row % 8 / 4) * 2 + 1) * 9 / 4 : (row - 16) / 16;
++        const int horizontal = row < 16 ? (2 * (row % 4) + 1) * 16 / 8 : (row - 16) % 16;
++        require(position.time == std::min(row / 8, 2) && position.height == vertical && position.width == horizontal,
++                "mrope position mismatch");
++        const auto self = layout.self(row);
++        int seen = 0;
++        for (int key = 0; key < tokens; ++key) {
++            if (row == key || (valid(row) && valid(key) && position.time >= compressor_position(key).time))
++                require(seen < self.count && self.at(seen++) == key, "causal key mismatch");
++        }
++        require(seen == self.count, "extra causal key");
++        const auto cross = layout.cross(row, rows);
++        seen = 0;
++        for (int key = 0; key < old + rows; ++key) {
++            const int top = (key - old) / columns * 9, left = (key - old) % columns * 16;
++            const bool local = top < (vertical + 2) * height && top + 9 > (vertical - 1) * height &&
++                               left < (horizontal + 2) * columns && left + 16 > (horizontal - 1) * columns;
++            const bool prior = key < old && (row >= 8 || key < layout.older * 8);
++            if (row < 16 ? valid(row) && prior : key >= old && local)
++                require(seen < cross.count && cross.at(seen++) == key, "cross key mismatch");
++        }
++        require(seen == cross.count && seen <= 192, "extra or out-of-bounds cross key");
++    }
++}
++
++void check_geometry() {
++    for (const int rows : {576, 880}) {
++        for (const auto layout : {Layout{}, Layout{24, 0}, Layout{24, 24}, Layout{24, 11}}) check_masks(rows, layout);
++        Timeline timeline;
++        require(!timeline.accepts(575, 0) && !timeline.accepts(rows, std::numeric_limits<double>::infinity()),
++                "bad grid or PTS accepted");
++        for (int frame = 0; frame < 32; ++frame) {
++            const double now = frame * 25.;
++            const auto window = timeline.window(now);
++            const int kept = std::min(frame, 24);
++            require(timeline.accepts(rows, now) && window.layout.frames == kept &&
++                    window.layout.older == std::max(0, kept - 20), "24-frame cap or 500 ms boundary mismatch");
++            for (int index = 0; index < kept; ++index) {
++                const int slot = (window.first + index) % 24;
++                require(timeline.pts[slot] == (frame - kept + index) * 25. &&
++                        std::abs(window.age[index] - (kept - index) * 0.6) < 1e-6 &&
++                        std::abs(window.elapsed[index] - (index ? 0.6 : 0.)) < 1e-6, "ring or time delta mismatch");
++            }
++            timeline.append(rows, now, kept);
++        }
++        require(!timeline.accepts(rows, 775.) && !timeline.accepts(rows, 774.) &&
++                !timeline.accepts(rows == 576 ? 880 : 576, 800.), "non-increasing PTS or grid switch accepted");
++        require(timeline.window(1775.).layout.frames == 1 && timeline.window(1775.001).layout.frames == 0,
++                "1000 ms boundary mismatch");
++    }
++}
++
++struct Metrics {
++    double minimum = 2, max_l2 = 0, max_abs = 0, max_rel = 0;
++    int worst = -1, compared = 0;
++
++    void compare(const uint16_t* actual, const uint16_t* expected, int row) {
++        double dot = 0, norm_actual = 0, norm_expected = 0, error = 0;
++        for (int column = 0; column < width; ++column) {
++            const double observed = decode(actual[column]), reference = decode(expected[column]);
++            require(std::isfinite(observed) && std::isfinite(reference), "nonfinite output or unwritten element");
++            const double diff = observed - reference;
++            max_abs = std::max(max_abs, std::abs(diff));
++            max_rel = std::max(max_rel, std::abs(diff) / std::max(std::abs(reference), 1e-12));
++            dot += observed * reference;
++            norm_actual += observed * observed;
++            norm_expected += reference * reference;
++            error += diff * diff;
++        }
++        require(norm_actual > 0 && norm_expected > 0, "zero row has undefined cosine");
++        const double cosine = dot / std::sqrt(norm_actual * norm_expected);
++        require(std::isfinite(cosine), "nonfinite cosine");
++        if (cosine < minimum) {
++            minimum = cosine;
++            worst = row;
++        }
++        max_l2 = std::max(max_l2, std::sqrt(error / norm_expected));
++        ++compared;
++    }
++};
++
++struct DeviceRun {
++    cudaStream_t stream = nullptr;
++    cudaEvent_t start = nullptr, finish = nullptr;
++    Compressor* compressor = nullptr;
++    float* input = nullptr;
++    uint16_t* output = nullptr;
++    std::vector<float> readback;
++    std::vector<uint16_t> result = std::vector<uint16_t>(elements + 2 * guard);
++
++    ~DeviceRun() {
++        compressor_close(compressor);
++        if (input) cudaFree(input);
++        if (output) cudaFree(output);
++        if (start) cudaEventDestroy(start);
++        if (finish) cudaEventDestroy(finish);
++        if (stream) cudaStreamDestroy(stream);
++    }
++
++    void open(const char* path) {
++        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
++        compressor = compressor_open(path, stream);
++        require(compressor, "compressor_open failed");
++        check(cudaMalloc(&input, (880 * width + 2 * guard) * sizeof(float)));
++        check(cudaMalloc(&output, result.size() * sizeof(uint16_t)));
++        check(cudaEventCreate(&start));
++        check(cudaEventCreate(&finish));
++    }
++
++    float forward(const std::vector<float>& frame, int rows, double pts, int history) {
++        readback.resize(frame.size());
++        const size_t input_bytes = frame.size() * sizeof(float), output_bytes = result.size() * sizeof(uint16_t);
++        check(cudaMemcpyAsync(input, frame.data(), input_bytes, cudaMemcpyHostToDevice, stream));
++        check(cudaMemsetAsync(output, 0xff, output_bytes, stream));
++        check(cudaEventRecord(start, stream));
++        require(compressor_forward(compressor, input + guard, rows, pts, output + guard), "compressor_forward failed");
++        check(cudaEventRecord(finish, stream));
++        check(cudaMemcpyAsync(result.data(), output, output_bytes, cudaMemcpyDeviceToHost, stream));
++        check(cudaMemcpyAsync(readback.data(), input, input_bytes, cudaMemcpyDeviceToHost, stream));
++        check(cudaStreamSynchronize(stream));
++        require(compressor_history_frames(compressor) == history, "incorrect device history count");
++        require(!std::memcmp(frame.data(), readback.data(), input_bytes), "input or its guards modified");
++        for (int index = 0; index < guard; ++index)
++            require(result[index] == 0xffff && result[guard + elements + index] == 0xffff, "output guard overwritten");
++        float milliseconds = 0;
++        check(cudaEventElapsedTime(&milliseconds, start, finish));
++        return milliseconds * 1000;
++    }
++};
++
++void fixture(const char* path, DeviceRun& device, const std::vector<uint16_t>& initial) {
++    File file(path, "FLOWF001");
++    require(file.count && (file.rows == 576 || file.rows == 880), "invalid frame count or grid");
++    const int rows = static_cast<int>(file.rows);
++    const size_t bytes = rows * width * sizeof(float);
++    require(file.size == 16 + file.count * (sizeof(double) + bytes + elements * sizeof(uint16_t)), "wrong fixture size");
++    std::vector<float> input(rows * width + 2 * guard, std::numeric_limits<float>::quiet_NaN());
++    std::vector<uint16_t> expected(elements), first;
++    std::vector<double> previous;
++    compressor_reset(device.compressor);
++    require(compressor_history_frames(device.compressor) == 0, "reset did not clear history");
++    const bool gpu = device.compressor != nullptr;
++    double minimum = 2;
++    uint32_t worst_frame = 0;
++    int worst_row = -1;
++    uint64_t compared = 0;
++    std::printf("%s: %u frames, %d input rows, %s\n", path, file.count, rows,
++                gpu ? "CUDA vs PyTorch" : "CPU empty-bucket reference vs PyTorch (no CUDA)");
++    for (uint32_t frame = 0; frame < file.count; ++frame) {
++        double pts = 0;
++        file.read(&pts, sizeof(pts));
++        require(std::isfinite(pts) && (previous.empty() || pts > previous.back()), "invalid fixture PTS");
++        file.read(input.data() + guard, bytes);
++        file.read(expected.data(), elements * sizeof(uint16_t));
++        for (int index = 0; index < rows * width; ++index)
++            require(std::isfinite(input[guard + index]), "nonfinite input");
++        for (const auto value : expected) require(std::isfinite(decode(value)), "nonfinite reference");
++        while (!previous.empty() && (pts - previous.front() > 1000 || previous.size() > 24)) previous.erase(previous.begin());
++        const int history = static_cast<int>(previous.size());
++        const bool older = history && pts - previous.front() > 500;
++        const bool recent = history && pts - previous.back() <= 500;
++        const float elapsed = gpu ? device.forward(input, rows, pts, history) : 0;
++        const uint16_t* actual = gpu ? device.result.data() + guard : initial.data();
++        if (gpu && !frame) first.assign(actual, actual + elements);
++        Metrics metrics;
++        for (int row = 0; row < tokens; ++row) {
++            const bool absent = row < 8 ? !older : row < 16 && !recent;
++            if (!gpu && !absent) continue;
++            if (gpu && absent)
++                require(!std::memcmp(actual + row * width, first.data() + row * width, width * sizeof(uint16_t)),
++                        "invalid history bucket leaked state");
++            metrics.compare(actual + row * width, expected.data() + row * width, row);
++        }
++        if (gpu) require(metrics.compared == 160, "not all output rows were checked");
++        if (metrics.compared) {
++            std::printf("frame=%u pts_ms=%.6f history=%d checked=%d min_cos=%.10f row=%d max_rel_l2=%.6g "
++                        "max_abs=%.6g max_rel=%.6g", frame, pts, history, metrics.compared, metrics.minimum,
++                        metrics.worst, metrics.max_l2, metrics.max_abs, metrics.max_rel);
++            if (gpu) std::printf(" forward_us=%.3f", elapsed);
++            std::printf("\n");
++            compared += metrics.compared;
++            if (metrics.minimum < minimum) {
++                minimum = metrics.minimum;
++                worst_frame = frame;
++                worst_row = metrics.worst;
++            }
++        }
++        previous.push_back(pts);
++    }
++    if (gpu) {
++        compressor_reset(device.compressor);
++        require(!basalt::platform::fseek64(file.handle.get(), 16), "fixture rewind failed");
++        double pts = 0;
++        file.read(&pts, sizeof(pts));
++        file.read(input.data() + guard, bytes);
++        device.forward(input, rows, pts, 0);
++        require(std::equal(first.begin(), first.end(), device.result.begin() + guard), "reset replay changed output");
++    }
++    std::printf("compared=%llu min_cos=%.12f worst_frame=%u worst_row=%d required > %.4f\n",
++                static_cast<unsigned long long>(compared), minimum, worst_frame, worst_row, threshold);
++    require(compared && minimum > threshold, "strict per-row cosine gate failed");
++}
++
++}
++
++int main(int argc, char** argv) {
++    const bool cpu = argc > 1 && !std::strcmp(argv[1], "--check");
++    const int weights = cpu ? 2 : 1;
++    if (argc < weights + 2) {
++        std::printf("usage: compressor_parity [--check] compressor.bin fixture.bin [fixture_stress.bin ...]\n"
++                    "  --check: CPU geometry, file integrity and absent history rows only; no CUDA forward\n");
++        return 2;
++    }
++    try {
++        check_geometry();
++        DeviceRun device;
++        std::vector<uint16_t> initial;
++        if (cpu) initial = empty_history(argv[weights]);
++        else device.open(argv[weights]);
++        for (int index = weights + 1; index < argc; ++index) fixture(argv[index], device, initial);
++        return 0;
++    } catch (const std::exception& error) {
++        basalt::log::error("basalt compressor parity", "%s", error.what());
++        return 1;
++    }
++}
+diff --git a/tests/program/flag_dump.cpp b/tests/program/flag_dump.cpp
+index 114c678..4344df3 100644
+--- a/tests/program/flag_dump.cpp
++++ b/tests/program/flag_dump.cpp
+@@ -79,6 +79,7 @@ void dump_common(const CommonOptions& o) {
+     put("image_pad_given", o.image_pad_given); put("image_pad_id", o.image_pad_id); put("video_pad_id", o.video_pad_id);
+     put("serve", o.serve); put("generates", o.generates); put("vision", o.vision);
+     put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("checkpoint_pool_mib", o.checkpoint_pool_mib);
++    put("vision_compressor", o.vision_compressor);
+     put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib); put("conversation_cache_slots", o.conversation_cache_slots);
+     put("conversation_cache_min_free_mib", o.conversation_cache_min_free_mib); put("conversation_cache_min_tokens", o.conversation_cache_min_tokens); put("conversation_cache_disk_min_tokens", o.conversation_cache_disk_min_tokens);
+     put("conversation_cache_dir", o.conversation_cache_dir); put("conversation_cache_disk_mib", o.conversation_cache_disk_mib); put("conversation_cache_disk_queue_mib", o.conversation_cache_disk_queue_mib);
+diff --git a/tests/program/flag_table_test.py b/tests/program/flag_table_test.py
+index ded11d7..19e7be3 100644
+--- a/tests/program/flag_table_test.py
++++ b/tests/program/flag_table_test.py
+@@ -14,6 +14,12 @@ from pathlib import Path
+ 
+ # (model, words, exit code or None, a line of stdout or part of stderr that must be there)
+ CASES = [
++    ("qwen4exp", [], None, 'vision_compressor=""'),
++    ("qwen4exp", ["--serve", "--vision-resident", "576", "--vision-compressor", "flow.bin"], None,
++     'vision_compressor="flow.bin"'),
++    ("qwen4exp", ["--serve", "--vision-resident", "575", "--vision-compressor", "flow.bin"], 2,
++     "--vision-compressor needs"),
++    ("gemma4", ["--vision-compressor", "flow.bin"], 2, "unknown argument: --vision-compressor"),
+     ("-", ["--max-new", "12"], None, "max_new=12"),                                   # an integer: the whole word
+     ("-", ["--max-new", "12x"], 2, "--max-new needs an integer within range"),
+     ("-", ["--max-new", "abc"], 2, "--max-new needs an integer within range"),
+diff --git a/tests/program/flow_selection_test.cpp b/tests/program/flow_selection_test.cpp
+index 4c75ba2..4755758 100644
+--- a/tests/program/flow_selection_test.cpp
++++ b/tests/program/flow_selection_test.cpp
+@@ -1,3 +1,6 @@
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
+ #include "../../src/vision/flow_selection.hpp"
+ 
+ #include <cassert>
+@@ -7,15 +10,14 @@ int main() {
+     using namespace basalt::vision::flow;
+     Selector selector;
+     std::vector<uint8_t> rgb(cells * 32 * 32 * 3, 0);
+-    const auto origin = std::chrono::steady_clock::now();
+     Layout layout;
+     for (int frame = 0; frame < 36; ++frame) {
+         const int moving = 1 + 2 * (frame % 15);
+         for (int row = 0; row < 32; ++row) {
+             auto first = rgb.begin() + 3 * (row * width + moving) * 32;
+-            std::fill_n(first, 32 * 3, frame < 15 ? 255 : frame < 30 ? 0 : 255);
++            std::fill_n(first, 32 * 3, static_cast<uint8_t>(frame < 15 || frame >= 30 ? 255 : 0));
+         }
+-        layout = selector.select(rgb.data(), origin + std::chrono::milliseconds(frame * 41));
++        layout = selector.select(rgb.data(), frame * 41.0);
+         assert(layout.span() == 32);
+         assert(layout.points.size() == history + live);
+         assert(layout.old == (frame ? history : 0));
+@@ -43,12 +45,14 @@ int main() {
+     assert(lookup(-1, 224) && !lookup(-1, 223) && !lookup(-2, 224));
+     layouts.clear();
+     assert(!lookup(-1, 224));
+-    const auto cold = selector.select(rgb.data(), origin + std::chrono::seconds(3));
++    const auto cold = selector.select(rgb.data(), 3000);
+     assert(cold.old == 0 && cold.points.back().time == 0 && cold.points.size() == 224);
++    assert(selector.select(rgb.data(), 3500).old == 48);
++    assert(selector.select(rgb.data(), 4000.125).old == 0);
+     HdSelector hd;
+     rgb.resize(hd_cells * 32 * 32 * 3);
+     for (int frame = 0; frame < 18; ++frame) {
+-        const auto sample = hd.select(rgb.data(), origin + std::chrono::milliseconds(frame * 42));
++        const auto sample = hd.select(rgb.data(), frame * 42.0);
+         assert(sample.points.size() == 224 && sample.span() == 40);
+         assert(sample.old == (frame ? history : 0));
+         for (size_t index = 0; index < sample.points.size(); ++index) {
+@@ -58,4 +62,23 @@ int main() {
+             assert(coords[1] * 40 + coords[2] == sample.points[index].cell);
+         }
+     }
++    static_assert(compressed_bytes == 655360);
++    layouts.push_back(compressed_layout());
++    const auto* compressed = lookup(-1, 160);
++    assert(compressed && compressed->span() == 16 && compressed->old == 16);
++    assert(!lookup(-1, 224));
++    for (int row = 0; row < 160; ++row) {
++        const int base = 137;
++        int32_t coords[3]{};
++        compressed->write(coords, base, row);
++        if (row < 16) {
++            assert(coords[0] == base + row / 8);
++            assert(coords[1] == base + (2 * (row % 8 / 4) + 1) * 9 / 4);
++            assert(coords[2] == base + (2 * (row % 4) + 1) * 16 / 8);
++        } else {
++            assert(coords[0] == base + 2);
++            assert(coords[1] == base + (row - 16) / 16);
++            assert(coords[2] == base + (row - 16) % 16);
++        }
++    }
+ }
+diff --git a/tests/program/flow_session_test.py b/tests/program/flow_session_test.py
+index 72f96d3..f06ec08 100644
+--- a/tests/program/flow_session_test.py
++++ b/tests/program/flow_session_test.py
+@@ -1,4 +1,4 @@
+-"""Exercise optional foveal and sparse frame paths with a real single-device resident engine."""
++"""Exercise native, sparse and compressed observations with a resident engine."""
+ 
+ import argparse
+ import io
+@@ -21,19 +21,67 @@ def jpeg(width, height, color):
+     return data.getvalue()
+ 
+ 
+-def check(engine):
++def check_windows(client, compressed, separate):
++    raw = Image.new("RGB", (1024, 576), "red").tobytes()
++    expected = 160 if compressed else 224
++    for frame_count in (1, 2):
++        root = client.start(stream.SYSTEM, json.loads(stream.SCHEMA), 1)
++        anchor, before = client.compact("<|im_start|>user\n", plain=False)
++        assert anchor == root > 0
++        for index in range(frame_count):
++            client.vision_offer(raw, 1024, 576, pts_ms=200 * index, rgb=True)
++            assert client.vision_wait() == (index + 1, index + 1)
++        packet = client.vision_latch("\n", exact=True)
++        assert packet["source_seq"] == packet["completed"] == frame_count
++        assert packet["vis_tokens"] == expected and packet["pos"] == before + expected + 3
++        if compressed:
++            assert packet["history_rows"] == 16 and packet["history_frames"] == frame_count - 1
++            assert packet["pts_ms"] == 200 * (frame_count - 1)
++            assert 0 < packet["compress_ms"] <= packet["encode_ms"] + 0.01
++            assert packet["packet_bytes"] == 160 * 2048 * 2
++            assert packet["transport"] in (("pinned", "peer") if separate else ("local",))
++        else:
++            assert packet["history_rows"] == (48 if frame_count == 2 else 0)
++        client.user(stream.FRAME_CLOSE, plain=False)
++        tokens, stats = client.step(96, temperature=0)
++        assert tokens and stats["finish"] == "stop"
++        client.end()
++    if compressed:
++        client.start(stream.SYSTEM, json.loads(stream.SCHEMA), 1)
++        picture = jpeg(1280, 720, "blue")
++        for index in range(26):
++            client.vision_offer(picture, 1280, 720, pts_ms=index * 40)
++            assert client.vision_wait() == (index + 1, index + 1)
++        assert client.vision_latch("\n", exact=True)["history_frames"] == 24
++        client.vision_offer(picture, 1280, 720, pts_ms=2000.125)
++        assert client.vision_latch("\n", exact=True)["history_frames"] == 0
++        client.vision_offer(picture, 1280, 720, pts_ms=2000.125)
++        try:
++            client.vision_wait()
++        except SessError as error:
++            assert "strictly increase" in str(error)
++        else:
++            raise AssertionError("duplicate PTS accepted")
++        client.compact("<|im_start|>user\n", plain=False)
++        client.vision_offer(raw, 1024, 576, pts_ms=0, rgb=True)
++        assert client.vision_wait() == (1, 1)
++        assert client.vision_latch("\n", exact=True)["history_frames"] == 0
++        client.end()
++    print("Synchronous observations and PTS OK")
++
++
++def check(engine, compressed, separate):
+     engine_lock = threading.Lock()
+     client = SessClient(engine.p.stdin, engine_lock, engine.p.stdout.readline)
++    check_windows(client, compressed, separate)
++    expected = 160 if compressed else 224
+     root = client.start(stream.SYSTEM, json.loads(stream.SCHEMA), 1)
+     assert root > 0
+     blue = jpeg(1024, 576, "blue")
+     red = jpeg(1024, 576, "red")
+ 
+     def offer(image):
+-        with engine_lock:
+-            engine.p.stdin.flush()
+-            engine.p.stdin.buffer.write(f"SESS_FRAME {len(image)} 42 1024 576 0\n".encode() + image)
+-            engine.p.stdin.buffer.flush()
++        client.vision_offer(image, 1024, 576)
+ 
+     def latch(fmt=44):
+         return client.frame(b"", 1, 1, stream.FRAME_CLOSE, fmt=fmt)
+@@ -49,7 +97,7 @@ def check(engine):
+             assert anchor == root
+         for image in (blue, red, blue, red, blue):
+             offer(image)
+-        assert latch()[1] == 224
++        assert latch()[1] == expected
+         assert "summary" in step()
+         try:
+             latch(43)
+@@ -59,7 +107,7 @@ def check(engine):
+             raise AssertionError("latched a stale observation twice")
+         client.user("\n<|im_start|>user\n", plain=False)
+         offer(red)
+-        assert latch(43)[1] == 224
++        assert latch(43)[1] == expected
+         client.step_send(512, temperature=0)
+         offer(blue)
+         seen = 0
+@@ -77,7 +125,7 @@ def check(engine):
+                 client.interrupt()
+         client.user("<|im_end|>\n<|im_start|>user\n", plain=False)
+         client.user("What is the current color? Respond in JSON.")
+-        assert latch()[1] == 224
++        assert latch()[1] == expected
+         assert "summary" in step()
+     offer(b"not a jpeg")
+     try:
+@@ -87,7 +135,7 @@ def check(engine):
+     else:
+         raise AssertionError("invalid offer accepted")
+     client.end()
+-    print("A2 burst, stale refusal, compact, interrupt, grammar reset and invalid JPEG OK")
++    print("Producer burst, stale refusal, compact, interrupt, grammar reset and invalid JPEG OK")
+     client.start(stream.SYSTEM, json.loads(stream.SCHEMA), 1)
+     wide = jpeg(448, 192, "blue")
+     crop = jpeg(384, 352, "red")
+@@ -129,15 +177,18 @@ def main():
+     parser.add_argument("engine")
+     parser.add_argument("model")
+     parser.add_argument("--vision-gpu", type=int, default=-1)
++    parser.add_argument("--vision-compressor")
+     args = parser.parse_args()
+     cmd = [args.engine, "--serve", "--model", args.model, "--gpu", "0", "--kv", "int8",
+            "--max-context", "32768", "--vision-resident", "1024", "--grammar", "on",
+            "--prompt-cache-root", "64", "--ple-io", "ram", "--tail-role-token", "8678"]
+     if args.vision_gpu >= 0:
+         cmd.extend(["--vision-gpu", str(args.vision_gpu)])
++    if args.vision_compressor:
++        cmd.extend(["--vision-compressor", args.vision_compressor])
+     engine = stream.Engine(cmd, Path("flow_session_test.engine.log"), args.model)
+     try:
+-        check(engine)
++        check(engine, bool(args.vision_compressor), args.vision_gpu >= 0)
+     finally:
+         engine.stop()
+ 
+diff --git a/tests/program/test_route_a_gateway.py b/tests/program/test_route_a_gateway.py
+index 16bd649..31ce416 100644
+--- a/tests/program/test_route_a_gateway.py
++++ b/tests/program/test_route_a_gateway.py
+@@ -5,6 +5,24 @@ from serve.tests import test_stream_gateway as gateway
+ 
+ 
+ class TestRouteA(gateway.StreamGateway):
++    def test_timed_offer_wait_and_compressed_latch(self):
++        with self.connect() as conn:
++            self.send_json(conn, {"type": "start", "system": "test"})
++            self.script("SESS_READY 0 100", "SESS_FLOW_OK 0 1 1", "SESS_USER_OK 0 101",
++                        "SESS_FRAME_OK 0 264 160 8.1 1 1 16 9 0.05 0 0.1 peer 1.4 655360 42.125 0", "SESS_END_OK 0")
++            assert gateway.read_json(conn)["type"] == "ready"
++            self.send_json(conn, {"type": "vision_offer", "w": 1024, "h": 576, "fmt": "jpeg", "pts_ms": 42.125})
++            conn.sendall(gateway.mask_frame(ws.BINARY, b"image"))
++            self.wait_command("SESS_FRAME 5 42 1024 576 0 pts_ms=42.125\nimage")
++            self.send_json(conn, {"type": "vision_wait"})
++            assert gateway.read_json(conn) == {"type": "vision_wait_ok", "source_seq": 1, "completed": 1}
++            self.send_json(conn, {"type": "vision_latch", "exact": True})
++            packet = gateway.read_json(conn)
++            assert packet["fusion"] == "b" and packet["vis_tokens"] == 160
++            assert packet["compress_ms"] == 1.4 and packet["packet_bytes"] == 655360
++            assert packet["pts_ms"] == 42.125 and packet["history_frames"] == 0
++            self.send_json(conn, {"type": "end"})
++
+     def test_hd_offer_and_transfer_telemetry(self):
+         with self.connect() as conn:
+             self.send_json(conn, {"type": "start", "system": "test"})
+diff --git a/tools/vision/CMakeLists.txt b/tools/vision/CMakeLists.txt
+index d09d93a..5ec84ae 100644
+--- a/tools/vision/CMakeLists.txt
++++ b/tools/vision/CMakeLists.txt
+@@ -77,6 +77,7 @@ target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)
+ 
+ # device side
+ add_library(vision_cuda STATIC
++  ${VISION_ROOT}/src/vision/compressor.cu
+   ${VISION_ROOT}/src/vision/encoder_cuda.cu
+   ${VISION_ROOT}/src/vision/encoder_region.cpp
+   ${VISION_ROOT}/src/vision/vision_kernels.cu)
+-- 
+2.54.0.windows.1
+
