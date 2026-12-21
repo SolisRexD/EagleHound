@@ -1,5 +1,10 @@
 # EagleHound 工程状态（2026-12-21）
 
+## 路线 B 200 ms 联合监督
+
+- 上轮收口 EagleHound `c490c07`、FlowTrainer `06b8b70`。见 `docs/basalt2flow/benchmarks/route_b_direction_200ms.md`。真实四 tick 留出新旧输入方向均 53/55；旧输入两路已有等 L2 能量。W8A16 全冻结 640 步末 64 运动批位移/转向 CE 0.915/0.883，未触发 LoRA。终点 `run31f`，证据在 FlowTrainer 的 `.agent-workbench/verification/direction31/`，不入库。
+- v2 位移 51/128、转向 58/128，全轮换 3/32、6/32；位移双向全轮换仍 0/16。采矿 57/64、双向全轮换 14/16。GUI 56/64、中位 .01120、P95 .22484，仍有 3 个 macOS 图标大偏差；门控未学会明显静默。不放行、不部署。下一步优先拆出同轴正负号错误及独立 GUI 图标集上的历史位置/内容影响。
+
 ## 路线 B 信息流与穿透体检收口
 
 - FlowTrainer `06b8b70`，见 `docs/basalt2flow/benchmarks/route_b_infoflow.md`。500 ms 相关探针位移 87/96；冻结主干体检第 64 步两项 32/32。300 步后采矿顺序 v2 48/64、双向全轮换 8/16；位移/转向全轮换仅 4/32、2/32。GUI 52/64，但 P95 .58367，8 个大偏差。未部署。
