@@ -1,4 +1,10 @@
-# EagleHound 工程状态（2026-12-21）
+# EagleHound 工程状态（2026-12-22）
+
+## 路线 B 同图反序反号
+
+- 上轮收口 EagleHound `87e1042`、FlowTrainer `17dfedf`。见 `docs/basalt2flow/benchmarks/route_b_sign_breakthrough.md`。冻结 W8A16；150 个去泄漏录像源、1,200 对均衡 200 ms 真值，从 run31f 续训 888 步。正反位移同批、只用正向真人转向，完整四轮换和轴内反号 margin。终点 run32f，证据在 FlowTrainer 的 `.agent-workbench/verification/sign32/`，不入库。
+- 单次终点盲测：v2 位移 126/128、转向 125/128，轴均 128/128，轴内符号 98.44% / 97.66%；全轮换 30/32、31/32，位移双向全轮换 15/16。采矿 53/64、双向全轮换 12/16。GUI 52/64、中位 .01413、P95 .35616、5 个图标偏差 >.25。仅方向过线，整体不放行、不扩参、不部署。独立 GUI 对照零历史尾部变短但命中下降，不能单独归因历史内容或位置。下一轮以独立图标及采矿录像做生成式双验收，禁用冻结题挑模型。
+- 数据根 `E:/Data` 总预算十进制 1 TB。VPT 增补验收 140 对，已锁定训练面板不追补；新 OS-Atlas 桌面集去重留 39,680 张、945,375 框，未用于 run32f。只取 `manifests/atlas32.*.jsonl` 和 `web_subtitled/eligible.json` 指定样本，以 `manifests/catalog.json`、`web_subtitled/quality.json` 的审计口径为准。GPU 任务均退出，未改引擎、内核或原权重。
 
 ## 路线 B 200 ms 联合监督
 
