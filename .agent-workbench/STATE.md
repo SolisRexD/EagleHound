@@ -1,4 +1,13 @@
-# EagleHound 工程状态（2026-12-22）
+# EagleHound 工程状态（2026-12-26）
+
+## Route B 236 行协同验收
+
+**不放行。** 见 `docs/basalt2flow/benchmarks/route_b_trifecta_final.md`。run34b 独立 best@240 运动 123/128、128/128、15/16，采矿 59/64、14/16，GUI 命中 54/64、中位 0.01235，但 P95 0.27998、离群 4。未导出或上线 run34b。仅以旧 run34a 做工程核验，五组最低逐行余弦 0.999997064965，memcheck 0 errors。旧权重 NVFP4 实机 480/480 stop，v2 114/128、99/128、8/16、55/64、13/16，GUI 51/64。双卡 236vt 中位源到决策 172.594 ms，19.024 包/s、12.086 决策/s，B1/B2 各自 45 次动作单一。原始证据、逐题评分与双卡回执位于 `.agent-workbench/verification/route34/`。16:38:19 香港时间 GPU 6/7 均 496 MiB、0%、零进程，临时模型映像已关闭。
+
+- 上轮收口仅本地提交 EagleHound `5c45914`、FlowTrainer `ed8c0fe`。Basalt 基于 `89d2ad3`，FlowDataKit 基于 `79c47b3`。本轮开发留在工作树。
+- 客户端按 `vision_b236` 协商。显式请求 b、无压缩器声明时使用 A2，拒绝旧 B160。默认 off。见 `docs/basalt2flow/RUNBOOK.md` 第 7 节。非仿真 148 通过、17 排除，干净 MSVC 17/17、原生核心及 20 项 WS 通过。四份回环回执在 `.agent-workbench/verification/track3_smoke`。另在 CPU 上以构造的 SESS 回执连接真实 Basalt StreamSession 和 EagleHound VisionWindow，验证 B236、双卡与单卡 A2 以及 B160 拒绝。
+- Phase 5 设计见 `docs/basalt2flow/PHASE5_ACTION_AND_SCALE_DESIGN.md`。字幕包 `E:\Data\manifests\web_subtitled_stream_v1` 已有 2,062 段、7,876 条安全字幕、6,925 训练窗及 946 开发窗。无需重包。
+- 只允许阶段 A 交还双卡后进入阶段 B。A 的状态和本地离线盲评在 FlowTrainer `.agent-workbench/verification/run34b/`。B 仅使用已核验的 `FLOWB002`，旧权重仅作工程验证。远端 `/root/basalt2flow/route34/bench` 与本地 `.agent-workbench/tools/route34_bench.py` 复用上轮投递与评分工具，顺序 S1/A1/B1/B2/A2/S2。已核对冻结三指纹、256 张 RGB、480 条 token 模板。用卡前后须重新核对工作台、UUID/PCI 与进程。
 
 ## 路线 B 同图反序反号
 

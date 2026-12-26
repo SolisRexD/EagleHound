@@ -7,6 +7,7 @@
 #include "recorder.hpp"
 #include "ring_buffer.hpp"
 #include "session_policy.hpp"
+#include "vision_stream.hpp"
 #include "window_target.hpp"
 #include "ws_client.hpp"
 
@@ -81,6 +82,7 @@ struct CliArgs {
     int monitor_override = -1;
     int max_side_override = 0;
     std::map<std::string, std::string> session_options;
+    std::string vision_mode = "off";
     int pair_mode_override = -1;
     int prefetch_override = -1;
     bool live_input = false;  // default false = dry-run shadow mode for safety!
@@ -129,6 +131,7 @@ void print_usage() {
         << "  --vision-keep <W>         Maximum retained visual packets (default 32)\n"
         << "  --action-keep <K>         Keep K raw JSON control actions (0 disables, requires evict_actions)\n"
         << "  --vision-eviction <mode>  auto (ready.capabilities), on (require), off (legacy)\n"
+        << "  --vision-mode <mode>      off (default), b (236vt or A2 fallback), a2 (224vt only)\n"
         << "  --reset-mode <mode>       compact (default) or soft_reset on KV pressure\n"
         << "  --single-frame            Disable 2-frame wpatch2 pair mode\n"
         << "  --no-prefetch             Disable 1-step eager frame_pair prefetch overlap\n"
@@ -178,6 +181,13 @@ bool parse_args(int argc, wchar_t** argv, CliArgs& a) {
             a.window_override = title;
         }
         else if (arg == "--max-side") a.max_side_override = std::atoi(next().c_str());
+        else if (arg == "--vision-mode") {
+            a.vision_mode = next();
+            if (a.vision_mode != "off" && a.vision_mode != "b" && a.vision_mode != "a2") {
+                std::cerr << "[ERROR] --vision-mode requires off, b or a2\n";
+                return false;
+            }
+        }
         else if (arg == "--max-new" || arg == "--context-tokens" || arg == "--token-watermark" ||
                  arg == "--memory-write-hz" || arg == "--vision-keep" || arg == "--vision-eviction" ||
                  arg == "--action-keep" || arg == "--reset-mode" || arg == "--compact-every") {
@@ -376,6 +386,10 @@ int wmain(int argc, wchar_t** argv) {
 
     if (args.monitor_override >= 0) profile.capture.monitor_index = args.monitor_override;
     if (args.max_side_override > 0) profile.capture.max_side = args.max_side_override;
+    const bool streaming = args.vision_mode != "off";
+    if (streaming && !args.record_only) {
+        profile.capture.fast_max_side = profile.capture.max_side = profile.capture.detail_max_side = 1024;
+    }
     std::unique_ptr<eh::record::Recorder> recorder;
     if (args.record || args.record_only) {
         if (args.record && profile.mode != "control") {
@@ -410,6 +424,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto& inference = profile.inference;
     if (args.pair_mode_override >= 0) profile.capture.pair_mode = (args.pair_mode_override != 0);
     if (args.prefetch_override >= 0) profile.capture.prefetch = (args.prefetch_override != 0);
+    if (streaming) profile.capture.pair_mode = profile.capture.prefetch = false;
     if (!args.focus_guard_override.empty()) profile.focus_guard = args.focus_guard_override;
     if (!args.brain_url_override.empty()) profile.brain.base_url = args.brain_url_override;
     else if (profile.brain.base_url.empty()) profile.brain.base_url = get_env_str("EAGLEHOUND_BRAIN_URL");
@@ -510,6 +525,7 @@ int wmain(int argc, wchar_t** argv) {
 
     std::string ready_msg;
     eh::SessionPolicy policy;
+    eh::VisionStream vision;
     bool closed = false;
     while (true) {
         if (!ws.recv_text(ready_msg, closed, err)) {
@@ -518,10 +534,15 @@ int wmain(int argc, wchar_t** argv) {
         }
         auto kind = eh::json::get_string(ready_msg, "type").value_or("");
         if (kind == "ready") {
-            if (!policy.configure(inference, ready_msg, err)) {
+            if (!policy.configure(inference, ready_msg, err) ||
+                !vision.configure(args.vision_mode, ready_msg, err)) {
                 std::cerr << "[ERROR] " << err << "\n";
+                ws.send_text(R"({"type":"end"})", err);
                 return 1;
             }
+            if (streaming)
+                std::cout << "[VISION] requested=" << args.vision_mode << " negotiated=" << vision.fusion
+                          << (vision.fallback ? " (fallback)" : "") << " " << vision.tokens() << "vt\n";
             if (!policy.evict && inference.vision_eviction == "auto") {
                 std::cerr << "[WARN] ready lacks evict_vision; legacy KV mode, memory_write_hz and vision_keep inactive\n";
             }
@@ -592,6 +613,8 @@ int wmain(int argc, wchar_t** argv) {
     SteadyClock::time_point step_sent_at = SteadyClock::now();
     SteadyClock::time_point last_turn_finished_at = SteadyClock::now();
     double frame_ack_ms = 0.0;
+    auto next_offer = session_t0;
+    constexpr auto offer_period = std::chrono::nanoseconds(1'000'000'000 / 24);
     std::atomic<int> completed_turns{0};
     std::map<std::string, int> recent_act_counts;
 
@@ -609,7 +632,7 @@ int wmain(int argc, wchar_t** argv) {
     };
     auto expect_ack_locked = [&](const std::string& kind) {
         pending_ack = kind;
-        ack_deadline = SteadyClock::now() + std::chrono::seconds(10);
+        ack_deadline = SteadyClock::now() + std::chrono::seconds(streaming && kind == "frame_ok" ? 18 : 10);
     };
     auto can_prefetch_locked = [&]() {
         const bool next_is_plan = profile.planner.enabled && profile.planner.plan_every > 0 &&
@@ -630,6 +653,8 @@ int wmain(int argc, wchar_t** argv) {
                 return fail_session("timeout waiting for turn_finished");
             if (!pending_ack.empty() && now >= ack_deadline)
                 return fail_session("timeout waiting for " + pending_ack);
+            if (allow_prefetch && streaming && !args.synthetic_turns && pending_ack.empty() &&
+                pending_user_msgs.empty() && !interrupted && now >= next_offer) return false;
             if (allow_prefetch && prefetch.take(now) && can_prefetch_locked()) return true;
             const auto tick = now + std::chrono::milliseconds(10);
             state_cv.wait_until(lock, allow_prefetch ? std::min(prefetch.deadline, tick) : tick);
@@ -787,6 +812,10 @@ int wmain(int argc, wchar_t** argv) {
                 std::lock_guard<std::mutex> lk(state_mu);
                 const bool eager = pending_ack == "frame_ok" && kind == "frame_ok";
                 const auto pos = eh::json::get_int(msg, "pos");
+                if (streaming && kind == "frame_ok" && (!eager || !vision.receipt(msg, elapsed_sec()))) {
+                    fail_session("unexpected frame_ok or invalid negotiated vision packet");
+                    break;
+                }
                 if (kind == "user_ok" && pending_ack == kind) {
                     if (turn_in_flight || !pos || !policy.set_position(*pos)) {
                         fail_session("invalid action transition acknowledgement");
@@ -856,6 +885,7 @@ int wmain(int argc, wchar_t** argv) {
                               << ",\"retain_latest\":" << (retain_latest ? "true" : "false")
                               << ",\"retained\":" << *retained << ",\"evicted\":" << *evicted << action_counts << "}\n";
                 } else {
+                    vision.window = {};
                     pending_transition.clear();
                     user_turn_open = true;
                     fresh_window = true;
@@ -1056,9 +1086,14 @@ int wmain(int argc, wchar_t** argv) {
                           << ",\"kv_tokens\":" << policy.used
                           << ",\"visual_step\":" << (expect_user_reply ? "false" : "true")
                           << ",\"jpeg_ms\":" << last_jpeg_ms
-                          << ",\"payload_bytes\":" << last_payload_bytes
-                          << "}\n";
+                          << ",\"payload_bytes\":" << last_payload_bytes;
+                if (streaming && !expect_user_reply) vision.finish(elapsed_sec(), jsonl_out, md_out);
+                jsonl_out << "}\n";
                 jsonl_out.flush();
+                if (!jsonl_out) {
+                    fail_session("cannot write transcript.jsonl");
+                    break;
+                }
                 frame_ack_ms = 0.0;
 
                 md_out << "- **[" << ts << " | T" << tid << " | " << tag << "]** ";
@@ -1219,15 +1254,30 @@ int wmain(int argc, wchar_t** argv) {
     };
 
     const bool synthetic = args.synthetic_turns > 0;
+    uint64_t pending_source = 0;
+    auto send_offer = [&](const eh::CapturedFrame& frame, const std::vector<uint8_t>& jpeg) {
+        const auto now = SteadyClock::now();
+        next_offer = (now - next_offer >= offer_period ? now : next_offer) + offer_period;
+        const auto header = R"({"type":"vision_offer","fmt":"jpeg","w":1024,"h":576,"pts_ms":)" +
+                            std::to_string(frame.t_sec * 1000) + "}";
+        return ws.send_text(header, err) && ws.send_binary(jpeg.data(), jpeg.size(), err);
+    };
     while (!g_stop.load() && (!synthetic || visual_steps < args.synthetic_turns)) {
         bool do_prefetch = false;
         bool trigger_plan_pulse = false;
+        bool offer_only = false;
         {
             std::unique_lock<std::mutex> lock(state_mu);
             do_prefetch = wait_for_slot(lock, true);
+            if (streaming && !synthetic && !g_stop.load() && pending_user_msgs.empty() &&
+                SteadyClock::now() < next_offer) {
+                state_cv.wait_until(lock, next_offer);
+                continue;
+            }
             if (!synthetic && !do_prefetch && pending_user_msgs.empty() && ring.empty())
                 state_cv.wait_for(lock, std::chrono::milliseconds(10));
             if (g_stop.load()) break;
+            offer_only = streaming && turn_in_flight;
             if (!pending_user_msgs.empty()) {
                 auto user_msg = std::move(pending_user_msgs.front());
                 pending_user_msgs.pop();
@@ -1236,6 +1286,7 @@ int wmain(int argc, wchar_t** argv) {
                 const auto reservation = input + step_budget(plan);
                 if (!is_dual_brain && !policy.fits(reservation)) {
                     if (!reset_locked(lock, reservation)) break;
+                    pending_source = 0;
                     if (!policy.fits(reservation)) {
                         fail_session("user message cannot fit after KV reset");
                         break;
@@ -1273,8 +1324,8 @@ int wmain(int argc, wchar_t** argv) {
             const int dual_w = (profile.capture.max_side / 32) * 32;
             const int dual_h = ((int)std::lround(dual_w * 9.0 / 16.0) / 32) * 32;
             const int ti = visual_steps % 6;
-            const int sw = is_dual_brain ? std::max(320, dual_w) : tier_w[ti];
-            const int sh = is_dual_brain ? std::max(192, dual_h) : tier_h[ti];
+            const int sw = streaming ? 1024 : is_dual_brain ? std::max(320, dual_w) : tier_w[ti];
+            const int sh = streaming ? 576 : is_dual_brain ? std::max(192, dual_h) : tier_h[ti];
             const int x0 = std::min(sw - 120, 60 + (visual_steps * 25) % std::max(100, sw - 180));
             const int x1 = std::min(sw - 100, x0 + 32);
             fa.width = fb.width = sw;
@@ -1288,12 +1339,13 @@ int wmain(int argc, wchar_t** argv) {
                                 profile.capture.pair_max_delta_ms / 1000.0, fa, fb)) {
                 continue;
             }
-            if (has_last_sent && fb.frame_id == last_sent_frame_id) {
+            if ((has_last_sent && fb.frame_id == last_sent_frame_id) ||
+                (offer_only && fb.frame_id == pending_source)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 continue;
             }
 
-            if (has_last_sent && profile.capture.min_changed_blocks > 0) {
+            if (!streaming && has_last_sent && profile.capture.min_changed_blocks > 0) {
                 const auto m = eh::compare_grids(last_sent_grid, fb.grid, profile.capture.block_diff_threshold);
                 const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_sent_time).count();
                 if (m.changed_blocks < profile.capture.min_changed_blocks &&
@@ -1353,6 +1405,17 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
+        if (streaming && (fb.width != 1024 || fb.height != 576)) {
+            std::vector<uint8_t> scaled(1024 * 576 * 4);
+            for (int row = 0; row < 576; ++row) {
+                const auto* src = fb.bgra.data() + size_t(row * fb.height / 576) * fb.width * 4;
+                for (int col = 0; col < 1024; ++col)
+                    std::memcpy(scaled.data() + (row * 1024 + col) * 4, src + (col * fb.width / 1024) * 4, 4);
+            }
+            fb.bgra = std::move(scaled);
+            fb.width = 1024;
+            fb.height = 576;
+        }
         std::vector<uint8_t> bin;
         double jms = 0;
         if (!encode_pair(fa, fb, bin, jms, feed_brain_urgent, brain_urgent_note)) {
@@ -1361,6 +1424,14 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         std::unique_lock<std::mutex> lock(state_mu);
+        if (streaming && turn_in_flight && !g_stop.load() && pending_user_msgs.empty()) {
+            if (!send_offer(fb, bin)) {
+                fail_session(err);
+                break;
+            }
+            pending_source = fb.frame_id;
+            continue;
+        }
         bool wire_prefetch = do_prefetch && !policy.evict && !trigger_plan_pulse && can_prefetch_locked();
         if (!wire_prefetch) wait_for_slot(lock);
         if (g_stop.load()) break;
@@ -1381,12 +1452,13 @@ int wmain(int argc, wchar_t** argv) {
             if (!sensor_alert.empty()) note += " " + sensor_alert;
             else if (trigger_plan_pulse)
                 note += " [PLAN_PULSE: 请先简短<think>审视当前全图地形、血量与敌人，再调用act更新未来2-5秒plan与动作序列seq]";
+            if (streaming) return note;
             char stamp[64];
             std::snprintf(stamp, sizeof(stamp), "%s<%.1f seconds>", user_turn_open ? "" : "\n<|im_start|>user\n", fb.t_sec);
             return std::string(stamp) + (note.empty() ? "" : " " + note);
         };
         auto pre_text = make_prefix();
-        const auto visual = eh::SessionPolicy::visual_tokens(fb.width, fb.height);
+        const auto visual = streaming ? vision.tokens() : eh::SessionPolicy::visual_tokens(fb.width, fb.height);
         const auto output = step_budget(trigger_plan_pulse);
         auto input_budget = [&]() {
             return visual + int64_t(pre_text.size() + pending_transition.size() + std::strlen(frame_close_text));
@@ -1400,6 +1472,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (!policy.fits(input_budget() + output)) {
             if (!reset_locked(lock, input_budget() + output)) break;
+            pending_source = 0;
             if (!pending_user_msgs.empty()) continue;
             pre_text = make_prefix();
             if (!policy.fits(input_budget() + output)) {
@@ -1408,6 +1481,7 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
+        if (streaming && !pre_text.empty()) pending_transition += pre_text + "\n";
         if (!pending_transition.empty()) {
             if (!ws.send_text("{\"type\":\"user\",\"text\":" + eh::json::quote(pending_transition) + "}", err)) {
                 fail_session(err);
@@ -1417,7 +1491,7 @@ int wmain(int argc, wchar_t** argv) {
             wait_for_slot(lock);
             if (g_stop.load()) break;
             if (!pending_user_msgs.empty()) continue;
-            pre_text = make_prefix();
+            pre_text = streaming ? "" : make_prefix();
             if (!policy.fits(input_budget() + output)) {
                 fail_session("frame and output cannot fit after action transition");
                 break;
@@ -1425,7 +1499,16 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         std::ostringstream fmeta;
-        if (profile.capture.pair_mode) {
+        if (streaming) {
+            const bool already_offered = pending_source && pending_source == fb.frame_id;
+            if (!already_offered && !send_offer(fb, bin)) {
+                fail_session(err);
+                break;
+            }
+            pending_source = 0;
+            fmeta << (synthetic || recorder || already_offered ? R"({"type":"vision_latch","exact":true})"
+                                                               : R"({"type":"vision_latch"})");
+        } else if (profile.capture.pair_mode) {
             fmeta << "{\"type\":\"frame_pair\",\"fmt\":\"jpeg\",\"w\":" << fb.width << ",\"h\":" << fb.height
                   << ",\"pre_text\":" << eh::json::quote(pre_text)
                   << ",\"text\":" << eh::json::quote(frame_close_text)
@@ -1435,7 +1518,7 @@ int wmain(int argc, wchar_t** argv) {
                   << ",\"bytes\":" << bin.size()
                   << ",\"text\":" << eh::json::quote(frame_close_text) << "}";
         }
-        if (!ws.send_text(fmeta.str(), err) || !ws.send_binary(bin.data(), bin.size(), err)) {
+        if (!ws.send_text(fmeta.str(), err) || (!streaming && !ws.send_binary(bin.data(), bin.size(), err))) {
             fail_session(err);
             break;
         }
@@ -1449,14 +1532,15 @@ int wmain(int argc, wchar_t** argv) {
         const int rev = revert_after_detail.exchange(-1);
         if (rev >= 0) desired_tier.store(rev);
 
-        if (wire_prefetch) {
+        if (wire_prefetch || streaming) {
             expect_ack_locked("frame_ok");
             wait_for_slot(lock);
             if (g_stop.load()) break;
             if (!pending_user_msgs.empty()) continue;
         }
         active_observation = fb.frame_id;
-        if (!send_step_locked(trigger_plan_pulse, true, wire_prefetch ? 0 : input_budget(), wire_prefetch)) break;
+        const bool confirmed = wire_prefetch || streaming;
+        if (!send_step_locked(trigger_plan_pulse, true, confirmed ? 0 : input_budget(), confirmed)) break;
     }
 
     if (synthetic && !g_stop.load()) {

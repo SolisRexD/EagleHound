@@ -125,7 +125,7 @@ class Agent:
             return
         if isinstance(event, TurnFinished):
             self._last_seen_turn = max(self._last_seen_turn, event.turn_id)
-            self._emit("turn_finished", event.reason, event.turn_id)
+            self._emit("turn_finished", event.reason, event.turn_id, event.vision)
             return
         if isinstance(event, SessionError):
             if event.turn_id is not None:

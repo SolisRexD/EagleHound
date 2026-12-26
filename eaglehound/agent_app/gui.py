@@ -26,6 +26,7 @@ from .game_body import (
 from .http import HTTPInferenceSession
 from .observer import ObserverBody, VideoCapturer
 from .runtime import Agent, AgentController, AgentEvent
+from .vision import format_vision
 from .websocket import WebSocketInferenceSession
 
 DEFAULT_TASK = "在当前身体中观察并执行用户要求"
@@ -160,6 +161,8 @@ class AgentApp:
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.view_status = ttk.Label(view, text="等待身体观察")
         self.view_status.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.vision_status = ttk.Label(view)
+        self.vision_status.grid(row=2, column=0, sticky="w")
 
     def _send(self) -> None:
         message = self.input.get().strip()
@@ -209,6 +212,8 @@ class AgentApp:
             event_prefix = f"[{key_event}] " if key_event else ""
             body_text = summary or raw
             line = f"[{ts} | T{tid} | {tag}] {event_prefix}{body_text}"
+            if event.data:
+                self.vision_status.configure(text=format_vision(event.data))
             self._record(
                 {
                     "ts": ts,
@@ -220,6 +225,7 @@ class AgentApp:
                     "summary": summary,
                     "raw": raw,
                     "reason": event.message,
+                    **event.data,
                 },
                 f"- **{line}**",
             )
@@ -326,6 +332,7 @@ def run_gui(
     endpoint: str = "/responses",
     ws_url: str | None = None,
     basalt_url: str | None = None,
+    vision_mode: str = "off",
     video_path: str | None = None,
     compact_every: int | None = None,
     window_title: str | None = None,
@@ -347,14 +354,17 @@ def run_gui(
         session = BasaltFlowSession(
             basalt_url,
             api_key,
+            vision_mode=vision_mode,
             max_new=max_new if max_new is not None else 160,
             compact_every=compact_every if compact_every is not None else 60,
             min_frame_diff=diff_threshold if diff_threshold is not None else 1.0,
             idle_heartbeat_s=idle_heartbeat_s if idle_heartbeat_s is not None else 2.0,
         )
-        capture_side = max_side if max_side is not None else 672
+        capture_side = max_side if max_side is not None else (1024 if vision_mode != "off" else 672)
         capturer = (
-            VideoCapturer(video_path)
+            VideoCapturer(video_path, width=1024, height=576)
+            if video_path and vision_mode != "off"
+            else VideoCapturer(video_path)
             if video_path
             else WindowsScreenCapturer(window_title, image_format="rgb", max_side=capture_side)
         )
@@ -404,6 +414,7 @@ def main() -> None:
         os.getenv("EAGLEHOUND_API_KEY", ""),
         ws_url=os.getenv("EAGLEHOUND_WS_URL"),
         basalt_url=os.getenv("EAGLEHOUND_BASALT_URL"),
+        vision_mode=os.getenv("EAGLEHOUND_VISION_MODE", "off"),
         video_path=os.getenv("EAGLEHOUND_VIDEO_PATH"),
         compact_every=_env_int("EAGLEHOUND_COMPACT_EVERY", 0) or None,
         window_title=os.getenv("EAGLEHOUND_WINDOW_TITLE"),

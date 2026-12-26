@@ -122,3 +122,44 @@ uv run --no-sync python .agent-workbench/tools/native_metrics.py --warmup 3 --gr
 ```
 
 仿真以 `result.json` 的 `success` 和私有评估为准，模型输出 `found` 不代表已达标。原生日志口径见[指标说明](benchmarks/native_metrics.md)。
+
+## 7. Route B 客户端与离线回放
+
+原生端 `--vision-mode`、Python `BasaltFlowSession(vision_mode=...)` 和 GUI 环境变量 `EAGLEHOUND_VISION_MODE` 默认均为 `off`，保留原传帧方式。显式选 `b` 后按 `ready.capabilities` 协商。视觉模式由服务进程决定。
+
+| 服务声明 | 请求 `b` | 请求 `a2` |
+|---|---|---|
+| `vision_b236` | B，236 行 | 拒绝 |
+| 无压缩器标志 | 回退 A2，224 行 | A2，224 行 |
+| `vision_b160`、新旧标志冲突或能力字段类型错误 | 送帧前拒绝 | 送帧前拒绝 |
+
+两端投递 1024×576 RGB24 或 JPEG，时间戳按毫秒严格递增。`vision_offer` 后紧跟二进制图像，`vision_latch` 返回的 `frame_ok` 必须匹配协商结果才能发 `step`。236 行包包含 16 行历史和 220 行当前网格，BF16 共 966,656 字节。A2 依赖服务已有的异步视觉通道，若回执不匹配则停止该轮。旧版引擎需要换进程。
+
+原生终端、Python GUI 和两端的 `transcript.jsonl` 记录 `vis_tokens`、`comp_ms`（取自 `compress_ms`）、`xfer_ms`、`vit_hz`、`dec_hz`。ViT Hz 取回执 `completed` 增量除以回执时间差，Dec Hz 统计实际完成的视觉决策。每个窗口的首次采样及缺失的时延记为 `null`。A2 缺少压缩耗时是正常情况。
+
+已有授权服务时，可用合成帧或本地视频观察模式连接。以下命令会向指定服务发送图像。
+
+```powershell
+.\native\build\eaglehound_flow.exe --profile .\profiles\desktop_general --vision-mode b --synthetic 12 --no-gamepad
+$env:EAGLEHOUND_BASALT_URL = "ws://127.0.0.1:18093/v1/stream/session"
+$env:EAGLEHOUND_VISION_MODE = "b"
+$env:EAGLEHOUND_VIDEO_PATH = "C:\clips\subtitled.mp4"
+uv run --frozen --extra realtime python -m eaglehound.agent_app
+```
+
+### 零卡冒烟
+
+从仓库根目录运行。视频用 PATH 中的 FFmpeg 软解并按目标帧率预采样，原生字幕随画面保留。GUI 可传单张 PNG/JPEG 或按文件名循环读取的截图目录。只读取指定输入，不执行模型动作。默认启动本机模拟 WS，显式传 `--url` 时才将素材送给指定服务。每个素材单独建会话，使用精确 latch；没有引擎级逐帧 WAIT 屏障，不用于独立帧对的有序基准。
+
+```powershell
+uv run --frozen --extra realtime python -m eaglehound.stream_smoke --mc C:\clips\vpt.mp4 --gui C:\clips\gui --subtitled C:\clips\subtitled.mp4 --start 1 --frames 24 --fps 24 --mock b --expect b
+uv run --frozen --extra realtime python -m eaglehound.stream_smoke --gui C:\clips\desktop.png --mock a2 --expect a2
+```
+
+默认日志在 `runs/smoke_<时间戳>/`，可用 `--out` 另指定空目录。逐源写入并回读 JSONL；失败时返回非零。检查协商、最终序号、至少两次决策、源频率偏差 ≤15% 和 P95 节拍偏差 ≤一帧。MC 至少三次合法决策、至少两种 `m/j/a` 组合，最高占比 ≤95%。GUI 和字幕只检查观察响应。模拟器使用脚本化响应和固定耗时，仅验证协议、统计与落盘，不能据此判断模型质量或 GPU 性能。
+
+### 本地验证记录（2026-12-26）
+
+- 已删除 `E:\EagleHound\native\build`，执行 `cmd /c E:\EagleHound\native\build.cmd`，MSVC Release 全量构建 17/17，原生核心测试通过。`native/tests/mock_session.py` 共 20 项通过。末帧处理调整后增量构建通过，原生核心与 3 项视觉 WS 测试通过。
+- `D:\NVIDIA\python.exe -m pytest -m "not simulation"` 共 148 项通过，17 项仿真测试排除。`uv lock --check --offline` 通过。
+- 回环日志位于本机 `.agent-workbench/verification/track3_smoke/`。原始 MC VPT 建房片段、合成桌面截图和原生字幕片段各送 24 帧，B 模拟服务的源频率依次为 23.67、23.70、23.76 Hz。MC 收到 5 种脚本动作，最高占比 20.83%。同一截图在无压缩器模拟服务回退至 A2，24 帧、23.98 Hz。四份日志均回读通过。

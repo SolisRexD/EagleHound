@@ -27,6 +27,7 @@ class ToolCallRequest:
 class TurnFinished:
     turn_id: int
     reason: str = "completed"
+    vision: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

@@ -100,6 +100,64 @@ class SessionTests(unittest.TestCase):
 
             return log, rows("transcript"), rows("memory")
 
+    def test_vision_negotiation_latch_and_metrics(self):
+        for fusion, tokens, caps in (("b", 236, ["vision_b236"]), ("a2", 224, [])):
+            with self.subTest(fusion=fusion):
+                def dialogue(socket, fusion=fusion, tokens=tokens):
+                    previous = -1
+                    for index in range(1, 4):
+                        offer = receive(socket, "vision_offer")
+                        self.assertEqual((offer["w"], offer["h"], offer["fmt"]), (1024, 576, "jpeg"))
+                        self.assertGreater(offer["pts_ms"], previous)
+                        previous = offer["pts_ms"]
+                        self.assertTrue(socket.recv(timeout=5).startswith(b"\xff\xd8"))
+                        self.assertTrue(receive(socket, "vision_latch")["exact"])
+                        with self.assertRaises(TimeoutError):
+                            socket.recv(timeout=0.02)
+                        extra = {}
+                        if fusion == "b":
+                            extra = {
+                                "history_rows": 16, "history_frames": int(index > 1),
+                                "packet_bytes": 966656, "pts_ms": previous, "compress_ms": 2.5,
+                            }
+                        emit(socket, "frame_ok", pos=500 * index, vis_tokens=tokens, fusion=fusion,
+                             completed=index, source_seq=index, encode_ms=5, xfer_ms=0.4,
+                             transport="pinned", **extra)
+                        receive(socket, "step")
+                        finish(socket, 500 * index)
+
+                log, rows, _ = self.client(3, dialogue, "--vision-mode", "b",
+                                           ready={"capabilities": caps})
+                self.assertIn(f"{tokens}vt", log)
+                self.assertIn("ViT Hz=", log)
+                self.assertIn("Dec Hz=", log)
+                self.assertEqual(rows[0]["fallback"], fusion == "a2")
+                self.assertEqual(rows[0]["comp_ms"], 2.5 if fusion == "b" else None)
+                self.assertEqual(rows[0]["xfer_ms"], 0.4)
+                self.assertIsNone(rows[0]["vit_hz"])
+                self.assertIsNone(rows[0]["dec_hz"])
+                self.assertGreater(rows[-1]["vit_hz"], 0)
+                self.assertGreater(rows[-1]["dec_hz"], 0)
+
+    def test_vision_rejects_old_or_conflicting_engine_before_offer(self):
+        for caps in (["vision_b160"], ["vision_b236", "vision_b160"], {"vision_b236": True}):
+            log, rows, _ = self.client(1, lambda socket: None, "--vision-mode", "b",
+                                       ready={"capabilities": caps}, success=False)
+            self.assertIn("[ERROR]", log)
+            self.assertEqual(rows, [])
+
+    def test_vision_wrong_rows_never_step(self):
+        def dialogue(socket):
+            receive(socket, "vision_offer")
+            socket.recv(timeout=5)
+            receive(socket, "vision_latch")
+            emit(socket, "frame_ok", pos=500, fusion="b", vis_tokens=160)
+
+        log, rows, _ = self.client(1, dialogue, "--vision-mode", "b",
+                                   ready={"capabilities": ["vision_b236"]}, success=False)
+        self.assertIn("invalid negotiated vision packet", log)
+        self.assertEqual(rows, [])
+
     def test_cancel_skips_eviction_and_preserves_first_sample(self):
         def dialogue(socket):
             frame(socket)

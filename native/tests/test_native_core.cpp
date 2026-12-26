@@ -9,6 +9,7 @@
 #include "profile.hpp"
 #include "ring_buffer.hpp"
 #include "session_policy.hpp"
+#include "vision_stream.hpp"
 #include "window_target.hpp"
 
 #include <cassert>
@@ -17,6 +18,23 @@
 #include <thread>
 
 int main() {
+    {
+        eh::VisionStream vision;
+        std::string error;
+        assert(vision.configure("b", R"({"capabilities":["evict_actions","vision_b236"]})", error));
+        assert(vision.tokens() == 236 && !vision.fallback);
+        const auto first = R"({"fusion":"b","vis_tokens":236,"history_rows":16,"history_frames":0,"packet_bytes":966656,"pts_ms":0,"encode_ms":5,"compress_ms":1.5,"xfer_ms":0.1,"transport":"pinned","source_seq":1,"completed":1})";
+        assert(vision.receipt(first, 1));
+        assert(!vision.receipt(first, 2));
+        assert(vision.receipt(R"({"fusion":"b","vis_tokens":236,"history_rows":16,"history_frames":1,"packet_bytes":966656,"pts_ms":160,"encode_ms":5,"compress_ms":1.5,"xfer_ms":0,"transport":"local","source_seq":5,"completed":4})", 1.25));
+        assert(vision.window.vit_hz == 12);
+        eh::VisionStream fallback;
+        assert(fallback.configure("b", R"({"capabilities":[]})", error));
+        assert(fallback.tokens() == 224 && fallback.fallback);
+        assert(!fallback.receipt(first, 1));
+        assert(fallback.receipt(R"({"fusion":"a2","vis_tokens":224,"source_seq":1,"completed":1,"encode_ms":2})", 1));
+        assert(!fallback.configure("a2", R"({"capabilities":["vision_b236"]})", error));
+    }
     {
         eh::InferenceConfig cfg;
         eh::SessionPolicy policy;
