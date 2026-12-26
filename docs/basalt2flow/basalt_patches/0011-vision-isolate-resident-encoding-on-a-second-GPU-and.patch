@@ -1,8 +1,8 @@
 From 083c41a433b3798615ab7ecf9bb15b5a65be3078 Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Sun, 20 Dec 2026 22:06:51 +0800
-Subject: [PATCH] vision: isolate resident encoding on a second GPU and inject
- device rows at prefill
+Subject: [PATCH 11/16] vision: isolate resident encoding on a second GPU and
+ inject device rows at prefill
 
 ---
  data/flags.toml                              |   6 +

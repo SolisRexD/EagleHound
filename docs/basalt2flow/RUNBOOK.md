@@ -161,5 +161,64 @@ uv run --frozen --extra realtime python -m eaglehound.stream_smoke --gui C:\clip
 ### 本地验证记录（2026-12-26）
 
 - 已删除 `E:\EagleHound\native\build`，执行 `cmd /c E:\EagleHound\native\build.cmd`，MSVC Release 全量构建 17/17，原生核心测试通过。`native/tests/mock_session.py` 共 20 项通过。末帧处理调整后增量构建通过，原生核心与 3 项视觉 WS 测试通过。
-- `D:\NVIDIA\python.exe -m pytest -m "not simulation"` 共 148 项通过，17 项仿真测试排除。`uv lock --check --offline` 通过。
+- `D:\NVIDIA\python.exe -m pytest -m "not simulation"` 共 149 项通过，17 项仿真测试排除。`uv lock --check --offline` 通过。
 - 回环日志位于本机 `.agent-workbench/verification/track3_smoke/`。原始 MC VPT 建房片段、合成桌面截图和原生字幕片段各送 24 帧，B 模拟服务的源频率依次为 23.67、23.70、23.76 Hz。MC 收到 5 种脚本动作，最高占比 20.83%。同一截图在无压缩器模拟服务回退至 A2，24 帧、23.98 Hz。四份日志均回读通过。
+## 8. Compact desktop and Go-board control
+
+The client accepts compact RIL actions in shadow mode and through the existing
+WS action adapter. Examples are `«click!0.42,0.51»`, `«scroll!-2»`,
+`«key!ctrl+l»`, `«type!"search text"»`, and `«wait!»`. The adapter reports
+`elapsed_ms_since_last_action` and `last_action` with each observation so the
+model can wait for a new frame before repeating a click. JSON actions remain
+the compatibility format.
+
+Desktop and Go-board profiles require normalized coordinates measured from the
+newest frame. The Go-board profile requires re-measuring the outer intersections
+after resize or browser navigation. All automated tests use a mock sink and do
+not register global hooks, open a microphone, move the cursor, or change the
+clipboard.
+
+### Acknowledgements
+
+The compact interaction design is informed by the engineering ideas described
+in FlashCUA (CMU L3, 2026, Apache 2.0). This repository contains an independent
+implementation integrated with the existing EagleHound safety and shadow-mode
+contracts.
+
+
+## 9. Offline voice commander
+
+The voice path is localhost-only and keeps the flow process in the background.
+The automated path uses WAV/PCM fixtures, a mock push-to-talk state machine, and
+the TCP loopback receiver. It does not open a microphone, register a global hook,
+show a window, or inject OS input.
+
+Start a headless receiver with:
+
+```powershell
+.\native\build\eaglehound_flow.exe --profile .\profiles\desktop_control --local-cmd-port 18101
+```
+
+Exercise the loopback path with an offline fixture:
+
+```powershell
+D:\NVIDIA\python.exe scripts\voice_commander.py --audio tests\fixtures\voice\click_settings.wav --text "click settings" --port 18101
+```
+
+The optional manual live runner uses a local sherpa-onnx SenseVoice or Paraformer
+model with Always-On adaptive RMS VAD (`F8` toggles mute; pass `--ptt` for push-to-talk).
+It is deliberately gated and is for a user-started session only:
+
+```powershell
+$env:EAGLEHOUND_VOICE_ALLOW_LIVE = "1"
+.\.venv\Scripts\python.exe scripts\voice_commander.py --live --model .\models\asr\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17\model.int8.onnx --tokens .\models\asr\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17\tokens.txt --language zh --port 18101
+```
+
+The local CPU runtime is installed in `.venv` as `sherpa-onnx==2.0.4`. The pinned
+SenseVoice-small INT8 package is stored under
+`models/asr/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/`. The offline
+archive SHA256 is `7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e`.
+Chinese fixture `test_wavs/zh.wav` decoded as `开饭时间早上九点至下午五点`. Ten
+repeated CPU decodes had a warm P95 of about 127 ms and a cold-start maximum of
+about 1.37 s. A loopback probe received the JSON voice command in 4.82 ms. This
+remains offline evidence. Live microphone and global hotkey use stay opt-in.

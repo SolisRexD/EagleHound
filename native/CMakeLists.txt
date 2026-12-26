@@ -37,7 +37,7 @@ target_link_libraries(eaglehound_recorder PUBLIC
     gdi32
     shcore
 )
-target_link_libraries(eaglehound_flow PRIVATE eaglehound_recorder winhttp)
+target_link_libraries(eaglehound_flow PRIVATE eaglehound_recorder winhttp ws2_32)
 
 enable_testing()
 add_executable(eaglehound_recorder_tests tests/test_recorder.cpp)

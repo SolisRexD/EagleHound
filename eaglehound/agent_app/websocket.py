@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import suppress
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from .action_parser import RILStreamParser
 from .body import Observation, ToolDefinition, ToolResult
 from .inference import InferenceEvent, SessionError, TextDelta, ToolCallRequest, TurnFinished
 
@@ -53,6 +55,9 @@ class WebSocketInferenceSession:
         self._action_text = ""
         self._last_server_event_seq = 0
         self._tool_mode = "declared"
+        self._ril = RILStreamParser()
+        self._last_action_at: float | None = None
+        self._last_action_summary = "none"
 
     async def start(self, task: str, tools: Sequence[ToolDefinition]) -> None:
         if self._started:
@@ -109,15 +114,15 @@ class WebSocketInferenceSession:
         self._ensure_started()
         if observation.image is None:
             return
-        await self._send(
-            {
+        payload = {
                 "type": "input_audio_buffer.append",
                 "audio": "",
                 "format": "pcm_f32le",
                 "sample_rate_hz": 16000,
                 "video_frames": [base64.b64encode(observation.image).decode("ascii")],
+                "text": self._action_context(),
             }
-        )
+        await self._send(payload)
 
     async def commit_observation(self) -> None:
         self._ensure_started()
@@ -314,6 +319,18 @@ class WebSocketInferenceSession:
             await self._events.put(SessionError(str(error), self._active_turn_id))
 
     async def _parse_action_text(self, delta: str, turn_id: int) -> None:
+        ril_events = self._ril.feed(delta)
+        for action in ril_events:
+            call_id = f"ril-{turn_id}-{len(self._emitted_tool_calls) + 1}"
+            if call_id in self._emitted_tool_calls:
+                continue
+            self._emitted_tool_calls.add(call_id)
+            self._last_action_at = time.monotonic()
+            self._last_action_summary = action.name
+            self._awaiting_tool_result = True
+            await self._events.put(
+                ToolCallRequest(call_id, action.name, dict(action.arguments), turn_id)
+            )
         self._action_text = (self._action_text + delta)[-8192:]
         while "\n" in self._action_text:
             line, self._action_text = self._action_text.split("\n", 1)
@@ -334,6 +351,8 @@ class WebSocketInferenceSession:
             if call_id in self._emitted_tool_calls:
                 continue
             self._emitted_tool_calls.add(call_id)
+            self._last_action_at = time.monotonic()
+            self._last_action_summary = name
             self._awaiting_tool_result = True
             await self._events.put(ToolCallRequest(call_id, name, dict(arguments), turn_id))
 
@@ -400,6 +419,17 @@ class WebSocketInferenceSession:
             + "\nExample: ACTION {\"name\":\"press_key\",\"arguments\":{\"key\":\"right\",\"duration\":0.3}}\n"
             "If no action is needed, reply with one short sentence describing only what is visible. "
             f"Current task: {task.strip()}"
+        )
+
+    def _action_context(self) -> str:
+        if self._last_action_at is None:
+            elapsed = "unknown"
+        else:
+            elapsed = f"{max(0.0, (time.monotonic() - self._last_action_at) * 1000.0):.1f}"
+        return (
+            "elapsed_ms_since_last_action=" + elapsed + "; "
+            "last_action=" + self._last_action_summary + "; "
+            "wait for a fresh frame before repeating an action"
         )
 
     def _ensure_started(self) -> None:

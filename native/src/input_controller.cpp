@@ -60,6 +60,27 @@ std::wstring to_lower_w(std::wstring s) {
     return s;
 }
 
+// Auto-normalize Qwen4-VL native [0, 1000] grid coordinates (and raw pixel fallback > 1000) into [0.0, 1.0].
+void normalize_abs_mouse_coords(double& x, double& y, int bounds_w = 0, int bounds_h = 0) {
+    if (!std::isfinite(x)) x = 0.0;
+    if (!std::isfinite(y)) y = 0.0;
+    if (x > 1.0 || y > 1.0) {
+        if (x <= 1000.0 && y <= 1000.0) {
+            if (x > 1.0 || x <= 0.0 || x == 1.0) x /= 1000.0;
+            if (y > 1.0 || y <= 0.0 || y == 1.0) y /= 1000.0;
+        } else if (bounds_w > 1 && bounds_h > 1) {
+            x /= (double)bounds_w;
+            y /= (double)bounds_h;
+        } else {
+            // Leave raw pixel coordinates > 1000 untouched at parse time so send_mouse_action()
+            // can normalize against the live capture monitor bounds.
+            return;
+        }
+    }
+    x = std::clamp(x, 0.0, 1.0);
+    y = std::clamp(y, 0.0, 1.0);
+}
+
 struct VkInfo {
     WORD vk = 0;
     bool extended = false;
@@ -439,17 +460,62 @@ void InputController::calibrate_sweep(int total_dx, int total_dy, int duration_m
 
 void InputController::send_mouse_action(const MouseAction& m) {
     if (cfg_.dry_run) return;
-    auto to_abs_virtual = [&](double nx, double ny, LONG& out_x, LONG& out_y) {
+    const bool has_real_mouse_op =
+        !m.click.empty() || !m.drag_button.empty() || m.scroll_y != 0 || m.scroll_x != 0;
+    // Never hijack/warp the user's cursor on pure wait/idle turns where click/drag/scroll are empty.
+    if (!has_real_mouse_op) return;
+
+    double sx = m.x;
+    double sy = m.y;
+    normalize_abs_mouse_coords(sx, sy, bounds_.width, bounds_.height);
+    double dx = m.drag_x;
+    double dy = m.drag_y;
+    normalize_abs_mouse_coords(dx, dy, bounds_.width, bounds_.height);
+
+    auto to_pixel = [&](double nx, double ny) -> POINT {
         nx = std::clamp(nx, 0.0, 1.0);
         ny = std::clamp(ny, 0.0, 1.0);
+        POINT pt{};
+        pt.x = (LONG)std::lround((double)bounds_.left + nx * (double)std::max(1, bounds_.width - 1));
+        pt.y = (LONG)std::lround((double)bounds_.top + ny * (double)std::max(1, bounds_.height - 1));
+        return pt;
+    };
+
+    auto hits_own_console = [&](double nx, double ny) -> bool {
+        const HWND own_con = GetConsoleWindow();
+        const DWORD own_pid = GetCurrentProcessId();
+        const POINT pt = to_pixel(nx, ny);
+        const HWND hit = WindowFromPoint(pt);
+        if (!hit) return false;
+        const HWND root = GetAncestor(hit, GA_ROOT);
+        if (own_con && (hit == own_con || root == own_con)) return true;
+        DWORD hit_pid = 0;
+        GetWindowThreadProcessId(root ? root : hit, &hit_pid);
+        return hit_pid == own_pid;
+    };
+
+    // Guard against clicking the Windows taskbar bottom-right "Show Desktop" sliver,
+    // which toggles minimizing/restoring all windows if a sentinel (1,1)/(1000,1000) slips through.
+    if ((!m.click.empty() || !m.drag_button.empty()) && sx >= 0.994 && sy >= 0.96) {
+        std::fprintf(stderr, "[SAFETY] blocked mouse action at (%.3f,%.3f): hits taskbar Show-Desktop corner\n", sx, sy);
+        std::fflush(stderr);
+        return;
+    }
+
+    if ((!m.click.empty() || !m.drag_button.empty()) && hits_own_console(sx, sy)) {
+        std::fprintf(stderr, "[SAFETY] blocked mouse action at (%.3f,%.3f): lands on own console window\n", sx, sy);
+        std::fflush(stderr);
+        return;
+    }
+
+    auto to_abs_virtual = [&](double nx, double ny, LONG& out_x, LONG& out_y) {
+        const POINT pt = to_pixel(nx, ny);
         const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
         const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        const double px = (double)bounds_.left + nx * (double)std::max(1, bounds_.width - 1);
-        const double py = (double)bounds_.top + ny * (double)std::max(1, bounds_.height - 1);
-        out_x = (LONG)std::lround(((px - vx) * 65535.0) / std::max(1, vw - 1));
-        out_y = (LONG)std::lround(((py - vy) * 65535.0) / std::max(1, vh - 1));
+        out_x = (LONG)std::lround(((double)(pt.x - vx) * 65535.0) / std::max(1, vw - 1));
+        out_y = (LONG)std::lround(((double)(pt.y - vy) * 65535.0) / std::max(1, vh - 1));
     };
 
     auto move_abs = [&](double nx, double ny) {
@@ -460,9 +526,9 @@ void InputController::send_mouse_action(const MouseAction& m) {
         SendInput(1, &in, sizeof(INPUT));
     };
 
-    if (m.has_move_abs) move_abs(m.x, m.y);
+    if (m.has_move_abs) move_abs(sx, sy);
     if (!m.drag_button.empty()) {
-        if (!m.has_move_abs) move_abs(m.x, m.y);
+        if (!m.has_move_abs) move_abs(sx, sy);
         send_mouse_button_event(m.drag_button, true);
         std::this_thread::sleep_for(std::chrono::milliseconds(12));
         const int dur_ms = std::clamp(m.smooth_ms > 0 ? m.smooth_ms : mouse_calib_.drag_step_ms, 24, 800);
@@ -470,7 +536,7 @@ void InputController::send_mouse_action(const MouseAction& m) {
         for (int i = 1; i <= steps; ++i) {
             if (!armed_.load()) break;
             const double t = (double)i / (double)steps;
-            move_abs(m.x + (m.drag_x - m.x) * t, m.y + (m.drag_y - m.y) * t);
+            move_abs(sx + (dx - sx) * t, sy + (dy - sy) * t);
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(12));
@@ -1013,6 +1079,7 @@ ActionStep parse_step_object(std::string_view raw) {
             s.mouse.has_move_abs = true;
             s.mouse.x = *mx;
             s.mouse.y = *my;
+            normalize_abs_mouse_coords(s.mouse.x, s.mouse.y);
         }
         auto dx = json::get_int(*mraw, "dx");
         auto dy = json::get_int(*mraw, "dy");
@@ -1048,6 +1115,7 @@ ActionStep parse_step_object(std::string_view raw) {
             s.mouse.drag_button = *db;
             s.mouse.drag_x = json::get_double(*mraw, "drag_x").value_or(s.mouse.x);
             s.mouse.drag_y = json::get_double(*mraw, "drag_y").value_or(s.mouse.y);
+            normalize_abs_mouse_coords(s.mouse.drag_x, s.mouse.drag_y);
         }
         s.mouse.scroll_y = (int)json::get_int(*mraw, "scroll_y").value_or(0);
         s.mouse.scroll_x = (int)json::get_int(*mraw, "scroll_x").value_or(0);

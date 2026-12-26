@@ -1,7 +1,7 @@
 From 0a57aeba5f16db2c2d07d333febe6ab87b059b92 Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Mon, 21 Dec 2026 02:30:07 +0800
-Subject: [PATCH] serve: evict stale action blocks and retain action
+Subject: [PATCH 13/16] serve: evict stale action blocks and retain action
  transitions
 
 ---

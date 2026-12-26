@@ -4,8 +4,12 @@
   "schema": {
     "type": "object",
     "properties": {
+      "obs": { "type": "string", "minLength": 1, "maxLength": 120 },
+      "think": { "type": "string", "minLength": 1, "maxLength": 200 },
+      "reply": { "type": "string", "minLength": 1, "maxLength": 120 },
       "summary": { "type": "string", "minLength": 1, "maxLength": 40 },
       "view": { "type": "string", "enum": ["normal", "detail"] },
+      "done": { "enum": [true, false] },
       "mouse": {
         "type": "object",
         "properties": {

@@ -1,0 +1,537 @@
+From 46768283aa6dfe68848dd429ca33a0ae6ad4483b Mon Sep 17 00:00:00 2001
+From: SolisRexD <1658589437@qq.com>
+Date: Sat, 26 Dec 2026 23:45:38 +0800
+Subject: [PATCH 16/16] serve: add VisionPendingQueue FIFO and AheadCompactor
+ host state machine
+
+---
+ .agent-workbench/STATE.md                  |   8 ++
+ cmake/tests_host.cmake                     |  14 +++
+ docs/architecture/serving.md               |   7 +-
+ src/program/serve/ahead_compact.hpp        | 108 +++++++++++++++++++++
+ src/program/serve/session_request.cpp      |  95 ++++++++++++++----
+ src/program/serve/session_runtime.hpp      |   2 +
+ src/program/serve/vision_pending_queue.hpp |  35 +++++++
+ tests/program/ahead_compact_test.cpp       |  36 +++++++
+ tests/program/flow_pending_queue_test.cpp  |  30 ++++++
+ 9 files changed, 317 insertions(+), 18 deletions(-)
+ create mode 100644 src/program/serve/ahead_compact.hpp
+ create mode 100644 src/program/serve/vision_pending_queue.hpp
+ create mode 100644 tests/program/ahead_compact_test.cpp
+ create mode 100644 tests/program/flow_pending_queue_test.cpp
+
+diff --git a/.agent-workbench/STATE.md b/.agent-workbench/STATE.md
+index 5d0c05c..830e7fd 100644
+--- a/.agent-workbench/STATE.md
++++ b/.agent-workbench/STATE.md
+@@ -27,6 +27,14 @@ Completed 2026-12-26 16:28:19 HKT. Both cards returned to the coordinator for AB
+ 
+ T1 handoff is in `E:\FlowTrainer\.agent-workbench\verification\run34b\STATUS.md`. Only after GO, from `/root/basalt2flow/align27`, with vision UUID alone for export, `PY=/root/vllm-omni/.venv/bin/python`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH=/root/basalt2flow/mc/newlibs:run34b/overlay:exp29/src:exp29:train/src:train`, `FLOWTRAINER_QWEN4_DIR=/root/basalt2flow/hf_bf16_pilot` and NO_PROXY as above, use the matching command.
+ 
++## Track 1 async session follow-up (2026-12-26)
++
++- Static diagnosis found no VISION_PUSH metadata race. `Producer::submit` and encode snapshots are serialized by `in_mu`.
++- The dual-card collapse trace shows the real issue is the single pending slot overwriting burst offers. B trace submitted 43, completed 28 and left 15 unencoded, with source sequence gaps 1,7,9,11,12,14,18,19,26,27,35,36,38,40 while PTS stayed paired.
++- Working-tree fix replaces the slot with a 64-entry FIFO carrying sequence, PTS, RGB and resolution together. A bounded overrun sheds only the oldest entry and records the count. No default A2/B236 protocol formats changed.
++- Added diagnostic-only fmt45 BF16 packet injection gated by `BASALT_FLOW_PACKET_INPUT=1`. It accepts exactly 236x2048 BF16 values and widens to host rows with FLOWB002 layout. Gate is off by default.
++- Added `ahead_compact.hpp` shadow compaction scheduler with 78% watermark, bounded slices, cancel/preempt and caught-up publish. `flow_pending_queue_test` and `ahead_compact_test` are wired into host CMake. No local compiler was available, so these tests await the existing Linux build.
++
+ - Approved `release_sha256` only — `$PY -m scripts.trifecta34b_export --report run34b/report.json --device cuda --output /root/basalt2flow/route34/golden_cuda`
+ - No release — `$PY -m scripts.trifecta34b_export --engineering-run34a --device cuda --output /root/basalt2flow/route34/engineering34a`. Check `checkpoint.use=engineering_only` and run34a SHA256 `7d70bffdd159e2fde8bd73c7684b6fc223da85b6a0df8e93d1192da2af6b50d3`. Label all results “非放行权重，仅工程验证”.
+ 
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index 0b1070c..671cf3c 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -325,6 +325,20 @@ target_include_directories(protocol_lines_test PRIVATE include)
+ target_link_libraries(protocol_lines_test PRIVATE warnings)
+ basalt_embed_manifest(protocol_lines_test)
+ basalt_cpu_test(NAME protocol_lines_test COMMAND protocol_lines_test)
++# Asynchronous A2/B236 offer FIFO: a burst keeps sequence/PTS pairs and only a bounded overrun sheds the oldest.
++add_executable(flow_pending_queue_test tests/program/flow_pending_queue_test.cpp)
++target_include_directories(flow_pending_queue_test PRIVATE src/program/serve)
++target_link_libraries(flow_pending_queue_test PRIVATE warnings)
++basalt_embed_manifest(flow_pending_queue_test)
++basalt_cpu_test(NAME flow_pending_queue_test COMMAND flow_pending_queue_test)
++set_tests_properties(flow_pending_queue_test PROPERTIES TIMEOUT 60)
++# Ahead-of-time compaction scheduler contract: water mark, bounded slices, preemption and atomic shadow publish.
++add_executable(ahead_compact_test tests/program/ahead_compact_test.cpp)
++target_include_directories(ahead_compact_test PRIVATE src/program/serve)
++target_link_libraries(ahead_compact_test PRIVATE warnings)
++basalt_embed_manifest(ahead_compact_test)
++basalt_cpu_test(NAME ahead_compact_test COMMAND ahead_compact_test)
++set_tests_properties(ahead_compact_test PROPERTIES TIMEOUT 60)
+ # Runtime::slot_meets and SlotMeet::turn (CPU only)
+ add_executable(slot_meets_test tests/program/slot_meets_test.cpp)
+ target_include_directories(slot_meets_test PRIVATE src/program/serve include)
+diff --git a/docs/architecture/serving.md b/docs/architecture/serving.md
+index b19959e..8d559c6 100644
+--- a/docs/architecture/serving.md
++++ b/docs/architecture/serving.md
+@@ -104,7 +104,8 @@ For ordered replay, send `SESS_FLOW WAIT` after **each** offer, waiting for
+ `SESS_FLOW_OK 0 SEQUENCE COMPLETED` before sending the next one. This neither consumes
+ the observation nor adds pads. For example, offer times 0 and 200, wait for 1/1 then 2/2,
+ then send `SESS_FRAME 0 44 1 1 N` and N bytes of closing text. This inserts only the final
+-observation. For live input omit the waits; the producer can replace a pending offer.
++observation. For live input omit the waits; the producer keeps a bounded FIFO and sheds only the oldest offer
++after the queue is full. Sequence and PTS stay paired through asynchronous encoding.
+ Format 43 takes the latest new completion, 44 waits for the last offer. A latch never
+ replays a consumed packet. Start, end, compact and soft reset discard the window.
+ 
+@@ -129,3 +130,7 @@ Transport is `local`, `peer` or `pinned`. Packet size is the payload, not bus tr
+ Compression is timed by events on the encoder stream. Transfer includes staging, not
+ widening. Both are part of encode time; do not add them to it. The history row count
+ is fixed at 16 even when the effective history frame count is zero.
++
++For deployment diagnostics only, a pre-extracted FLOWB002 packet can be injected with
++`BASALT_FLOW_PACKET_INPUT=1` using `SESS_FRAME N 45 2048 236 TEXT`. The payload is exactly 236*2048 BF16 values.
++The environment gate is off by default and this path does not run in the normal image producer.
+diff --git a/src/program/serve/ahead_compact.hpp b/src/program/serve/ahead_compact.hpp
+new file mode 100644
+index 0000000..e210e8f
+--- /dev/null
++++ b/src/program/serve/ahead_compact.hpp
+@@ -0,0 +1,108 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++namespace basalt::program::serve {
++
++/// CPU-side scheduler for ahead-of-time session compaction. It owns no model/KV pages. The session thread feeds
++/// root/summary/keyframe material and the worker advances a shadow snapshot in bounded slices, then atomically
++/// publishes it once the requested turn is caught up. The synchronous SESS_COMPACT path remains the authority for
++/// actual model state and can cancel this shadow at any point.
++class AheadCompactor {
++public:
++    static constexpr uint32_t kSliceBudgetMs = 25;
++    struct Snapshot {
++        std::vector<int32_t> root_anchor;
++        std::vector<int32_t> summary;
++        std::vector<uint64_t> keyframes;
++        uint64_t turn = 0;
++        bool gdn_continuous = true;
++    };
++    enum class State { idle, building, ready };
++
++private:
++    struct Job {
++        Snapshot source;
++        Snapshot shadow;
++        size_t cursor = 0;
++        size_t total = 0;
++    };
++    mutable std::mutex mu_;
++    std::shared_ptr<Job> job_;
++    std::shared_ptr<const Snapshot> active_;
++    State state_ = State::idle;
++    double watermark_ = 0.78;
++    size_t slice_items_ = 1024;
++
++    static size_t total_items(const Snapshot& s) {
++        return s.root_anchor.size() + s.summary.size() + s.keyframes.size();
++    }
++
++public:
++    void configure(double watermark, size_t slice_items = 1024) {
++        std::lock_guard<std::mutex> lock(mu_);
++        watermark_ = std::clamp(watermark, 0.50, 0.95);
++        slice_items_ = std::max<size_t>(1, slice_items);
++    }
++
++    bool observe(size_t used, size_t capacity, Snapshot source) {
++        std::lock_guard<std::mutex> lock(mu_);
++        if (capacity == 0 || (double) used / (double) capacity < watermark_ || job_ != nullptr) return false;
++        auto job = std::make_shared<Job>();
++        job->source = std::move(source);
++        job->shadow.turn = job->source.turn;
++        job->total = total_items(job->source);
++        job_ = std::move(job);
++        state_ = State::building;
++        return true;
++    }
++
++    bool tick() {
++        std::lock_guard<std::mutex> lock(mu_);
++        if (!job_) return false;
++        const size_t end = std::min(job_->total, job_->cursor + slice_items_);
++        // Copy one bounded segment in source order. A production worker can replace this with KV page work while
++        // preserving the same cursor/commit contract.
++        while (job_->cursor < end) {
++            const size_t i = job_->cursor++;
++            const size_t r = job_->source.root_anchor.size();
++            const size_t s = r + job_->source.summary.size();
++            if (i < r) job_->shadow.root_anchor.push_back(job_->source.root_anchor[i]);
++            else if (i < s) job_->shadow.summary.push_back(job_->source.summary[i - r]);
++            else job_->shadow.keyframes.push_back(job_->source.keyframes[i - s]);
++        }
++        if (job_->cursor == job_->total) state_ = State::ready;
++        return true;
++    }
++
++    bool commit_if_caught_up(uint64_t latest_turn) {
++        std::lock_guard<std::mutex> lock(mu_);
++        if (!job_ || state_ != State::ready || latest_turn < job_->source.turn) return false;
++        active_ = std::make_shared<Snapshot>(std::move(job_->shadow));
++        job_.reset();
++        state_ = State::idle;
++        return true;
++    }
++
++    void cancel() {
++        std::lock_guard<std::mutex> lock(mu_);
++        job_.reset();
++        state_ = State::idle;
++    }
++
++    State state() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return state_;
++    }
++    std::shared_ptr<const Snapshot> active() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return active_;
++    }
++};
++
++}  // namespace basalt::program::serve
+diff --git a/src/program/serve/session_request.cpp b/src/program/serve/session_request.cpp
+index b576a03..ec85d7d 100644
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -3,8 +3,11 @@
+ #include "session_runtime.hpp"
+ #include "action_memory.hpp"
+ #include "basalt/program/grammar/schema.hpp"
++#include "vision_pending_queue.hpp"
+ #include "../../vision/flow_device.hpp"
++#include "../../vision/hy4_weights.hpp"
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ #include <sstream>
+ #include <utility>
+@@ -318,6 +321,8 @@ namespace {
+ 
+ namespace fusion = basalt::vision::flow;
+ constexpr int fovea_pair = 41, offer_frame = 42, latest_frame = 43, exact_frame = 44;
++// Test/diagnostic-only packet input.  The normal desktop/video path never emits this fmt.
++constexpr int prefetched_packet = 45;
+ 
+ uint64_t frame_identity() {
+     static std::atomic<uint64_t> next{1};
+@@ -325,13 +330,26 @@ uint64_t frame_identity() {
+ }
+ 
+ struct Producer {
++    struct Pending {
++        uint64_t sequence = 0;
++        std::string bytes;
++        double pts_ms = 0;
++        bool rgb = false;
++        bool hd = false;
++    };
++
++    // The old single pending slot made a burst of offers silently overwrite every frame but the last one.
++    // Keep a bounded FIFO so each submitted frame gets a stable sequence and PTS.  A live producer can still
++    // shed the oldest backlog if a client outruns encoding for an extended period.
++    static constexpr size_t kPendingLimit = 64;
+     std::condition_variable_any work;
+     std::condition_variable ready;
+     bool stepping = false;
+     uint64_t submitted = 0, completed = 0, consumed = 0;
+-    std::string pending, error;
+-    double pts_ms = 0;
+-    bool rgb = false;
++    uint64_t dropped = 0;
++    VisionPendingQueue<Pending, kPendingLimit> pending;
++    std::string error;
++    double last_pts_ms = 0;
+     fusion::CompactVisionPacket latest;
+     int offered_width = 0;
+ 
+@@ -342,7 +360,7 @@ struct Producer {
+             !((input.w == 1024 && input.h == 576) || (input.w == 1280 && input.h == 720)))
+             error = "invalid A2 offer";
+         if (offered_width && offered_width != input.w) error = "compact before resizing A2";
+-        if (submitted && input.pts_ms <= pts_ms) error = "pts_ms must strictly increase";
++        if (submitted && input.pts_ms <= last_pts_ms) error = "pts_ms must strictly increase";
+         if (input.rgb && input.img.size() != (size_t) input.w * input.h * 3) error = "RGB size mismatch";
+         if (!error.empty()) {
+             work.notify_one();
+@@ -350,10 +368,15 @@ struct Producer {
+             return;
+         }
+         offered_width = input.w;
+-        pts_ms = input.pts_ms;
+-        rgb = input.rgb;
+-        pending = std::move(input.img);
+-        ++submitted;
++        last_pts_ms = input.pts_ms;
++        Pending next;
++        next.sequence = ++submitted;
++        next.pts_ms = input.pts_ms;
++        next.rgb = input.rgb;
++        next.hd = input.w == 1280;
++        next.bytes = std::move(input.img);
++        pending.push(std::move(next));
++        dropped = pending.dropped();
+         work.notify_one();
+     }
+ 
+@@ -397,15 +420,11 @@ struct Producer {
+                     work.wait(lock, stop, [&] { return stepping || !pending.empty() || !error.empty(); });
+                 continue;
+             }
+-            auto bytes = std::exchange(pending, {});
+-            const uint64_t sequence = submitted;
+-            const bool hd = offered_width == 1280;
+-            const bool raw = rgb;
+-            const double timestamp = pts_ms;
++            Pending next = pending.pop();
+             lock.unlock();
+             try {
+-                auto packet = ring.encode(runtime.slot_session(0), (size_t) runtime.desc().n_embd, sequence,
+-                                          bytes, hd, raw, timestamp);
++                auto packet = ring.encode(runtime.slot_session(0), (size_t) runtime.desc().n_embd, next.sequence,
++                                          next.bytes, next.hd, next.rgb, next.pts_ms);
+                 lock.lock();
+                 latest = std::move(packet);
+                 ++completed;
+@@ -556,6 +575,10 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         if (result.ok()) sess.dead_blocks = 0;
+         return result;
+     };
++    const auto packet_input_enabled = [] {
++        const char* value = std::getenv("BASALT_FLOW_PACKET_INPUT");
++        return value != nullptr && (!std::strcmp(value, "1") || !std::strcmp(value, "true") || !std::strcmp(value, "on"));
++    };
+     if (l.rfind("SESS_END", 0) == 0) {
+         if (auto reset = clear_mask(); !reset.ok()) return err(reset.message);
+         reset_vision();
+@@ -602,8 +625,13 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             producer->submit(in);
+             return Flow::next;
+         }
++        const bool injected = !in.is_pair && in.fmt == prefetched_packet;
+         const bool latch = !in.is_pair && (in.fmt == latest_frame || in.fmt == exact_frame);
+         if (producer && !latch) return err("SESS_FRAME: end or compact A2 before changing modes");
++        if (injected && !packet_input_enabled())
++            return err("SESS_FRAME: prefetched packet input is disabled (set BASALT_FLOW_PACKET_INPUT=1 for diagnostics)");
++        if (injected && (session().vision_compressor_rows() != basalt::vision::direction_rows || o.video_pad_id < 0))
++            return err("SESS_FRAME: prefetched packet input requires FLOWB002 and a video pad token");
+         if (latch && (!producer || !in.img.empty())) return err("SESS_FRAME: A2 needs an offer and an empty latch");
+         sess_stop.store(false);
+         if (in.text.empty() || in.text.back() == o.image_pad_id || (o.video_pad_id >= 0 && in.text.back() == o.video_pad_id))
+@@ -620,7 +648,26 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         fusion::CompactVisionPacket packet;
+         uint64_t completed = 0;
+         double wait_ms = 0;
+-        if (latch) {
++        if (injected) {
++            constexpr size_t columns = fusion::compressed_width;
++            constexpr size_t rows = basalt::vision::direction_rows;
++            if (in.w != (int) columns || in.h != (int) rows || in.img.size() != rows * columns * sizeof(uint16_t))
++                return err("SESS_FRAME: prefetched packet expects 236x2048 BF16 rows");
++            auto decoded = std::make_shared<std::vector<float>>(rows * columns);
++            for (size_t i = 0; i < decoded->size(); ++i) {
++                uint16_t bits = 0;
++                std::memcpy(&bits, in.img.data() + i * sizeof(bits), sizeof(bits));
++                (*decoded)[i] = basalt::vision::hy4::unbf16(bits);
++            }
++            in.frame.rows = std::move(decoded);
++            in.frame.n_rows = (int) rows;
++            auto layout = fusion::compressed_layout((int) rows);
++            in.frame.ny = layout.span();
++            fusion::layouts.push_back(std::move(layout));
++            in.frame.nx = -(int) fusion::layouts.size();
++            in.frame.hash = frame_identity();
++            in.encode_ms = 0;
++        } else if (latch) {
+             const auto began = Clock::now();
+             std::unique_lock lock(in_mu);
+             if (auto failure = producer->wait(lock, in.fmt == exact_frame); !failure.empty())
+@@ -666,7 +713,8 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+             append({0, 132, 12, 11, frame_identity(), std::move(detail), {}}, false);
+             sess.frames.back().joins_previous = true;
+         } else {
+-            append(std::move(in.frame), in.is_pair || (latch && (o.vision_compressor.empty() || n_rows == basalt::vision::direction_rows)));
++            append(std::move(in.frame), in.is_pair || injected ||
++                   (latch && (o.vision_compressor.empty() || n_rows == basalt::vision::direction_rows)));
+         }
+         sess.ids.insert(sess.ids.end(), in.text.begin(), in.text.end());
+         sess.pending_visual = true;
+@@ -763,6 +811,7 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+         if (sess.root_len + summary.size() >= (size_t) o.max_context) return err("SESS_COMPACT: summary too long");
+         if (auto reset = clear_mask(); !reset.ok()) return err(reset.message);
+         if (soft) live_ok = false;
++        ahead_compact_.cancel();
+         reset_vision();
+         sess.ids = sess.root_ids;
+         sess.ids.insert(sess.ids.end(), summary.begin(), summary.end());
+@@ -819,6 +868,18 @@ Flow SessionRuntime::sess_command(const std::string& l) {
+     }
+     line = "GEN " + std::to_string(max_new) + keys + " @" + std::to_string(seq);
+     SessionRequest request(*this);
++    // Start/advance a shadow compaction during the interval before decode. SESS_COMPACT below still owns the
++    // authoritative reset, while this bounded work can be discarded if a new frame or interrupt arrives.
++    if (!start && sess.root_len > 0) {
++        AheadCompactor::Snapshot shadow;
++        shadow.root_anchor = sess.root_ids;
++        shadow.summary = sess.ids.size() > (size_t) sess.root_len
++                             ? std::vector<int32_t>(sess.ids.begin() + sess.root_len, sess.ids.end())
++                             : std::vector<int32_t>{};
++        shadow.turn = (uint64_t) std::max<int64_t>(0, sess.ids.size());
++        ahead_compact_.observe(sess.ids.size(), (size_t) std::max<int64_t>(1, o.max_context), std::move(shadow));
++        ahead_compact_.tick();
++    }
+     const bool overlap = !producer && !start && o.vision_resident > 0 && active_slot() == 0 && !batch_on() && session().reads_patches();
+     if (producer) {
+         std::lock_guard lock(in_mu);
+diff --git a/src/program/serve/session_runtime.hpp b/src/program/serve/session_runtime.hpp
+index f806abf..27b6dbd 100644
+--- a/src/program/serve/session_runtime.hpp
++++ b/src/program/serve/session_runtime.hpp
+@@ -8,6 +8,7 @@
+ #include "media_cache.hpp"
+ #include "prompt_parts.hpp"
+ #include "prompt_window.hpp"
++#include "ahead_compact.hpp"
+ #include "decode_loop.hpp"
+ #include "basalt_version.h"
+ #include "basalt/core/checkpoint_transfer.hpp"
+@@ -184,6 +185,7 @@ private:
+     void run_vision(std::stop_token stop);
+     int active_ = 0;
+     bool in_window_ = false;   ///< next_batch_window runs: a write from a session in it holds every slot (no window nests)
++    AheadCompactor ahead_compact_;
+ };
+ 
+ class SessionRequest final : public Request {
+diff --git a/src/program/serve/vision_pending_queue.hpp b/src/program/serve/vision_pending_queue.hpp
+new file mode 100644
+index 0000000..a44f003
+--- /dev/null
++++ b/src/program/serve/vision_pending_queue.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include <cstddef>
++#include <deque>
++#include <utility>
++
++namespace basalt::program::serve {
++
++/// A small FIFO for asynchronous vision offers. It preserves order while the encoder catches up and
++/// reports any deliberate shedding when a live producer stays behind for too long.
++template <typename T, size_t Limit>
++class VisionPendingQueue {
++    static_assert(Limit > 0);
++    std::deque<T> queue_;
++    size_t dropped_ = 0;
++
++public:
++    void push(T value) {
++        if (queue_.size() >= Limit) {
++            queue_.pop_front();
++            ++dropped_;
++        }
++        queue_.push_back(std::move(value));
++    }
++    bool empty() const { return queue_.empty(); }
++    size_t size() const { return queue_.size(); }
++    size_t dropped() const { return dropped_; }
++    T pop() {
++        T value = std::move(queue_.front());
++        queue_.pop_front();
++        return value;
++    }
++};
++
++}  // namespace basalt::program::serve
+diff --git a/tests/program/ahead_compact_test.cpp b/tests/program/ahead_compact_test.cpp
+new file mode 100644
+index 0000000..c163220
+--- /dev/null
++++ b/tests/program/ahead_compact_test.cpp
+@@ -0,0 +1,36 @@
++#include "ahead_compact.hpp"
++
++#include <cassert>
++#include <cstdint>
++#include <thread>
++
++using basalt::program::serve::AheadCompactor;
++
++int main() {
++    AheadCompactor c;
++    c.configure(0.75, 2);  // tiny slices make preemption observable without a model or GPU
++    AheadCompactor::Snapshot source;
++    source.root_anchor = {1, 2};
++    source.summary = {3, 4, 5};
++    source.keyframes = {9, 10};
++    source.turn = 7;
++    assert(!c.observe(7, 10, source));
++    assert(c.observe(8, 10, source));
++    assert(c.state() == AheadCompactor::State::building);
++    std::thread worker([&] {
++        while (c.state() == AheadCompactor::State::building) c.tick();
++    });
++    worker.join();
++    assert(c.state() == AheadCompactor::State::ready);
++    assert(!c.commit_if_caught_up(6));
++    assert(c.commit_if_caught_up(7));
++    const auto active = c.active();
++    assert(active && active->root_anchor == source.root_anchor && active->summary == source.summary &&
++           active->keyframes == source.keyframes && active->gdn_continuous);
++
++    // A synchronous compact/reset can preempt a shadow build safely.
++    assert(c.observe(9, 10, source));
++    c.cancel();
++    assert(c.state() == AheadCompactor::State::idle);
++    return 0;
++}
+diff --git a/tests/program/flow_pending_queue_test.cpp b/tests/program/flow_pending_queue_test.cpp
+new file mode 100644
+index 0000000..661641b
+--- /dev/null
++++ b/tests/program/flow_pending_queue_test.cpp
+@@ -0,0 +1,30 @@
++#include "vision_pending_queue.hpp"
++
++#include <cassert>
++#include <cstdint>
++
++using basalt::program::serve::VisionPendingQueue;
++
++struct Packet {
++    uint64_t sequence;
++    uint64_t pts;
++};
++
++int main() {
++    // A normal A2/B236 replay is FIFO even when all offers arrive before the worker runs.
++    VisionPendingQueue<Packet, 64> q;
++    for (uint64_t i = 1; i <= 43; ++i) q.push({i, i * 1000});
++    assert(q.size() == 43 && q.dropped() == 0);
++    for (uint64_t i = 1; i <= 43; ++i) {
++        const Packet p = q.pop();
++        assert(p.sequence == i && p.pts == i * 1000);
++    }
++    assert(q.empty());
++
++    // The live guard is bounded and explicit. If a producer outruns encoding for >64 offers,
++    // only the oldest backlog is shed and ordering of the retained tail remains exact.
++    for (uint64_t i = 1; i <= 65; ++i) q.push({i, i});
++    assert(q.size() == 64 && q.dropped() == 1);
++    assert(q.pop().sequence == 2);
++    return 0;
++}
+-- 
+2.54.0.windows.1
+

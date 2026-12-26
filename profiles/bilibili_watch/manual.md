@@ -22,3 +22,9 @@
 {"summary":"请求拖到一半","view":"normal","mouse":{"x":0.24,"y":0.72,"drag_x":0.45,"drag_y":0.72,"drag_button":"left"}}
 {"summary":"请求下滚一格","view":"normal","mouse":{"x":0.18,"y":0.86,"scroll_y":-1}}
 ```
+## Real-time pacing and compact actions
+
+Use `elapsed_ms_since_last_action` and `last_action` to prevent double clicks.
+If playback controls or the page have not refreshed, emit `«wait!»`.
+Use `«click!x,y»`, `«scroll!dy»`, `«key!space»`, and `«type!"text"»` only
+after the newest frame confirms the player or page state.

@@ -452,6 +452,21 @@ int main() {
             R"({"summary":"拖进度条","tap":[],"mouse":{"x":0.2,"y":0.92,"click":"","drag_button":"left","drag_x":0.55,"drag_y":0.92,"scroll_y":0},"view":"normal"})");
         assert(bili_cmd.mouse.has_move_abs && bili_cmd.mouse.drag_button == "left" && std::abs(bili_cmd.mouse.drag_x - 0.55) < 1e-6);
 
+        // Auto-normalize Qwen4-VL native [0, 1000] coordinates (and preserve raw pixels > 1000 for bounds division)
+        const auto qwen_grid = eh::InputController::parse_action_json(
+            R"({"mouse":{"x":540,"y":72,"click":"left","drag_button":"left","drag_x":765,"drag_y":280,"scroll_y":0}})");
+        assert(qwen_grid.mouse.has_move_abs);
+        assert(std::abs(qwen_grid.mouse.x - 0.54) < 1e-6 && std::abs(qwen_grid.mouse.y - 0.072) < 1e-6);
+        assert(std::abs(qwen_grid.mouse.drag_x - 0.765) < 1e-6 && std::abs(qwen_grid.mouse.drag_y - 0.28) < 1e-6);
+
+        const auto qwen_edge = eh::InputController::parse_action_json(
+            R"({"mouse":{"x":0,"y":500,"click":"left","scroll_y":0}})");
+        assert(std::abs(qwen_edge.mouse.x - 0.0) < 1e-6 && std::abs(qwen_edge.mouse.y - 0.5) < 1e-6);
+
+        const auto raw_px = eh::InputController::parse_action_json(
+            R"({"mouse":{"x":1280,"y":720,"click":"left","scroll_y":0}})");
+        assert(std::abs(raw_px.mouse.x - 1280.0) < 1e-6 && std::abs(raw_px.mouse.y - 720.0) < 1e-6);
+
         // Verify InputController dry-run latch + yaw_rate + release + calibrate_sweep
         eh::InputController ctrl;
         eh::InputSafetyConfig scfg;

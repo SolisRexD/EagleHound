@@ -223,3 +223,34 @@ cd /root/basalt && bin/basalt serve /root/models/Qwen4-35B-A3B-Basalt/Qwen4-35B-
 - **战略收敛与四套单本地模型场景**：空洞骑士 60fps 零样本动作微操与外置 API 双脑（`qwen4-max` ~1.8s）存在延迟/配合瓶颈，收敛回单本地 Qwen4-35B 高频流式，已落地 `profiles/bilibili_watch`、`profiles/minecraft_nav`（OVON 1:1 预演）、`profiles/cs_range`（`-insecure` 离线靶场）与 `profiles/go_board`。
 - **并行开发总文档**：见 `docs/basalt2flow/PROGRESS_AND_PARALLEL_PLAN.md` 与 `docs/basalt2flow/RUNBOOK.md`。
 - **服务器状态**：GPU 5 已释放（496 MiB / 32607 MiB, 0%），所有单测全绿（`eaglehound_native_tests.exe` 8 组全过）。
+
+
+## Swarm continuation 2026-12-26
+
+Step 0 local commits are recorded in the UX/deployment report. Track 2 added
+shadow-safe RIL parsing, streaming type deltas, and elapsed-action metadata. Track
+3 added the offline voice commander and localhost receiver. The complete local
+non-simulation suite passed 149 tests, native build passed 17/17, and no desktop,
+microphone, hook, or local GPU side effect was used. See
+`docs/basalt2flow/benchmarks/ux_and_deploy_diag.md`.
+
+
+## Swarm continuation 2026-12-26
+
+- Track A host FIFO and compactor tests passed 2/2. The real Basalt KV slot and
+  atomic primary/backup switch are still not implemented, so no A1 long-run
+  latency or OOM evidence exists.
+- Track B confirmed the requested 33 GB NVFP4 model and existing true-model 480
+  question route34 evidence. A new fmt45 packet injection driver is still needed
+  for a valid 34a/34b quantization-versus-scaling table and single-ViT ablation.
+- Track C installed sherpa-onnx 2.0.4 and the SenseVoice INT8 model. The bundled
+  Chinese WAV decoded correctly. Warm CPU P95 was about 127 ms, cold start was
+  about 1.37 s, and localhost loopback delivery was 4.82 ms. No live microphone
+  or desktop input was used.
+
+## Live Desktop + Always-On Voice UX 收口（2026-12-26 晚）
+
+- 桌面/围棋/B 站场景启用指令门控 `STANDBY`（未收到用户指令或动作 `done: true` 时硬拦截 OS 键鼠输入，隔离 `[AUTHORIZED_USER_COMMAND]` 与 `[SCREEN_OBSERVATION]`，新增自控制台点击防护与任务栏右下角“显示桌面”防误触，无点击/滚轮/拖拽时不再抢鼠标）。
+- `InputController` 自动兼容 Qwen4-VL 原生 `[0, 1000]` 网格坐标与原始像素坐标归一化到 `[0.0, 1.0]`，修复点击被截断到 `(1.0, 1.0)` 导致浏览器反复最小化/还原的问题。
+- `scripts/voice_commander.py --live` 切换为常驻自适应 RMS VAD（180 ms pre-roll、380 ms 停顿切分、2.6 s 长句流式分段、内存直传免落盘、启动预热 SenseVoice、`F8` 单键静音切换，避免 `Alt+Esc` 修饰键冲突），并修复 `LoopbackCommandSender.send()` 调用。
+- 回归通过：`native\build.cmd` 全绿、`eaglehound_native_tests.exe` 全过、`native\tests\mock_session.py` 20/20 OK、Python 非仿真 `pytest` 149 passed。

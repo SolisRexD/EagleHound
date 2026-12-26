@@ -1,7 +1,7 @@
 From c3bd2744f03a2c03dce74ed10124561c42dc3638 Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Sat, 19 Dec 2026 03:36:24 +0800
-Subject: [PATCH 02/10] serve: SESS streaming session commands over the engine
+Subject: [PATCH 02/16] serve: SESS streaming session commands over the engine
  pipe
 
 SESS_START reads a system prompt once and pins its root checkpoint; SESS_FRAME appends a picture (raw RGB wrapped as a bottom-up BMP, or compressed bytes) and its closing text in memory, the encode staying in the resident arena; SESS_STEP decodes from the held conversation, the restore path reading only the new suffix; SESS_USER appends plain-spanned text; SESS_COMPACT rewinds to the root and reads a summary; SESS_INTERRUPT ends a step at its verify-window boundary keeping the partial reply; SESS_END tears the session down. Frames arrive as read_exact binary payloads (the GENT framing), a session compiles its grammar once (Guard::begin_with), appends take no turn or media checkpoint, and a fresh START never resumes a parked conversation. The GEN/GENI/ENC paths are untouched. Verified on one RTX 5090: the sess_stream_test lifecycle passes (interrupt stop 5.5 ms, post-interrupt grammar clean), a 500-frame soak per token tier with a compact every 80 frames runs without error or unbounded drift, and the serve suite plus the grammar and conversation-restore program tests pass.

@@ -1,8 +1,8 @@
 From d34c8dd695f140259ad7e08eb1060e826c62364d Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Mon, 21 Dec 2026 00:16:28 +0800
-Subject: [PATCH] serve: evict visual QSA blocks without rewinding recurrent
- state and support soft resets
+Subject: [PATCH 12/16] serve: evict visual QSA blocks without rewinding
+ recurrent state and support soft resets
 
 ---
  include/basalt/model/adapter.hpp              |  13 +

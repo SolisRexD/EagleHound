@@ -1,7 +1,7 @@
 From ae9e56acf51d0f476b34b8db4c1cafa3d807b737 Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Sun, 20 Dec 2026 17:42:08 +0800
-Subject: [PATCH 10/10] vision: add asynchronous session frames and native
+Subject: [PATCH 10/16] vision: add asynchronous session frames and native
  spatial-temporal fusion
 
 ---

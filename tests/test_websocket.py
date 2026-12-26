@@ -179,3 +179,50 @@ def test_tool_mode_none_skips_function_call_output():
         and item.get("item", {}).get("type") == "function_call_output"
         for item in received
     )
+
+
+def test_realtime_session_parses_ril_and_streams_type_deltas():
+    async def scenario():
+        received = []
+
+        async def handler(connection):
+            await connection.send(json.dumps({"type": "session.created", "id": "sess-ril"}))
+            async for raw in connection:
+                message = json.loads(raw)
+                received.append(message)
+                if message["type"] == "session.update":
+                    await connection.send(json.dumps({"type": "session.updated"}))
+                elif message["type"] == "input_audio_buffer.append":
+                    await connection.send(json.dumps({
+                        "type": "response.output_text.delta",
+                        "delta": '«type!"你好',
+                    }))
+                    await connection.send(json.dumps({
+                        "type": "response.output_text.delta",
+                        "delta": '世界"»«click!0.5,0.25»',
+                    }))
+                    await connection.send(json.dumps({
+                        "type": "response.done",
+                        "response": {"status": "completed"},
+                    }))
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            session = WebSocketInferenceSession(f"ws://127.0.0.1:{port}", "demo")
+            await session.start("desktop", FakeBody().tools())
+            await session.push_observation(Observation(1, b"image"))
+            event_stream = session.events()
+            events = [await asyncio.wait_for(anext(event_stream), 1) for _ in range(7)]
+            await session.close()
+            return received, events
+
+    received, events = asyncio.run(scenario())
+    ril = [event for event in events if isinstance(event, ToolCallRequest)]
+    assert [event.name for event in ril] == ["type_text_delta", "type_text_delta", "type_text_delta", "mouse_click"]
+    assert ril[0].arguments["text"] == "你好"
+    assert ril[1].arguments["text"] == "世界"
+    assert ril[2].arguments["final"] is True
+    assert ril[2].arguments["text"] == ""
+    assert ril[3].arguments == {"x": 0.5, "y": 0.25, "button": "left"}
+    frame = next(item for item in received if item["type"] == "input_audio_buffer.append")
+    assert "elapsed_ms_since_last_action=unknown" in frame["text"]

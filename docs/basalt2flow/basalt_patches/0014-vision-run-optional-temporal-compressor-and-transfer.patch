@@ -1,8 +1,8 @@
 From 89d2ad380fc230bb2f7d0dd9b2c25eae26bcbc3a Mon Sep 17 00:00:00 2001
 From: SolisRexD <1658589437@qq.com>
 Date: Mon, 21 Dec 2026 15:31:53 +0800
-Subject: [PATCH] vision: run optional temporal compressor and transfer compact
- BF16 packets
+Subject: [PATCH 14/16] vision: run optional temporal compressor and transfer
+ compact BF16 packets
 
 ---
  cmake/programs.cmake                         |   5 +

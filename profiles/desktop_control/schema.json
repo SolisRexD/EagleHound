@@ -3,6 +3,9 @@
   "schema": {
     "type": "object",
     "properties": {
+      "obs": { "type": "string" },
+      "think": { "type": "string" },
+      "reply": { "type": "string" },
       "goal": { "type": "string" },
       "step": { "type": "string" },
       "tap": { "type": "array", "items": { "type": "string" } },
@@ -18,9 +21,10 @@
         "required": ["x", "y", "click", "scroll_y"],
         "additionalProperties": false
       },
-      "view": { "type": "string", "enum": ["fast", "normal", "detail", "detail_once"] }
+      "view": { "type": "string", "enum": ["fast", "normal", "detail", "detail_once"] },
+      "done": { "type": "boolean" }
     },
-    "required": ["goal", "step", "tap", "type", "mouse", "view"],
+    "required": ["obs", "think", "reply", "goal", "step", "tap", "type", "mouse", "view", "done"],
     "additionalProperties": false
   }
 }
